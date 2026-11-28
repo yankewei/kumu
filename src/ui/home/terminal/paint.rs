@@ -14,23 +14,91 @@ pub(super) struct Typeface {
     pub(super) size: f32,
 }
 
+/// One cell of the grid: a whole-device-pixel box, plus where the glyph sits
+/// inside it. Ghostty (and so herdr) rasterizes every glyph on that box, so
+/// columns share one subpixel phase and rows share one baseline; a fractional
+/// box draws the same glyph at slightly different weights across a line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CellMetrics {
+    pub(super) width: Pixels,
+    pub(super) height: Pixels,
+    /// Ghostty's `renderGlyph`: how far every glyph moves right in its cell.
+    glyph_x: Pixels,
+    /// Baseline from the cell's top, on a whole device pixel.
+    baseline: Pixels,
+}
+
 pub(super) fn cell_size(window: &Window, typeface: &Typeface) -> (Pixels, Pixels) {
-    let font = cell_font(typeface, false, false);
+    let metrics = metrics(window, typeface);
+    (metrics.width, metrics.height)
+}
+
+/// Cell geometry for this font at this scale. Asked for on every frame and in
+/// every painted row, so the last answer is kept per font / size / scale.
+pub(super) fn metrics(window: &Window, typeface: &Typeface) -> CellMetrics {
+    thread_local!(static LAST: Cell<Option<((FontId, u32, u32), CellMetrics)>> = const { Cell::new(None) });
     let system = window.text_system();
-    let id = system.resolve_font(&font);
-    let size_px = px(typeface.size);
-    let width = system
-        .advance(id, size_px, 'M')
-        .map(|advance| advance.width)
-        .unwrap_or(size_px * 0.6)
-        .max(px(1.));
-    let height = system.ascent(id, size_px) + system.descent(id, size_px).abs();
-    // Width stays the font advance; boxes snap edges to device pixels instead.
+    let id = system.resolve_font(&cell_font(typeface, false, false));
     let scale = window.scale_factor().max(1.);
-    (
-        width,
-        px(((f32::from(height) * 1.2 * scale).ceil() / scale).max(1.)),
-    )
+    let key = (id, typeface.size.to_bits(), scale.to_bits());
+    if let Some((_, metrics)) = LAST.get().filter(|(last, _)| *last == key) {
+        return metrics;
+    }
+    let metrics = measure(system, id, typeface.size, scale);
+    LAST.set(Some((key, metrics)));
+    metrics
+}
+
+fn measure(system: &WindowTextSystem, id: FontId, size: f32, scale: f32) -> CellMetrics {
+    let size_px = px(size);
+    let ascent = f32::from(system.ascent(id, size_px));
+    let descent = f32::from(system.descent(id, size_px)).abs();
+    // The widest printable ASCII advance, at device resolution. Monospace
+    // fonts advertise one advance anyway; the round below is the grid.
+    let advance = (' '..='~')
+        .filter_map(|c| system.advance(id, px(size * scale), c).ok())
+        .map(|advance| f32::from(advance.width))
+        .fold(0., f32::max);
+    let advance = if advance > 0. {
+        advance
+    } else {
+        size * scale * 0.6
+    };
+    cell_geometry(ascent, descent, advance, scale)
+}
+
+/// A cell from the face's ascent/descent (CSS px) and its advance (device px).
+fn cell_geometry(ascent: f32, descent: f32, advance: f32, scale: f32) -> CellMetrics {
+    // The face's own height, with no added leading: the text fills its rows
+    // the way Ghostty's default (`adjust-cell-height` 0) and herdr's grid do.
+    let face = ascent + descent;
+    let height = (face * scale).round().max(1.);
+    // A baseline on a whole device pixel is the sharpest a glyph can be drawn.
+    let baseline = (ascent * scale + (height - face * scale) / 2.).round();
+    let width = advance.round().max(1.);
+    // Ghostty's CoreText path (`font/face/coretext.zig`): centre the face in
+    // the cell, keeping only the part of a leftward shift under a whole pixel
+    // so glyphs keep their subpixel phase without sliding a pixel left.
+    let dx = (width - advance) / 2.;
+    let glyph_x = if dx < 0. { dx - dx.trunc() } else { dx };
+    CellMetrics {
+        width: px(width / scale),
+        height: px(height / scale),
+        glyph_x: px(glyph_x / scale),
+        baseline: px(baseline / scale),
+    }
+}
+
+/// Where a shaped run's glyphs go. GPUI centres a line's ascent and descent
+/// inside the height it is painted with; the cell asks for its own baseline.
+fn text_origin(
+    line: &ShapedLine,
+    origin: Point<Pixels>,
+    cell_h: Pixels,
+    metrics: CellMetrics,
+) -> Point<Pixels> {
+    let gpui_baseline = (cell_h - line.ascent - line.descent) * 0.5 + line.ascent;
+    origin + point(metrics.glyph_x, metrics.baseline - gpui_baseline)
 }
 
 fn cell_font(typeface: &Typeface, bold: bool, italic: bool) -> Font {
@@ -370,6 +438,7 @@ pub(super) fn paint_grid(grid: GridPaint<'_>, window: &mut Window, cx: &mut App)
         Bounds::new(point(x0, y0), size(x1 - x0, y1 - y0))
     };
     let cell = (cell_w, cell_h);
+    let cell_metrics = metrics(window, typeface);
     let font_key = (typeface.family.clone(), typeface.size.to_bits());
 
     {
@@ -436,7 +505,8 @@ pub(super) fn paint_grid(grid: GridPaint<'_>, window: &mut Window, cx: &mut App)
                     sprites::paint(text, Bounds::new(at(*x, y), cell_bounds), *color, window);
                 }
                 RowOp::Text { x, line } => {
-                    let _ = line.paint(at(*x, y), cell_h, TextAlign::Left, None, window, cx);
+                    let origin = text_origin(line, at(*x, y), cell_h, cell_metrics);
+                    let _ = line.paint(origin, cell_h, TextAlign::Left, None, window, cx);
                 }
             }
         }
@@ -491,7 +561,8 @@ pub(super) fn paint_grid(grid: GridPaint<'_>, window: &mut Window, cx: &mut App)
                         &[run],
                         None,
                     );
-                    let _ = line.paint(p, cell_h, TextAlign::Left, None, window, cx);
+                    let origin = text_origin(&line, p, cell_h, cell_metrics);
+                    let _ = line.paint(origin, cell_h, TextAlign::Left, None, window, cx);
                 }
             }
             (true, CursorShape::Bar) => {
@@ -544,7 +615,8 @@ pub(super) fn paint_grid(grid: GridPaint<'_>, window: &mut Window, cx: &mut App)
             snap_box(Bounds::new(bounds.origin, size(line.width, cell_h))),
             paint_color(snapshot.bg),
         ));
-        let _ = line.paint(bounds.origin, cell_h, TextAlign::Left, None, window, cx);
+        let origin = text_origin(&line, bounds.origin, cell_h, cell_metrics);
+        let _ = line.paint(origin, cell_h, TextAlign::Left, None, window, cx);
     }
 
     cursor_at.set(CursorAt {
@@ -558,8 +630,22 @@ pub(super) fn paint_grid(grid: GridPaint<'_>, window: &mut Window, cx: &mut App)
 mod tests {
     use core::prelude::v1::test;
 
-    use super::{contrast_ratio, marked_fg, readable_fg};
+    use super::{cell_geometry, contrast_ratio, marked_fg, readable_fg};
     use crate::term::{Rgb, Snapshot};
+
+    #[test]
+    fn cells_snap_to_whole_device_pixels() {
+        // Maple Mono at 12px on a 2x screen: the face is 15.84 CSS px tall
+        // with a 7.2 CSS px advance, so the box must become 14x32 device px
+        // and the baseline a whole device pixel, or every column and row
+        // lands on its own subpixel offset.
+        let cell = cell_geometry(12.24, 3.6, 14.4, 2.);
+        assert_eq!((f32::from(cell.width), f32::from(cell.height)), (7., 16.));
+        assert_eq!(f32::from(cell.baseline) * 2., 25.);
+        // The narrower cell centres the glyph: only a sub-pixel of the
+        // leftward shift is kept.
+        assert!(f32::from(cell.glyph_x) < 0. && f32::from(cell.glyph_x) >= -0.5);
+    }
 
     #[test]
     fn hidden_cursor_ime_preview_uses_the_terminal_foreground() {
