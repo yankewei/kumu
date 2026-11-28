@@ -581,6 +581,13 @@ impl KumuApp {
         ));
 
         // Probe installed agents and integration status off the UI thread.
+        self.spawn_onboarding_probe(cx);
+        cx.notify();
+    }
+
+    /// Refresh every Agent's installed flag and integration detail off the UI
+    /// thread, then push the result into the open onboarding wizard.
+    fn spawn_onboarding_probe(&mut self, cx: &mut Context<Self>) {
         let probe = cx.background_executor().spawn(async move {
             crate::agent::AGENTS
                 .iter()
@@ -602,7 +609,6 @@ impl KumuApp {
             });
         })
         .detach();
-        cx.notify();
     }
 
     fn clear_onboarding(&mut self, mark_done: bool) {
@@ -680,6 +686,18 @@ impl KumuApp {
                     state.set_step(step);
                     self.push_onboarding_state();
                 }
+            }
+            OnboardingAction::Reprobe => {
+                let Some(state) = self.onboarding_state.as_mut() else {
+                    return;
+                };
+                if state.busy || state.probing {
+                    return;
+                }
+                state.probing = true;
+                self.push_onboarding_state();
+                self.spawn_onboarding_probe(cx);
+                cx.notify();
             }
             OnboardingAction::InstallAllDetected => {
                 let targets: Vec<&'static str> = self

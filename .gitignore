@@ -3,5 +3,8 @@ __pycache__/
 *.pyc
 .DS_Store
 
+# Agent artifacts published into the project root
+.kumu/
+
 # pen.dev screenshot/export scratch
 design/todo-exports/

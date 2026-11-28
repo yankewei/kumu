@@ -75,6 +75,26 @@ impl OnboardingStep {
         }
     }
 
+    pub fn heading(self) -> &'static str {
+        match self {
+            Self::Agents => "接入本机编码 Agent",
+            Self::Notifications => "配置后台通知提醒",
+            Self::Workspace => "打开项目与首个 Agent 窗格",
+            Self::Artifacts => "体验 Artifacts 阅读页",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Agents => "自动注册完成/等待通知钩子，并注入 Kumu MCP 工具与配套 Skills。",
+            Self::Notifications => {
+                "当 Agent 完成任务、等待权限或需要输入时，在后台发送 macOS 系统通知。"
+            }
+            Self::Workspace => "选择一个代码仓库目录并启动 Agent，随时可用 ⌘D 拆分多窗格并行协作。",
+            Self::Artifacts => "方案、评审报告与可交互 HTML 原型会在右侧抽屉按会话归档并原生渲染。",
+        }
+    }
+
     pub fn next(self) -> Option<Self> {
         match self {
             Self::Agents => Some(Self::Notifications),
@@ -157,6 +177,23 @@ impl OnboardingAgentRow {
         );
         let skills_ok = matches!(self.detail.skills, Ok(Status::Registered));
         notify_ok && mcp_ok && skills_ok
+    }
+
+    pub fn needs_repair(&self) -> bool {
+        matches!(self.detail.notify, Ok(Status::NeedsRepair))
+            || matches!(
+                self.detail.mcp,
+                McpState::Supported(Ok(Status::NeedsRepair))
+            )
+            || matches!(self.detail.skills, Ok(Status::NeedsRepair))
+    }
+
+    /// A probe or install reported an error for at least one component, so the
+    /// row needs another attempt rather than a first-time install.
+    pub fn has_error(&self) -> bool {
+        self.detail.notify.is_err()
+            || matches!(self.detail.mcp, McpState::Supported(Err(_)))
+            || self.detail.skills.is_err()
     }
 }
 
@@ -333,6 +370,8 @@ pub enum OnboardingAction {
     NextStep,
     PrevStep,
     GoToStep(OnboardingStep),
+    /// Read every Agent's status again without writing any configuration.
+    Reprobe,
     InstallAllDetected,
     InstallOne(&'static str),
     SetNotificationsEnabled(bool),
@@ -368,11 +407,14 @@ mod view {
         OnboardingHostEvent, OnboardingState, OnboardingStep,
     };
     use crate::agent::integration::{McpState, Status};
+    use crate::nsh_ui::assets::icon_svg;
     use crate::nsh_ui::components::{
-        ButtonVariant, PillTone, body_text, kumu_agent_logo, kumu_button, kumu_switch_bare,
-        meta_text, pill, row_title, section_title,
+        ButtonVariant, ControlTone, PillTone, kumu_agent_logo, kumu_button, kumu_icon_button,
+        kumu_switch_bare, meta_text, pill, row_title, section_title,
     };
-    use crate::nsh_ui::theme::{success_color, text_xs_size, warning_color};
+    use crate::nsh_ui::theme::{
+        TOKEN_ACCENT_PILL_BG, kumu_color, link_color, success_color, text_xs_size, warning_color,
+    };
 
     const STEPPER_TRANSITION_MS: f32 = 120.0;
 
@@ -395,6 +437,41 @@ mod view {
         !installed.is_empty() && !installed.iter().all(|a| a.is_fully_registered())
     }
 
+    fn step_subtitle(state: &OnboardingState, step: OnboardingStep) -> String {
+        match step {
+            OnboardingStep::Agents => {
+                if state.probing {
+                    "检测中…".into()
+                } else {
+                    let installed = state.installed_agents();
+                    if installed.is_empty() {
+                        "未检测到 CLI".into()
+                    } else {
+                        let ready = installed.iter().filter(|a| a.is_fully_registered()).count();
+                        format!("{ready}/{} 已就绪", installed.len())
+                    }
+                }
+            }
+            OnboardingStep::Notifications => {
+                if state.notifications_enabled {
+                    "已开启".into()
+                } else {
+                    "已关闭".into()
+                }
+            }
+            OnboardingStep::Workspace => {
+                if state.created_pane_agent.is_some() {
+                    "已启动窗格".into()
+                } else if let Some(name) = &state.project_name {
+                    name.clone()
+                } else {
+                    "未选择项目".into()
+                }
+            }
+            OnboardingStep::Artifacts => "内置示例".into(),
+        }
+    }
+
     fn render_feedback_banner(msg: FeedbackMessage) -> AnyElement {
         let tone_color: fn() -> AdaptiveColor = match msg.tone {
             FeedbackTone::Success => success_color,
@@ -411,9 +488,9 @@ mod view {
             .px_2p5()
             .py_1p5()
             .rounded(px(6.0))
-            .bg(move || tone_color().opacity(0.10))
+            .bg(move || tone_color().opacity(0.12))
             .border_1()
-            .border_color(move || tone_color().opacity(0.28))
+            .border_color(move || tone_color().opacity(0.30))
             .child(
                 text(msg.text)
                     .text_size(text_xs_size)
@@ -422,45 +499,42 @@ mod view {
             .into_element()
     }
 
-    fn component_badge(label: &'static str, status: &Result<Status, String>) -> AnyElement {
-        let (tone_color, suffix): (fn() -> AdaptiveColor, &'static str) = match status {
-            Ok(Status::Registered) => (success_color, "✓"),
-            Ok(Status::NeedsRepair) => (warning_color, "!"),
-            Ok(Status::Missing) => (|| active_theme().muted_foreground, "·"),
-            Err(_) => (|| active_theme().destructive, "×"),
+    fn component_status_text(label: &'static str, status: &Result<Status, String>) -> AnyElement {
+        let (tone_color, suffix, emphasized): (fn() -> AdaptiveColor, Option<&'static str>, bool) =
+            match status {
+                Ok(Status::Registered) => (success_color, Some("✓"), false),
+                Ok(Status::NeedsRepair) => (warning_color, Some("需修复"), true),
+                Ok(Status::Missing) => (|| active_theme().muted_foreground, None, false),
+                Err(_) => (|| active_theme().destructive, Some("失败"), true),
+            };
+        let label_text = match suffix {
+            Some(suffix) => format!("{label} {suffix}"),
+            None => label.to_owned(),
         };
-        view()
-            .flex_row()
-            .items_center()
-            .px_1p5()
-            .py_0p5()
-            .rounded(px(4.0))
-            .bg(move || tone_color().opacity(0.12))
-            .child(
-                text(format!("{label} {suffix}"))
-                    .text_size(text_xs_size)
-                    .text_color(tone_color),
-            )
-            .into_element()
+        let mut t = text(label_text)
+            .text_size(text_xs_size)
+            .text_color(tone_color);
+        if emphasized {
+            t = t.font_weight(FontWeight::MEDIUM);
+        }
+        t.into_element()
     }
 
-    fn mcp_badge(mcp: &McpState) -> AnyElement {
+    fn mcp_status_text(mcp: &McpState) -> AnyElement {
         match mcp {
-            McpState::Supported(res) => component_badge("MCP", res),
-            McpState::ExtensionPartial => view()
-                .flex_row()
-                .items_center()
-                .px_1p5()
-                .py_0p5()
-                .rounded(px(4.0))
-                .bg(move || success_color().opacity(0.12))
-                .child(
-                    text("MCP 内置")
-                        .text_size(text_xs_size)
-                        .text_color(success_color),
-                )
+            McpState::Supported(res) => component_status_text("MCP", res),
+            McpState::ExtensionPartial => text("MCP 内置")
+                .text_size(text_xs_size)
+                .text_color(success_color)
                 .into_element(),
         }
+    }
+
+    fn status_sep() -> AnyElement {
+        text("·")
+            .text_size(text_xs_size)
+            .text_color(move || active_theme().muted_foreground.opacity(0.5))
+            .into_element()
     }
 
     fn agent_choice_button(
@@ -469,15 +543,30 @@ mod view {
         tx: Option<UnboundedSender<OnboardingAction>>,
     ) -> AnyElement {
         let id = row.id;
-        let base = button()
+        button()
+            .accessibility_label(format!("选择 {}", row.name))
+            .selected(selected)
             .flex_row()
             .items_center()
             .gap_1p5()
-            .px_2()
-            .py_1()
-            .rounded(move || active_theme().radius)
+            .px_2p5()
+            .py_1p5()
+            .rounded(px(7.0))
             .border_1()
-            .border_color(move || active_theme().border)
+            .border_color(move || {
+                if selected {
+                    active_theme().primary
+                } else {
+                    active_theme().border
+                }
+            })
+            .bg(move || {
+                if selected {
+                    kumu_color(TOKEN_ACCENT_PILL_BG, |t| t.accent)
+                } else {
+                    active_theme().background
+                }
+            })
             .active(|s| s.opacity(0.75))
             .focus_visible(|s| {
                 s.outline(px(2.0))
@@ -486,29 +575,58 @@ mod view {
             .when(!reduce_motion(), |s| {
                 s.transition_colors().duration(STEPPER_TRANSITION_MS)
             })
-            .hover(|s| s.bg(move || active_theme().accent))
+            .hover(move |s| {
+                s.bg(move || {
+                    if selected {
+                        kumu_color(TOKEN_ACCENT_PILL_BG, |t| t.accent)
+                    } else {
+                        active_theme().accent
+                    }
+                })
+            })
             .on_press(move || send(&tx, OnboardingAction::SelectAgent(id)))
-            .child(kumu_agent_logo(row.id, row.logo));
+            .child(kumu_agent_logo(row.id, row.logo))
+            .child(
+                text(row.name)
+                    .text_size(text_xs_size)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || active_theme().foreground),
+            )
+            .into_element()
+    }
 
-        if selected {
-            base.bg(move || active_theme().secondary)
-                .child(
-                    text(row.name)
-                        .text_size(text_xs_size)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || active_theme().secondary_foreground),
-                )
-                .into_element()
-        } else {
-            base.bg(move || active_theme().background)
-                .child(
-                    text(row.name)
-                        .text_size(text_xs_size)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || active_theme().foreground),
-                )
-                .into_element()
-        }
+    fn shortcut_cell(label: &'static str, keys: &'static str) -> AnyElement {
+        view()
+            .flex_1()
+            .min_w_0()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2p5()
+            .py_2()
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(move || active_theme().border)
+            .bg(move || active_theme().background)
+            .child(meta_text(label))
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(move || active_theme().border)
+                    .bg(move || active_theme().muted)
+                    .child(
+                        text(keys)
+                            .app_class("font-mono")
+                            .text_size(text_xs_size)
+                            .text_color(move || active_theme().foreground),
+                    ),
+            )
+            .into_element()
     }
 
     #[component]
@@ -539,30 +657,38 @@ mod view {
         let tx_steps = tx.clone();
         let tx_body = tx.clone();
 
-        let header = view()
-            .flex_row()
-            .items_center()
-            .justify_between()
+        // Left rail: brand + 4-step vertical nav + skip footer.
+        let brand = view()
+            .flex_col()
+            .gap_0p5()
+            .px_2()
+            .pb_4()
             .child(
                 view()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(section_title("欢迎使用 Kumu"))
-                    .child(meta_text(move || {
-                        let s = state.get();
-                        format!(
-                            "第 {} / {} 步 · {}",
-                            s.step.index() + 1,
-                            OnboardingStep::ALL.len(),
-                            s.step.label()
-                        )
-                    })),
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_shrink_0()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(6.0))
+                            .bg(move || active_theme().primary)
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text("K")
+                                    .text_size(text_xs_size)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(move || active_theme().primary_foreground),
+                            ),
+                    )
+                    .child(section_title("欢迎使用 Kumu")),
             )
-            .child(kumu_button("关闭", ButtonVariant::Ghost).on_press(move || {
-                send(&tx_close, OnboardingAction::DismissOnce);
-            }));
+            .child(view().pl(px(30.0)).child(meta_text("4 步完成环境配置")));
 
-        let stepper = view().flex_row().gap_1p5().children(
+        let step_nav = view().flex_1().flex_col().gap_1().children(
             OnboardingStep::ALL
                 .into_iter()
                 .map(move |step| {
@@ -574,77 +700,214 @@ mod view {
                         let s = state.get();
                         let is_active = s.step == step;
                         let is_done = s.step_completed(step);
-                        let label = if is_done {
-                            format!("✓ {step_label}")
+                        let subtitle = step_subtitle(&s, step);
+
+                        let indicator: AnyElement = if is_done {
+                            icon_svg("icons/check.svg", 11.0)
+                                .text_color(move || {
+                                    if is_active {
+                                        active_theme().primary_foreground
+                                    } else {
+                                        success_color()
+                                    }
+                                })
+                                .into_element()
                         } else {
-                            format!("{step_num}. {step_label}")
+                            text(step_num.to_string())
+                                .text_size(text_xs_size)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || {
+                                    if is_active {
+                                        active_theme().primary_foreground
+                                    } else {
+                                        active_theme().muted_foreground
+                                    }
+                                })
+                                .into_element()
                         };
-                        let mut label_el = text(label).text_size(text_xs_size);
-                        if is_active {
-                            label_el = label_el
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || active_theme().foreground);
-                        } else if is_done {
-                            label_el = label_el.text_color(success_color);
-                        } else {
-                            label_el = label_el.text_color(move || active_theme().muted_foreground);
-                        }
-                        let mut btn = button()
-                            .flex_1()
-                            .flex_row()
+
+                        let dot = view()
+                            .flex_shrink_0()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .mt_0p5()
+                            .rounded(px(999.0))
+                            .border_1()
                             .items_center()
                             .justify_center()
-                            .px_2()
-                            .py_1()
-                            .rounded(move || active_theme().radius)
-                            .border_1()
                             .border_color(move || {
                                 if is_active {
-                                    active_theme().border
+                                    active_theme().primary
+                                } else if is_done {
+                                    success_color().opacity(0.32)
                                 } else {
-                                    AdaptiveColor::TRANSPARENT
+                                    active_theme().input
                                 }
                             })
                             .bg(move || {
                                 if is_active {
-                                    active_theme().accent
+                                    active_theme().primary
+                                } else if is_done {
+                                    success_color().opacity(0.14)
                                 } else {
-                                    active_theme().muted
+                                    AdaptiveColor::TRANSPARENT
                                 }
                             })
-                            .hover(|s| s.bg(move || active_theme().accent))
+                            .child(indicator);
+
+                        let label_el = text(step_label)
+                            .text_size(text_xs_size)
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(move || {
+                                if is_active || is_done {
+                                    active_theme().foreground
+                                } else {
+                                    active_theme().muted_foreground
+                                }
+                            });
+
+                        button()
+                            .accessibility_label(format!(
+                                "第 {step_num} 步：{step_label}，{subtitle}"
+                            ))
+                            .selected(is_active)
+                            .w_full()
+                            .flex_row()
+                            .items_start()
+                            .gap_2p5()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(px(7.0))
+                            .bg(move || {
+                                if is_active {
+                                    active_theme().sidebar_accent
+                                } else {
+                                    AdaptiveColor::TRANSPARENT
+                                }
+                            })
+                            .hover(move |s| {
+                                s.bg(move || {
+                                    if is_active {
+                                        active_theme().sidebar_accent
+                                    } else {
+                                        active_theme().sidebar_accent.opacity(0.55)
+                                    }
+                                })
+                            })
+                            .active(|s| s.opacity(0.8))
+                            .focus_visible(|s| {
+                                s.outline(px(2.0))
+                                    .outline_color(move || active_theme().ring)
+                            })
                             .when(!reduce_motion(), |s| {
                                 s.transition_colors().duration(STEPPER_TRANSITION_MS)
                             })
-                            .on_press(move || send(&tx_click, OnboardingAction::GoToStep(step)));
-                        btn = btn.child(label_el);
-                        btn.into_element()
+                            .on_press(move || send(&tx_click, OnboardingAction::GoToStep(step)))
+                            .child(dot)
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(label_el)
+                                    .child(meta_text(subtitle).app_class("truncate")),
+                            )
+                            .into_element()
                     })
                 })
                 .collect::<Vec<_>>(),
         );
 
-        let content = scroll()
-            .flex_1()
-            .min_h(px(260.0))
-            .max_h(px(380.0))
-            .child(dynamic(move || render_step(state.get(), tx_body.clone())));
+        let sidebar_footer = view()
+            .flex_shrink_0()
+            .pt_2p5()
+            .border_t_1()
+            .border_t_color(move || active_theme().sidebar_border)
+            .child(
+                kumu_button("跳过，不再显示", ButtonVariant::Ghost)
+                    .w_full()
+                    .py_1p5()
+                    .justify_start()
+                    .on_press(move || send(&tx_skip, OnboardingAction::SkipForever)),
+            );
 
-        let footer = view()
+        let sidebar = view()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(196.0))
+            .h_full()
+            .px_3()
+            .pt(px(18.0))
+            .pb(px(14.0))
+            .bg(move || active_theme().sidebar)
+            .border_r_1()
+            .border_r_color(move || active_theme().sidebar_border)
+            .child(brand)
+            .child(step_nav)
+            .child(sidebar_footer);
+
+        // Right column: fixed header + independently scrollable body + fixed footer.
+        let main_header = view()
             .flex_row()
+            .flex_shrink_0()
+            .items_start()
+            .justify_between()
+            .gap_3()
+            .px_5()
+            .pt_4()
+            .pb_3()
+            .border_b_1()
+            .border_b_color(move || active_theme().border)
+            .child(
+                view()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(section_title(move || state.get().step.heading()))
+                    .child(meta_text(move || state.get().step.description())),
+            )
+            .child(kumu_icon_button(
+                "关闭（Esc）",
+                icon_svg("icons/x.svg", 14.0).text_color(move || active_theme().muted_foreground),
+                ControlTone::Default,
+                move || send(&tx_close, OnboardingAction::DismissOnce),
+            ));
+
+        let main_body = scroll().flex_1().min_h(px(0.0)).w_full().child(
+            view()
+                .w_full()
+                .px_5()
+                .py_4()
+                .child(dynamic(move || render_step(state.get(), tx_body.clone()))),
+        );
+
+        let main_footer = view()
+            .flex_row()
+            .flex_shrink_0()
             .items_center()
             .justify_between()
-            .pt_2()
+            .px_5()
+            .py_3()
             .border_t_1()
-            .border_color(move || active_theme().border)
-            .child(
-                kumu_button("跳过，不再显示", ButtonVariant::Ghost).on_press(move || {
-                    send(&tx_skip, OnboardingAction::SkipForever);
-                }),
-            )
+            .border_t_color(move || active_theme().border)
+            .child(meta_text(move || {
+                let s = state.get();
+                format!(
+                    "第 {} / {} 步",
+                    s.step.index() + 1,
+                    OnboardingStep::ALL.len()
+                )
+            }))
             .child(
                 view()
                     .flex_row()
+                    .items_center()
                     .gap_2()
                     .child(dynamic(move || {
                         let tx_prev = tx_prev.clone();
@@ -681,21 +944,31 @@ mod view {
                     })),
             );
 
-        let card = view()
+        let main_col = view()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex_col()
-            .w(px(580.0))
-            .p_5()
-            .gap_3()
+            .bg(move || active_theme().popover)
+            .child(main_header)
+            .child(main_body)
+            .child(main_footer);
+
+        let card = view()
+            .flex_row()
+            .w(px(680.0))
+            .h(px(480.0))
+            .app_class("max-w-[94%] max-h-[86%]")
             .rounded(px(12.0))
             .bg(move || active_theme().popover)
             .border_1()
             .border_color(move || active_theme().border)
             .shadow_lg()
+            .overflow_hidden()
             .role(AccessibilityRole::Dialog)
-            .child(header)
-            .child(stepper)
-            .child(content)
-            .child(footer);
+            .label("欢迎使用 Kumu")
+            .child(sidebar)
+            .child(main_col);
 
         view()
             .relative()
@@ -736,149 +1009,215 @@ mod view {
         state: OnboardingState,
         tx: Option<UnboundedSender<OnboardingAction>>,
     ) -> AnyElement {
-        let installed: Vec<_> = state
-            .agents
-            .iter()
-            .filter(|a| a.installed)
-            .cloned()
-            .collect();
-        let not_installed_count = state.agents.len().saturating_sub(installed.len());
-
-        let mut col = view()
-            .flex_col()
-            .gap_2p5()
-            .child(body_text(
-                "接入后，Kumu 会自动接收 Agent 的完成/等待通知，并注入 MCP 工具与配套 Skills。",
-            ))
-            .child(meta_text(
-                "注意：点击接入会向对应 Agent 的配置文件写入通知钩子、MCP 配置与 Skills 软链。",
-            ));
-
         if state.probing {
-            return col
+            return view()
+                .flex_col()
+                .w_full()
+                .p_4()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || active_theme().border)
+                .bg(move || active_theme().background)
                 .child(meta_text("正在检测本机已安装的编码 Agent…"))
                 .into_element();
         }
 
+        let installed: Vec<_> = state.installed_agents().into_iter().cloned().collect();
+        let not_installed_count = state.agents.len().saturating_sub(installed.len());
+
         if installed.is_empty() {
-            return col
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_1()
-                        .p_3()
-                        .rounded(px(8.0))
-                        .bg(move || active_theme().muted)
-                        .child(row_title("暂未检测到支持的编码 Agent CLI"))
-                        .child(meta_text(
-                            "可先安装 Claude Code、Codex、OpenCode、Cursor CLI、Antigravity CLI 等，稍后随时通过 ⌘K 或 `kumu integration install` 完成接入。",
-                        )),
-                )
-                .into_element();
-        }
-
-        let all_done = installed.iter().all(|a| a.is_fully_registered());
-        let tx_all = tx.clone();
-        col = col.child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    kumu_button(
-                        if state.busy {
-                            "正在接入…"
-                        } else if all_done {
-                            "已全部接入（可重新检查）"
-                        } else {
-                            "一键接入全部已安装 Agent"
-                        },
-                        if all_done {
-                            ButtonVariant::Default
-                        } else {
-                            ButtonVariant::Primary
-                        },
-                    )
-                    .disabled(state.busy)
-                    .on_press(move || send(&tx_all, OnboardingAction::InstallAllDetected)),
-                )
-                .child(meta_text(format!(
-                    "已检测到 {} 个 Agent（另有 {} 个未安装）",
-                    installed.len(),
-                    not_installed_count
-                ))),
-        );
-
-        for row in installed {
-            let tx_one = tx.clone();
-            let id = row.id;
-            let done = row.is_fully_registered();
-            let feedback = row.last_feedback.clone();
-            let mut item = view()
+            return view()
                 .flex_col()
+                .w_full()
                 .gap_1p5()
-                .p_2p5()
+                .p_4()
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(move || active_theme().border)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2p5()
-                                .child(kumu_agent_logo(row.id, row.logo))
-                                .child(
-                                    view()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .child(row_title(row.name))
-                                                .child(pill(
-                                                    if done { "就绪" } else { "待接入" },
-                                                    if done {
-                                                        PillTone::Accent
-                                                    } else {
-                                                        PillTone::Neutral
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(component_badge("通知", &row.detail.notify))
-                                                .child(mcp_badge(&row.detail.mcp))
-                                                .child(component_badge(
-                                                    "Skills",
-                                                    &row.detail.skills,
-                                                )),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            kumu_button(
-                                if done { "重新接入" } else { "接入" },
-                                ButtonVariant::Outline,
-                            )
+                .bg(move || active_theme().background)
+                .child(row_title("暂未检测到支持的编码 Agent CLI"))
+                .child(meta_text(
+                    "可先安装 Claude Code、Codex、OpenCode、Cursor CLI 或 Antigravity CLI，稍后随时通过 ⌘K 或 `kumu integration install` 完成接入。",
+                ))
+                .into_element();
+        }
+
+        let ready_count = installed.iter().filter(|a| a.is_fully_registered()).count();
+        let all_done = ready_count == installed.len();
+        let tx_all = tx.clone();
+
+        let summary_bar = view()
+            .flex_row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_2p5()
+            .rounded(px(8.0))
+            .bg(move || active_theme().muted)
+            .child(
+                view()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(row_title(format!(
+                        "已检测到 {} 个 Agent · {} 个已就绪",
+                        installed.len(),
+                        ready_count
+                    )))
+                    .child(meta_text(if all_done {
+                        "各组件已全部就绪；重新检测只读取状态，不会改写 Agent 配置"
+                    } else {
+                        "点击接入将写入对应 Agent 的通知钩子、MCP 配置与 Skills 软链"
+                    })),
+            )
+            .child(
+                kumu_button(
+                    if state.busy {
+                        "正在接入…"
+                    } else if all_done {
+                        "重新检测"
+                    } else {
+                        "一键接入全部"
+                    },
+                    if all_done {
+                        ButtonVariant::Default
+                    } else {
+                        ButtonVariant::Primary
+                    },
+                )
+                .flex_shrink_0()
+                .disabled(state.busy)
+                .on_press(move || {
+                    send(
+                        &tx_all,
+                        if all_done {
+                            OnboardingAction::Reprobe
+                        } else {
+                            OnboardingAction::InstallAllDetected
+                        },
+                    );
+                }),
+            );
+
+        let mut list_card = view()
+            .flex_col()
+            .w_full()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(move || active_theme().border)
+            .bg(move || active_theme().background)
+            .overflow_hidden();
+
+        for (idx, row) in installed.into_iter().enumerate() {
+            let tx_one = tx.clone();
+            let id = row.id;
+            let done = row.is_fully_registered();
+            let repair = !done && row.needs_repair();
+            let errored = !done && row.has_error();
+            let feedback = row.last_feedback.clone();
+            let btn_label = if done {
+                "重新接入"
+            } else if errored {
+                "重试"
+            } else if repair {
+                "修复"
+            } else {
+                "接入"
+            };
+            let btn_variant = if done {
+                ButtonVariant::Ghost
+            } else {
+                ButtonVariant::Outline
+            };
+
+            let mut item = view().flex_col().w_full().gap_2().px_3().py_2p5();
+            if idx > 0 {
+                item = item
+                    .border_t_1()
+                    .border_t_color(move || active_theme().border);
+            }
+            item = item.child(
+                view()
+                    .flex_row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2p5()
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .child(kumu_agent_logo(row.id, row.logo))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(row_title(row.name))
+                                            .child(pill(
+                                                if done { "已就绪" } else { "待接入" },
+                                                if done {
+                                                    PillTone::Accent
+                                                } else {
+                                                    PillTone::Neutral
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(component_status_text(
+                                                "通知",
+                                                &row.detail.notify,
+                                            ))
+                                            .child(status_sep())
+                                            .child(mcp_status_text(&row.detail.mcp))
+                                            .child(status_sep())
+                                            .child(component_status_text(
+                                                "Skills",
+                                                &row.detail.skills,
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        kumu_button(btn_label, btn_variant)
+                            .flex_shrink_0()
                             .disabled(state.busy)
                             .on_press(move || send(&tx_one, OnboardingAction::InstallOne(id))),
-                        ),
-                );
+                    ),
+            );
             if let Some(msg) = feedback {
                 item = item.child(render_feedback_banner(msg));
             }
-            col = col.child(item);
+            list_card = list_card.child(item);
+        }
+
+        let mut col = view()
+            .flex_col()
+            .w_full()
+            .gap_3()
+            .child(summary_bar)
+            .child(list_card);
+
+        if not_installed_count > 0 {
+            col = col.child(meta_text(format!(
+                "另有 {not_installed_count} 个支持的 Agent 未在本机检测到，安装后可在设置页随时接入。"
+            )));
         }
 
         col.into_element()
@@ -896,13 +1235,47 @@ mod view {
         let enabled = state.notifications_enabled;
         let sound = state.notification_sound;
 
-        let sound_row = view()
+        let enable_row = view()
             .flex_row()
+            .w_full()
             .items_center()
             .justify_between()
+            .gap_3()
+            .px_3p5()
+            .py_3()
+            .child(
+                view()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(row_title("启用 Agent 通知"))
+                    .child(meta_text("关闭后仅保留侧栏状态，不发送系统横幅通知")),
+            )
+            .child(
+                kumu_switch_bare(move || enabled).on_change(move |checked: &bool| {
+                    send(
+                        &tx_enable,
+                        OnboardingAction::SetNotificationsEnabled(*checked),
+                    );
+                }),
+            );
+
+        let sound_row = view()
+            .flex_row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3p5()
+            .py_3()
+            .border_t_1()
+            .border_t_color(move || active_theme().border)
             .when(!enabled, |s| s.opacity(0.5))
             .child(
                 view()
+                    .flex_1()
+                    .min_w_0()
                     .flex_col()
                     .gap_0p5()
                     .child(row_title("播放提示音"))
@@ -918,62 +1291,46 @@ mod view {
 
         let mut col = view()
             .flex_col()
+            .w_full()
             .gap_3()
-            .child(body_text(
-                "当 Agent 完成任务、等待权限或需要输入时，Kumu 会在后台发送 macOS 系统通知，前台显示轻量提醒。",
-            ))
             .child(
                 view()
                     .flex_col()
-                    .gap_2()
-                    .p_3()
+                    .w_full()
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(move || active_theme().border)
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                view()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(row_title("启用 Agent 通知"))
-                                    .child(meta_text("关闭后仅保留侧栏状态，不弹通知")),
-                            )
-                            .child(kumu_switch_bare(move || enabled).on_change(
-                                move |checked: &bool| {
-                                    send(
-                                        &tx_enable,
-                                        OnboardingAction::SetNotificationsEnabled(*checked),
-                                    );
-                                },
-                            )),
-                    )
+                    .bg(move || active_theme().background)
+                    .overflow_hidden()
+                    .child(enable_row)
                     .child(sound_row),
             )
             .child(
                 view()
                     .flex_row()
+                    .items_center()
                     .gap_2()
                     .child(
-                        kumu_button("发送测试通知", ButtonVariant::Default)
-                            .on_press(move || send(&tx_test, OnboardingAction::SendTestNotification)),
+                        kumu_button("发送测试通知", ButtonVariant::Default).on_press(move || {
+                            send(&tx_test, OnboardingAction::SendTestNotification)
+                        }),
                     )
                     .child(
-                        kumu_button("打开系统通知设置", ButtonVariant::Outline).on_press(move || {
-                            send(&tx_sys, OnboardingAction::OpenSystemNotificationSettings);
-                        }),
+                        kumu_button("打开系统通知设置", ButtonVariant::Outline).on_press(
+                            move || {
+                                send(&tx_sys, OnboardingAction::OpenSystemNotificationSettings);
+                            },
+                        ),
                     ),
-            )
-            .child(meta_text(
-                "提示：macOS 仅对打包后的 Kumu.app 弹出系统通知权限与横幅（开发模式 cargo run 不会弹窗）。",
-            ));
+            );
 
         if let Some(msg) = state.notification_feedback {
             col = col.child(render_feedback_banner(msg));
         }
+
+        col = col.child(meta_text(
+            "提示：macOS 仅对打包后的 Kumu.app 弹出系统通知权限与横幅（开发模式 cargo run 不会弹窗）。",
+        ));
 
         col.into_element()
     }
@@ -984,12 +1341,7 @@ mod view {
     ) -> AnyElement {
         let tx_pick = tx.clone();
         let tx_open = tx.clone();
-        let installed: Vec<_> = state
-            .agents
-            .iter()
-            .filter(|a| a.installed)
-            .cloned()
-            .collect();
+        let installed: Vec<_> = state.installed_agents().into_iter().cloned().collect();
         let selected = state.selected_agent;
         let already_created = state.created_pane_agent.is_some();
 
@@ -1002,40 +1354,70 @@ mod view {
             .clone()
             .unwrap_or_else(|| "点击右侧按钮选择一个代码仓库目录".into());
 
-        let mut col = view()
+        let project_section = view()
             .flex_col()
-            .gap_3()
-            .child(body_text(
-                "选择一个项目目录，并启动你的第一个编码 Agent 窗格（随时可用 ⌘D 向右拆分多个 Agent 并行协作）。",
-            ))
+            .w_full()
+            .gap_1p5()
+            .child(row_title("目标项目"))
             .child(
                 view()
                     .flex_row()
+                    .w_full()
                     .items_center()
                     .justify_between()
-                    .p_3()
+                    .gap_3()
+                    .px_3p5()
+                    .py_3()
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(move || active_theme().border)
+                    .bg(move || active_theme().background)
                     .child(
                         view()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(row_title(project_title))
-                            .child(meta_text(project_desc)),
+                            .flex_1()
+                            .min_w_0()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                view()
+                                    .flex_shrink_0()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(6.0))
+                                    .bg(move || active_theme().muted)
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        icon_svg("icons/folder.svg", 14.0)
+                                            .text_color(move || active_theme().muted_foreground),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(row_title(project_title).app_class("truncate"))
+                                    .child(meta_text(project_desc).app_class("truncate")),
+                            ),
                     )
                     .child(
-                        kumu_button("选择项目目录", ButtonVariant::Outline)
+                        kumu_button("选择目录", ButtonVariant::Outline)
+                            .flex_shrink_0()
                             .on_press(move || send(&tx_pick, OnboardingAction::PickProject)),
                     ),
             );
+
+        let mut col = view().flex_col().w_full().gap_3().child(project_section);
 
         if installed.is_empty() {
             col = col.child(meta_text(
                 "未检测到已安装的 Agent CLI，可先使用默认 Shell 窗格，直接进入下一步。",
             ));
         } else {
-            let mut choices = view().flex_row().flex_wrap().gap_1p5();
+            let mut choices = view().flex_row().flex_wrap().gap_2();
             for row in &installed {
                 let is_selected = selected == Some(row.id);
                 choices = choices.child(agent_choice_button(row, is_selected, tx.clone()));
@@ -1049,6 +1431,7 @@ mod view {
                 .child(
                     view()
                         .flex_col()
+                        .w_full()
                         .gap_1p5()
                         .child(row_title("选择要启动的 Agent"))
                         .child(choices),
@@ -1073,33 +1456,84 @@ mod view {
 
     fn render_artifacts_step(tx: Option<UnboundedSender<OnboardingAction>>) -> AnyElement {
         let tx_preview = tx.clone();
-        view()
+
+        let preview_card = view()
             .flex_col()
-            .gap_3()
-            .child(body_text(
-                "当 Agent 输出方案、评审报告或可交互 HTML 原型时，Kumu 会在右侧 Artifacts 抽屉按会话归档，并用原生阅读页与内嵌 WebView 渲染。",
-            ))
+            .w_full()
+            .gap_2p5()
+            .p_3p5()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(move || active_theme().border)
+            .bg(move || active_theme().background)
+            .child(
+                view()
+                    .flex_row()
+                    .items_start()
+                    .gap_2p5()
+                    .child(
+                        view()
+                            .flex_shrink_0()
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .rounded(px(7.0))
+                            .bg(move || kumu_color(TOKEN_ACCENT_PILL_BG, |t| t.accent))
+                            .items_center()
+                            .justify_center()
+                            .child(icon_svg("icons/artifact.svg", 15.0).text_color(link_color)),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(row_title("内置示例：Kumu 快速上手指南"))
+                            .child(meta_text(
+                                "纯内存渲染，不会向你的项目写入任何文件；关闭阅读页后可立即开始工作。",
+                            )),
+                    ),
+            )
+            .child(
+                kumu_button("预览示例 Artifact", ButtonVariant::Default).on_press(move || {
+                    send(&tx_preview, OnboardingAction::PreviewSampleArtifact)
+                }),
+            );
+
+        let shortcuts = view()
+            .flex_col()
+            .w_full()
+            .gap_1p5()
+            .child(row_title("常用快捷键"))
             .child(
                 view()
                     .flex_col()
+                    .w_full()
                     .gap_2()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(move || active_theme().border)
-                    .child(row_title("内置示例：Kumu 快速上手指南"))
-                    .child(meta_text(
-                        "纯内存预览，不会向你的项目写入任何文件；预览页关闭后可随时继续使用 Kumu。",
-                    ))
                     .child(
-                        kumu_button("预览示例 Artifact", ButtonVariant::Default).on_press(
-                            move || send(&tx_preview, OnboardingAction::PreviewSampleArtifact),
-                        ),
+                        view()
+                            .flex_row()
+                            .w_full()
+                            .gap_2()
+                            .child(shortcut_cell("快捷命令面板", "⌘ K"))
+                            .child(shortcut_cell("向右拆分窗格", "⌘ D")),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .w_full()
+                            .gap_2()
+                            .child(shortcut_cell("最大化 / 还原", "⌘ ⇧ ↩"))
+                            .child(shortcut_cell("打开设置", "⌘ ,")),
                     ),
-            )
-            .child(meta_text(
-                "常用快捷键：⌘K 命令面板 · ⌘D 拆分窗格 · ⌘⇧Enter 最大化窗格 · ⌘, 设置。点击「完成引导」后不再自动弹出。",
-            ))
+            );
+
+        view()
+            .flex_col()
+            .w_full()
+            .gap_3()
+            .child(preview_card)
+            .child(shortcuts)
             .into_element()
     }
 }
@@ -1283,5 +1717,105 @@ mod tests {
 
         state.created_pane_agent = Some("codex");
         assert!(state.step_completed(OnboardingStep::Workspace));
+    }
+
+    #[test]
+    fn onboarding_view_renders_and_emits_navigation_actions() {
+        use nsh_engine::EngineConfig;
+
+        let mut initial =
+            OnboardingState::new(true, true, Some("kumu".into()), Some("/tmp/kumu".into()));
+        initial.apply_probe(vec![(
+            "codex",
+            true,
+            IntegrationDetail {
+                notify: Ok(Status::Registered),
+                mcp: McpState::Supported(Ok(Status::Registered)),
+                skills: Ok(Status::NeedsRepair),
+            },
+        )]);
+        let mut ready = initial.clone();
+        for row in &mut ready.agents {
+            if row.id == "codex" {
+                row.detail.skills = Ok(Status::Registered);
+            }
+        }
+
+        let (events_tx, events_rx) = unbounded::<OnboardingHostEvent>();
+        let (actions_tx, mut actions_rx) = unbounded::<OnboardingAction>();
+        let mount_id = MOUNTS.register(OnboardingMount {
+            initial,
+            events_rx,
+            actions_tx,
+        });
+        let root = nsh_core::element::Root::new::<view::OnboardingRoot>(move || {
+            view::OnboardingRootProps {
+                mount_id: mount_id.into(),
+            }
+        });
+        let mut app = nsh_testing::Headless::start(EngineConfig::new(root))
+            .expect("start onboarding NSH view");
+
+        app.wait_for("接入本机编码 Agent").expect("header renders");
+        app.wait_for("一键接入全部")
+            .expect("summary primary CTA renders");
+        app.wait_for("修复")
+            .expect("repair action renders for NeedsRepair");
+
+        app.press("一键接入全部").expect("press install all");
+        assert_eq!(
+            actions_rx.try_recv().ok(),
+            Some(OnboardingAction::InstallAllDetected)
+        );
+
+        app.press("修复").expect("press repair");
+        assert_eq!(
+            actions_rx.try_recv().ok(),
+            Some(OnboardingAction::InstallOne("codex"))
+        );
+
+        // Sidebar steps are named by their accessibility label.
+        app.press("label:/^第 2 步：通知提醒/")
+            .expect("press notifications step");
+        assert_eq!(
+            actions_rx.try_recv().ok(),
+            Some(OnboardingAction::GoToStep(OnboardingStep::Notifications))
+        );
+
+        app.press("下一步").expect("press next step");
+        assert_eq!(actions_rx.try_recv().ok(), Some(OnboardingAction::NextStep));
+
+        // The host pushes an all-ready snapshot: the CTA turns into a read-only
+        // re-check instead of writing the Agent configs again.
+        events_tx
+            .unbounded_send(OnboardingHostEvent::State(Box::new(ready.clone())))
+            .expect("push ready state");
+        app.wait_for("重新检测").expect("re-check CTA renders");
+        app.press("重新检测").expect("press re-check");
+        assert_eq!(actions_rx.try_recv().ok(), Some(OnboardingAction::Reprobe));
+
+        // While installing, the CTA reports progress and cannot be pressed again.
+        let mut busy = ready;
+        busy.busy = true;
+        events_tx
+            .unbounded_send(OnboardingHostEvent::State(Box::new(busy)))
+            .expect("push busy state");
+        app.wait_for("正在接入…").expect("busy CTA renders");
+        let err = app
+            .press("正在接入…")
+            .expect_err("busy CTA must not start another install");
+        assert!(err.contains("disabled"), "unexpected press error: {err}");
+
+        app.press("跳过，不再显示").expect("press skip forever");
+        assert_eq!(
+            actions_rx.try_recv().ok(),
+            Some(OnboardingAction::SkipForever)
+        );
+
+        app.press("label:关闭（Esc）").expect("press close");
+        assert_eq!(
+            actions_rx.try_recv().ok(),
+            Some(OnboardingAction::DismissOnce)
+        );
     }
 }
