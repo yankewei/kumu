@@ -33,10 +33,13 @@ pub(super) fn cell_size(window: &Window, typeface: &Typeface) -> (Pixels, Pixels
     (metrics.width, metrics.height)
 }
 
+/// Font / size / scale, each as raw bits so the key is `Copy` and `Eq`.
+type MetricsKey = (FontId, u32, u32);
+
 /// Cell geometry for this font at this scale. Asked for on every frame and in
 /// every painted row, so the last answer is kept per font / size / scale.
 pub(super) fn metrics(window: &Window, typeface: &Typeface) -> CellMetrics {
-    thread_local!(static LAST: Cell<Option<((FontId, u32, u32), CellMetrics)>> = const { Cell::new(None) });
+    thread_local!(static LAST: Cell<Option<(MetricsKey, CellMetrics)>> = const { Cell::new(None) });
     let system = window.text_system();
     let id = system.resolve_font(&cell_font(typeface, false, false));
     let scale = window.scale_factor().max(1.);
