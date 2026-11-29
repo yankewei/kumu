@@ -18,6 +18,10 @@ use crate::updates::UpdateStatus;
 impl KumuApp {
     /// Periodically probe each root project's checked-out git branch off the UI
     /// thread so the sidebar's main worktree row follows branch switches.
+    ///
+    /// The probe only runs while the sidebar can show the result (window
+    /// focused and not collapsed); a background app must not keep spawning
+    /// `git` for every project. Expanding the sidebar refreshes immediately.
     pub(super) fn start_project_branch_watcher(&self, cx: &mut Context<Self>) {
         self.refresh_project_branches(cx);
         cx.spawn(async move |this, cx| {
@@ -25,10 +29,12 @@ impl KumuApp {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(3))
                     .await;
-                let Ok(roots) = this.update(cx, |app, cx| app.root_project_paths(cx)) else {
+                let Ok((roots, show)) = this.update(cx, |app, cx| {
+                    (app.root_project_paths(cx), app.branch_rows_visible())
+                }) else {
                     break;
                 };
-                if roots.is_empty() {
+                if !show || roots.is_empty() {
                     continue;
                 }
                 let branches = cx
@@ -61,6 +67,13 @@ impl KumuApp {
             let _ = this.update(cx, |app, cx| app.apply_project_branches(branches, cx));
         })
         .detach();
+    }
+
+    /// Whether the branch rows can be seen right now, so the periodic probe has
+    /// a consumer. The command palette reads the same snapshot, but a stale
+    /// branch for at most one interval is cheaper than probing while hidden.
+    fn branch_rows_visible(&self) -> bool {
+        self.window_active && self.sidebar_visible
     }
 
     fn root_project_paths(&self, cx: &Context<Self>) -> Vec<(i64, PathBuf)> {

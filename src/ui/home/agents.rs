@@ -634,18 +634,22 @@ impl KumuApp {
     /// Periodically inspect live shell panes on a background thread so manually
     /// launched agents appear immediately (even before the first prompt) and
     /// leave the sidebar when their process exits back to the shell.
+    ///
+    /// The `ps` snapshot only runs while the window is focused: an agent can
+    /// only be typed into a focused pane, and a background app must not spawn
+    /// a process snapshot every two seconds for parked shells.
     pub(super) fn start_shell_agent_watcher(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(2))
                     .await;
-                let Ok(shells) =
-                    this.update(cx, |app, cx| app.workspace.read(cx).live_shell_panes())
-                else {
+                let Ok((shells, active)) = this.update(cx, |app, cx| {
+                    (app.workspace.read(cx).live_shell_panes(), app.window_active)
+                }) else {
                     break;
                 };
-                if shells.is_empty() {
+                if !active || shells.is_empty() {
                     continue;
                 }
                 let detected = cx

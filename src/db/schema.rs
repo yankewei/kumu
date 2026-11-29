@@ -29,6 +29,16 @@ impl Store {
                 supported: SCHEMA_VERSION,
             });
         }
+        // A brand-new database starts at the current schema instead of running
+        // the whole migration chain (which would create and then drop the
+        // retired `sessions` table). An unversioned database that already has
+        // tables predates `user_version` and still goes through migration.
+        if version == 0 && !Self::has_table(&transaction, "projects")? {
+            Self::create_current_schema(&transaction)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.commit()?;
+            return Ok(());
+        }
         if version < 1 {
             Self::migrate_v1_conn(&transaction)?;
         }
@@ -52,6 +62,40 @@ impl Store {
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.commit()?;
+        Ok(())
+    }
+
+    fn has_table(conn: &Connection, name: &str) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [name],
+            |row| row.get(0),
+        )
+    }
+
+    /// The schema fresh installs use: the union of every surviving migration
+    /// step, without the tables and columns those steps later remove.
+    fn create_current_schema(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS projects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                parent_id INTEGER REFERENCES projects(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS projects_parent
+                ON projects(parent_id);
+            CREATE TABLE IF NOT EXISTS workspace_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                layout_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );",
+        )?;
         Ok(())
     }
 

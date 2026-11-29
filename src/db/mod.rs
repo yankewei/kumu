@@ -143,6 +143,44 @@ mod tests {
         Store::in_memory().unwrap()
     }
 
+    /// Fresh installs get the current schema directly; the retired `sessions`
+    /// table and the removed TODO board never exist, even for a moment.
+    #[test]
+    fn a_fresh_database_starts_at_the_current_schema() {
+        let store = store();
+        let table_exists = |name: &str| -> i64 {
+            store
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        for table in ["projects", "workspace_state", "settings"] {
+            assert_eq!(table_exists(table), 1, "{table} must exist");
+        }
+        for retired in ["sessions", "messages", "todos", "todo_agent_links"] {
+            assert_eq!(table_exists(retired), 0, "{retired} must not exist");
+        }
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let has_parent_id: i64 = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name = 'parent_id')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_parent_id, 1, "fresh projects must carry parent_id");
+    }
+
     /// The on-disk store must be the one connection the whole process writes
     /// through, shared with Settings' short-lived connections: WAL and the busy
     /// timeout are what keep those writes from failing under each other.

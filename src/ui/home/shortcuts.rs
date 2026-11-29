@@ -294,6 +294,10 @@ impl KumuApp {
             if self.sidebar_visible { "1" } else { "0" },
             "侧边栏状态",
         );
+        if self.sidebar_visible {
+            // The periodic branch probe pauses while the sidebar is hidden.
+            self.refresh_project_branches(cx);
+        }
         cx.notify();
     }
 
