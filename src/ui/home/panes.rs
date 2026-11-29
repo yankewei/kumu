@@ -95,11 +95,17 @@ impl KumuApp {
             .is_some_and(|tab| tab.layout.contains(self.focused))
             && let Some(terminal) = self.panes.get(&self.focused).cloned()
         {
-            terminal.update(cx, |terminal, cx| terminal.focus(window, cx));
+            terminal.update(cx, |terminal, cx| {
+                terminal.focus(window, cx);
+                // Focus is paint-registered: repaint so the terminal installs
+                // the window's text input handler for this frame too.
+                cx.notify();
+            });
             return;
         }
         // Empty workspace / empty project: keep focus on the home window root
         // so global shortcuts (`⌘K`, `⌘B`, `⌘,`, `⌘T`) still fire.
+        crate::ui::native_focus::restore_first_responder(window);
         self.window_focus.focus(window, cx);
     }
 

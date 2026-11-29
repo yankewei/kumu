@@ -929,7 +929,12 @@ impl Render for KumuApp {
             && let Some(pane) = self.pending_focus.take()
             && let Some(terminal) = self.panes.get(&pane).cloned()
         {
-            terminal.update(cx, |terminal, cx| terminal.focus(window, cx));
+            terminal.update(cx, |terminal, cx| {
+                terminal.focus(window, cx);
+                // The terminal registers the text input handler while it
+                // paints; make sure it paints with the new focus.
+                cx.notify();
+            });
         }
         // Reading the focused terminal acknowledges its attention request.
         // Also retract notifications when a project is deleted or the setting

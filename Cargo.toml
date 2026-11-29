@@ -35,8 +35,11 @@ nsh-testing = { git = "https://github.com/longbridge/nsh", rev = "ebfdfad", defa
 # real bundle, whose CFBundleIconFile owns the icon); only macOS needs these.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSError", "NSFileManager", "NSString", "NSURL"] }
+# Reads GPUI's own `NSView` out of a window to restore the first responder after
+# a hosted WKWebView (artifact preview) took it.
+raw-window-handle = "0.6"
 libc = "0.2"
 
 # Dependencies are optimized even in dev builds: unoptimized GPUI layout, text
