@@ -121,15 +121,29 @@ def check_existing_artifact(
         return False, f"{sums_path.name} 缺少当前 DMG 的校验行"
 
     if run_macos_checks:
-        verify_sign = subprocess.run(
-            ["codesign", "--verify", "--strict", str(dmg_path)],
+        # Cloud signing (no local Developer ID identity) signs only the app and
+        # leaves the DMG itself unsigned, so a missing DMG signature is expected
+        # there. A DMG that does carry a signature must still verify cleanly.
+        signature = subprocess.run(
+            ["codesign", "-dv", "--verbose=2", str(dmg_path)],
             capture_output=True,
             text=True,
             check=False,
         )
-        if verify_sign.returncode != 0:
-            detail = (verify_sign.stderr or verify_sign.stdout).strip()
-            return False, f"现有 DMG 签名校验失败：{detail}"
+        signature_output = signature.stderr + signature.stdout
+        if signature.returncode == 0:
+            verify_sign = subprocess.run(
+                ["codesign", "--verify", "--strict", str(dmg_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if verify_sign.returncode != 0:
+                detail = (verify_sign.stderr or verify_sign.stdout).strip()
+                return False, f"现有 DMG 签名校验失败：{detail}"
+        elif "not signed at all" not in signature_output:
+            detail = signature_output.strip() or f"codesign 退出码 {signature.returncode}"
+            return False, f"现有 DMG 签名不可读：{detail}"
 
         validate_staple = subprocess.run(
             ["xcrun", "stapler", "validate", str(dmg_path)],
