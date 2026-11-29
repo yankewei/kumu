@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 
 use super::cli::{call, caller_pane, pane_target, print_json, runtime_error, usage_error};
 use super::cli_artifact::{
-    artifact_from_path, artifact_json, control_pane, notify_app, resolve_root,
+    artifact_from_path, artifact_json, control_pane, notify_app, pane_belongs_to,
+    publish_project_root, resolve_root,
 };
 use super::protocol::{PaneSummary, Request, ScrollDirection};
 use super::{MAX_HISTORY, MAX_SCROLL_LINES};
@@ -418,31 +419,16 @@ fn call_artifact_publish(args: &Value) -> Value {
         .unwrap_or_default();
 
     let pane = caller_pane().and_then(control_pane);
-    let explicit_root = pane
+    let pane_project = pane
         .as_ref()
         .map(|p| p.project_path.as_str())
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or(project);
-
-    let project_root = match explicit_root {
-        Some(root) => match artifacts::resolve_project_root(&root, Some(&root)) {
-            Ok(root) => root,
-            Err(error) => return tool_err(error.to_string()),
-        },
-        None => {
-            let cwd = match std::env::current_dir() {
-                Ok(cwd) => cwd,
-                Err(error) => return tool_err(format!("cannot read working directory: {error}")),
-            };
-            match artifacts::resolve_project_root_with_fallback(&cwd, None) {
-                Ok((root, _)) => root,
-                Err(error) => return tool_err(error.to_string()),
-            }
-        }
+        .filter(|p| !p.is_empty());
+    let project_root = match publish_project_root(project, pane_project) {
+        Ok((root, _)) => root,
+        Err(error) => return tool_err(error),
     };
 
-    let session = match pane {
+    let session = match pane.filter(|pane| pane_belongs_to(pane, &project_root)) {
         Some(pane) if pane.agent.is_some() => {
             let PaneSummary {
                 id,

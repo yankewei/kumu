@@ -119,38 +119,20 @@ fn publish(args: &[String]) -> i32 {
     };
 
     let pane = caller_pane().and_then(control_pane);
-    let explicit_root = pane
+    let pane_project = pane
         .as_ref()
         .map(|pane| pane.project_path.as_str())
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .or(project);
-    let project_root = match explicit_root {
-        // A pane's project (or `--project`) is authoritative: do not walk up
-        // and publish into an enclosing repository.
-        Some(root) => match artifacts::resolve_project_root(&root, Some(&root)) {
-            Ok(root) => root,
-            Err(error) => return runtime_error(&error.to_string()),
-        },
-        None => {
-            let cwd = match std::env::current_dir() {
-                Ok(cwd) => cwd,
-                Err(error) => {
-                    return runtime_error(&format!("cannot read the working directory: {error}"));
-                }
-            };
-            match artifacts::resolve_project_root_with_fallback(&cwd, None) {
-                Ok((root, true)) => {
-                    eprintln!("kumu: 建议在项目根目录发布，或用 --project 指定");
-                    root
-                }
-                Ok((root, false)) => root,
-                Err(error) => return runtime_error(&error.to_string()),
-            }
+        .filter(|path| !path.is_empty());
+    let project_root = match publish_project_root(project, pane_project) {
+        Ok((root, true)) => {
+            eprintln!("kumu: 建议在项目根目录发布，或用 --project 指定");
+            root
         }
+        Ok((root, false)) => root,
+        Err(error) => return runtime_error(&error),
     };
 
-    let session = match pane {
+    let session = match pane.filter(|pane| pane_belongs_to(pane, &project_root)) {
         // A pane already running an agent keeps its pane fallback until the
         // agent reports a conversation id. A plain shell pane publishes as
         // unattached: the user ran the CLI by hand, not from an agent.
@@ -517,6 +499,42 @@ pub(super) fn artifact_from_path(target: &str) -> Option<(PathBuf, String)> {
     None
 }
 
+/// Resolve the directory a publish should write into.
+///
+/// An explicit project (CLI `--project` or the MCP `project` argument) wins;
+/// otherwise the calling pane's project is authoritative, so a pane running in
+/// a nested directory never walks up into an enclosing repository. With
+/// neither, the nearest ancestor containing `.kumu` or `.git` is used, and the
+/// `true` flag says resolution fell back to the working directory so the CLI
+/// can suggest `--project`.
+pub(super) fn publish_project_root(
+    project: Option<PathBuf>,
+    pane_project: Option<&str>,
+) -> Result<(PathBuf, bool), String> {
+    let explicit = project.or_else(|| pane_project.map(PathBuf::from));
+    match explicit {
+        Some(root) => artifacts::resolve_project_root(&root, Some(&root))
+            .map(|root| (root, false))
+            .map_err(|error| error.to_string()),
+        None => {
+            let cwd = std::env::current_dir()
+                .map_err(|error| format!("cannot read the working directory: {error}"))?;
+            artifacts::resolve_project_root_with_fallback(&cwd, None)
+                .map_err(|error| error.to_string())
+        }
+    }
+}
+
+/// Whether a calling pane belongs to the project being written. A pane in a
+/// different project must not tag the artifact with its agent session.
+pub(super) fn pane_belongs_to(pane: &PaneSummary, root: &Path) -> bool {
+    if pane.project_path.is_empty() {
+        return false;
+    }
+    let path = Path::new(&pane.project_path);
+    artifacts::resolve_project_root(path, Some(path)).is_ok_and(|pane_root| pane_root == root)
+}
+
 pub(super) fn resolve_root(project: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(pane) = caller_pane().and_then(control_pane)
         && project.is_none()
@@ -559,4 +577,38 @@ pub(super) fn artifact_json(artifact: &Artifact) -> serde_json::Value {
         "tags": artifact.meta.tags,
         "session": artifact.meta.session,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--project` / the MCP `project` argument is an explicit override; the
+    /// calling pane only supplies the project when no explicit one was given.
+    #[test]
+    fn explicit_project_wins_over_the_calling_pane() {
+        let dir = std::env::temp_dir().join(format!(
+            "kumu-artifact-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pane = dir.join("pane");
+        let asked = dir.join("asked");
+        std::fs::create_dir_all(&pane).unwrap();
+        std::fs::create_dir_all(&asked).unwrap();
+        let pane_str = pane.to_str().unwrap();
+
+        let (root, fell_back) = publish_project_root(Some(asked.clone()), Some(pane_str)).unwrap();
+        assert_eq!(root, asked.canonicalize().unwrap());
+        assert!(!fell_back, "an explicit project never falls back");
+
+        let (root, fell_back) = publish_project_root(None, Some(pane_str)).unwrap();
+        assert_eq!(root, pane.canonicalize().unwrap());
+        assert!(!fell_back, "a pane project is authoritative");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

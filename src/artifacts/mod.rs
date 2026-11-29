@@ -807,7 +807,15 @@ fn install(staging: &Path, target: &Path, replace: bool) -> Result<(), ArtifactE
             Ok(())
         }
         Err(error) => {
-            let _ = fs::rename(&backup, target);
+            if let Err(restore) = fs::rename(&backup, target) {
+                // The new content never landed and the old one could not be
+                // put back; name both so a failed replacement is diagnosable.
+                eprintln!(
+                    "[artifacts] could not restore {} from {}: {restore}",
+                    target.display(),
+                    backup.display()
+                );
+            }
             Err(error.into())
         }
     }
