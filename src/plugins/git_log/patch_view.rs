@@ -2159,11 +2159,12 @@ impl Render for PatchView {
 mod tests {
     use super::*;
     use nsh_engine::EngineConfig;
+    use std::time::Duration;
 
     #[test]
     fn patch_sheet_nsh_renders_combined_diff_and_agent_target() {
         let (_events_tx, events_rx) = unbounded::<PatchHostEvent>();
-        let (actions_tx, mut actions_rx) = unbounded::<PatchAction>();
+        let (actions_tx, actions_rx) = unbounded::<PatchAction>();
 
         let raw = "\
 diff --git a/src/lib.rs b/src/lib.rs
@@ -2226,9 +2227,21 @@ diff --git a/src/util.rs b/src/util.rs
             .expect("agent session title renders in target selector");
         app.press("label:关闭 Diff 面板")
             .expect("press close diff sheet button");
-        assert!(matches!(
-            actions_rx.try_recv().ok(),
-            Some(PatchAction::Close)
-        ));
+        // The sheet sends `Close` when its close transition finishes, so wait
+        // for the action instead of reading the channel once: a slow runner
+        // would otherwise race the animation.
+        let closed = std::cell::Cell::new(false);
+        let actions_rx = std::cell::RefCell::new(actions_rx);
+        app.wait_until("diff sheet close action", Duration::from_secs(2), |_| {
+            if matches!(
+                actions_rx.borrow_mut().try_recv().ok(),
+                Some(PatchAction::Close)
+            ) {
+                closed.set(true);
+            }
+            closed.get()
+        })
+        .expect("diff sheet sends Close after the close button");
+        assert!(closed.get());
     }
 }
