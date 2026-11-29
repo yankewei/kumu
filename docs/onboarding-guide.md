@@ -9,7 +9,7 @@ Kumu 具备多窗格终端、编码 Agent 接入（通知 / MCP / Skills）、�
 1. **接入编码 Agent**：自动检测本机已安装的 CLI，一键配置通知 + MCP + Skills；
 2. **开启系统通知提醒**：配置提醒开关并发送真实测试通知，触发 macOS 首次权限弹窗；
 3. **打开项目与第一个 Agent 窗格**：选择项目目录，一键在当前项目打开一个真实 Agent 窗格；
-4. **体验 Artifacts 阅读页**：零磁盘副作用，直接用内置示例 Markdown 打开 `ArtifactReadingSheet` 预览页。
+4. **体验 Artifacts 阅读页**：零磁盘副作用，直接用内置示例 Markdown 打开 `ArtifactSheet` 阅读页。
 
 设计原则（对齐 `nsh-design-guides`）：
 - **行动优先，不做 PPT**：每一步提供真实动作与明确副作用说明，状态实时反馈；
@@ -70,17 +70,17 @@ Kumu 具备多窗格终端、编码 Agent 接入（通知 / MCP / Skills）、�
 ### 第 4 步：体验 Artifacts 可视化阅读（零磁盘副作用）
 - **设计取舍**：不向用户项目写入 `.kumu/artifacts`（避免修改 `.kumu/.gitignore`、避免在抽屉出现「未关联」分组、也不要求必须先选中项目）。
 - **核心动作**：
-  - **「预览示例 Artifact」**：写入 `onboarding_done = "1"` 并关闭引导（不与 `active_sheet` 叠层，不抢终端焦点），直接用内置 Markdown 文本《Kumu 快速上手指南》（含 `⌘K` / `⌘D` / `⌘,` 快捷键与推荐提示词）打开 `ArtifactReadingSheet` 预览页；
+  - **「预览示例 Artifact」**：写入 `onboarding_done = "1"` 并关闭引导（不与 `active_sheet` 叠层，不抢终端焦点），直接用内置 Markdown 文本《Kumu 快速上手指南》（含 `⌘K` / `⌘D` / `⌘,` 快捷键与推荐提示词）打开 `ArtifactSheet` 阅读页；
   - 底部主按钮：**「完成引导」**（写入 `onboarding_done = "1"` 并关闭弹窗，焦点归还活动终端）。
 
 ---
 
 ## 4. Overlay 生命周期与 Modal 集成
 
-1. **Modal Guard**（[src/ui/home/shortcuts.rs](file:///Users/yankewei/Documents/github/kumu-one/kumu-bugfix-optimize-onboarding/src/ui/home/shortcuts.rs)）：`has_modal` / 快捷键拦截条件加入 `self.active_onboarding.is_some()`，防止 `⌘K`、`⌘D`、`⌘,` 等穿透到底层工作区；`pane_is_attended` 同步排除 `active_onboarding`，避免遮挡期间误清底层 Agent 的 `unseen` 标记；
-2. **Focus 归还**（[src/ui/home/mod.rs](file:///Users/yankewei/Documents/github/kumu-one/kumu-bugfix-optimize-onboarding/src/ui/home/mod.rs)）：`pending_focus` 条件排除 `self.active_onboarding.is_some()`，关闭引导时调用 `focus_terminal` 归还终端焦点；
-3. **主题同步**（[src/ui/home/mod.rs](file:///Users/yankewei/Documents/github/kumu-one/kumu-bugfix-optimize-onboarding/src/ui/home/mod.rs)）：主题变更分支同步调用 `onboarding.sync_theme(theme, cx)`；同时订阅全局 `NotificationSettings` 变更，保持与设置页实时同步；
-4. **Z-Order 与互斥**：打开 `active_onboarding` 时关闭 `active_palette` / `active_picker` / `active_dialog`；第 4 步打开 `ArtifactReadingSheet` 前先关闭 `active_onboarding`；
+1. **Modal Guard**（[src/ui/home/shortcuts.rs](../src/ui/home/shortcuts.rs)）：`on_window_key_down` / 捕获阶段与冒泡阶段的快捷键处理在 `self.active_onboarding.is_some()` 时直接返回，防止 `⌘K`、`⌘D`、`⌘,` 等穿透到底层工作区；`pane_is_attended` 同步排除 `active_onboarding`，避免遮挡期间误清底层 Agent 的 `unseen` 标记；
+2. **Focus 归还**（[src/ui/home/mod.rs](../src/ui/home/mod.rs)）：`pending_focus` 条件排除 `self.active_onboarding.is_some()`，关闭引导时调用 `focus_terminal` 归还终端焦点；
+3. **主题同步**（[src/ui/home/mod.rs](../src/ui/home/mod.rs)）：引导视图读取 `KumuTheme` 全局，主题切换后随重绘更新；设置页通过 `observe_global::<NotificationSettings>` 保持通知开关与引导实时同步；
+4. **Z-Order 与互斥**：打开 `active_onboarding` 时关闭 `active_palette` / `active_picker` / `active_dialog`；第 4 步打开示例 `ArtifactSheet` 前先关闭 `active_onboarding`；
 5. **键盘唯一入口**：`Esc` 统一在宿主侧 `src/ui/home/shortcuts.rs` 捕获阶段处理一次（不重复在 NSH 根节点监听），确保未聚焦 overlay 内部控件时也能可靠关闭；`Tab` / `Shift+Tab` 走 NSH 默认焦点顺序，`Enter` / `Space` 激活当前焦点控件，不全局劫持 `Enter`。
 
 ---
@@ -92,7 +92,7 @@ Kumu 具备多窗格终端、编码 Agent 接入（通知 / MCP / Skills）、�
 | `src/db/settings.rs`、`src/db/mod.rs` | 修改 | 新增 `SETTING_ONBOARDING_DONE` |
 | `src/app/core.rs`、`src/app/mod.rs` | 修改 | `bootstrap()` 返回 `seeded_now`；`Workspace::first_run()`；定义全局 `OnboardingRequested` |
 | `src/ui/mod.rs` | 修改 | 初始化 `OnboardingRequested` 全局状态 |
-| `src/plugins/artifacts/sheet.rs` | 修改 | 新增 `ArtifactReadingSheet::from_inline_markdown(...)` 支持零磁盘副作用示例预览 |
+| `src/plugins/artifacts/sheet.rs` | 修改 | 新增 `ArtifactSheet::new_inline_markdown(...)` 支持零磁盘副作用示例预览 |
 | `src/nsh_ui/onboarding.rs`、`src/nsh_ui/mod.rs` | 新增 / 修改 | 纯状态机 `OnboardingState` + Pure Rust NSH 4 步引导视图 + `ActiveOnboarding` 双向桥接 |
 | `src/ui/home/mod.rs`、`src/ui/home/dialogs.rs` | 修改 | 挂载 `active_onboarding`、首次启动判定、`observe_global::<OnboardingRequested>`、`pending_focus`、主题同步、动作处理 |
 | `src/ui/home/shortcuts.rs`、`src/nsh_ui/command_palette.rs` | 修改 | Modal guard、`PaletteTarget::OpenOnboarding` 条目与执行分支 |

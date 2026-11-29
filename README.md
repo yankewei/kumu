@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/app-icon.png" alt="Kumu" width="96">
+  <img src="design/app-icon.png" alt="Kumu" width="96">
 </p>
 
 <h1 align="center">Kumu</h1>
@@ -138,6 +138,8 @@ kumu integration install
 | 最大化 / 还原当前窗格 | `⌘⇧Enter` |
 | 窗格间移动焦点 | `⌘⌥← / → / ↑ / ↓` |
 | 新建 / 关闭页签 | `⌘T` / `⌘W` |
+| 切换到第 N 个页签 | `⌘1` … `⌘9` |
+| 上一个 / 下一个页签 | `⌘⇧[` / `⌘⇧]` |
 | 关闭当前窗格 | `⌘⇧W` |
 | 折叠 / 展开左侧边栏 | `⌘B` |
 | 终端内查找（含滚动历史） | `⌘F` |

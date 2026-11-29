@@ -58,7 +58,7 @@
 
 ## 3. CLI 规范
 
-在 [src/control/cli.rs](file:///Users/yankewei/Documents/github/kumu-one/kumu-feat-artifact-rendering/src/control/cli.rs) 注册顶级子命令 `integration`，实现放在 `src/control/cli_integration.rs`。
+在 [src/control/cli.rs](../src/control/cli.rs) 注册顶级子命令 `integration`，实现放在 `src/control/cli_integration.rs`。
 
 ### 3.1 命令列表
 
@@ -189,7 +189,7 @@ const SKILLS: [(&str, &str); 2] = [
 
 ## 5. MCP 非 Kumu 彻底静默 & Skill 内容对齐
 
-### 5.1 MCP 非 Kumu 彻底静默（[src/control/mcp.rs](file:///Users/yankewei/Documents/github/kumu-one/kumu-feat-artifact-rendering/src/control/mcp.rs)）
+### 5.1 MCP 非 Kumu 彻底静默（[src/control/mcp.rs](../src/control/mcp.rs)）
 
 判定函数（内部核心分发函数接收 `in_kumu: bool` 以便纯单元测试）：
 
@@ -209,7 +209,7 @@ fn in_kumu_terminal() -> bool {
 
 ### 5.2 Skill 内容收敛与非 Kumu 守卫
 
-更新 [skills/kumu-panes/SKILL.md](file:///Users/yankewei/Documents/github/kumu-one/kumu-feat-artifact-rendering/skills/kumu-panes/SKILL.md) 与 [skills/kumu-artifacts/SKILL.md](file:///Users/yankewei/Documents/github/kumu-one/kumu-feat-artifact-rendering/skills/kumu-artifacts/SKILL.md)：
+更新 [skills/kumu-panes/SKILL.md](../skills/kumu-panes/SKILL.md) 与 [skills/kumu-artifacts/SKILL.md](../skills/kumu-artifacts/SKILL.md)：
 
 - **不展开 MCP 11 个工具的参数表**（schema 已自带描述），专注写触发条件、何时不该发 artifact、`replace` 迭代、焦点与隐私约定、多窗格协作套路与失败处理；
 - **明确优先级**：优先调用 Kumu MCP 工具（`artifact_*` / `pane_*`）；Pi / Oh My Pi 单独一句说明原生工具名 `kumu_artifact_publish` / `kumu_artifact_list`；无 MCP 时再使用 `"$KUMU_APP_BINARY"` CLI 兜底（只保留入口确认和 3-4 条最常用命令，其余靠 `--help`）；
@@ -219,7 +219,7 @@ fn in_kumu_terminal() -> bool {
 
 ## 6. 统一状态模型、启动刷新与设置页 UI 协同
 
-### 6.1 `IntegrationDetail` 与 `status()` 重构（[src/agent/integration/mod.rs](file:///Users/yankewei/Documents/github/kumu-one/kumu-feat-artifact-rendering/src/agent/integration/mod.rs)）
+### 6.1 `IntegrationDetail` 与 `status()` 重构（[src/agent/integration/mod.rs](../src/agent/integration/mod.rs)）
 
 ```rust
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -251,7 +251,7 @@ pub struct IntegrationDetail {
 - `refresh_native()`：仅当 `opencode` / `pi` / `omp` 扩展软链已指向 Kumu 托管目录时刷新；
 - `claude` / `agy` Hooks 自动升级：改用 `notify_status(agent)` 单独判定，仅当 `notify_status == Ok(Status::NeedsRepair)` 时才刷新 Hooks 文件，**不再调用全量 `install(agent)`**。
 
-### 6.3 设置页 UI 协同（[src/nsh_ui/settings/mod.rs](file:///Users/yankewei/Documents/github/kumu-one/kumu-feat-artifact-rendering/src/nsh_ui/settings/mod.rs)）
+### 6.3 设置页 UI 协同（[src/nsh_ui/settings/mod.rs](../src/nsh_ui/settings/mod.rs)）
 
 - 继续调用 `integration::install(agent)` / `uninstall(agent)` / `status(agent)`；
 - 将成功 toast 文案微调为准确反映全量接入（如“已开启接入（通知 / MCP / Skills）；请重新启动 Agent。” / “已关闭接入；请重新启动 Agent。”）。

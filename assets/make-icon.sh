@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# Regenerates AppIcon.icns from app-icon.png.
+# Regenerates assets/AppIcon.icns from design/app-icon.png.
+#
+# The source art lives under design/ rather than assets/ because `assets/` is
+# embedded wholesale into the binary (rust-embed) and the marketing PNG is
+# never loaded at runtime.
 #
 # macOS does not round an app icon for you: the squircle is baked into the
 # artwork, and AppKit only reads the image. A full-bleed opaque square (which is
@@ -23,7 +27,7 @@ def rounded_mask(size, radius, ss):
     )
     return m.resize((size, size), Image.LANCZOS)
 
-art = Image.open("app-icon.png").convert("RGB").resize((TILE, TILE), Image.LANCZOS)
+art = Image.open("../design/app-icon.png").convert("RGB").resize((TILE, TILE), Image.LANCZOS)
 mask = rounded_mask(TILE, RADIUS, SS)
 
 canvas = Image.new("RGBA", (CANVAS, CANVAS), (0, 0, 0, 0))

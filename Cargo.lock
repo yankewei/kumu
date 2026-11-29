@@ -4257,7 +4257,6 @@ dependencies = [
 name = "kumu"
 version = "0.1.55"
 dependencies = [
- "anyhow",
  "chrono",
  "futures",
  "ghostty-sys",

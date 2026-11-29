@@ -18,7 +18,7 @@ impl Global for ThemeRevision {}
 const THEME_LIGHT: &str = include_str!("../themes/light.json");
 const THEME_DARK: &str = include_str!("../themes/dark.json");
 const THEME_LIGHT_NAME: &str = "Kumu Light";
-const THEME_DARK_NAME: &str = "Zed Dark";
+const THEME_DARK_NAME: &str = "Kumu Dark";
 
 /// The app's default UI font family: the platform system font.
 pub const SYSTEM_FONT_FAMILY: &str = ".SystemUIFont";
