@@ -3,7 +3,7 @@
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
 use nsh_base::{input, theme as active_theme};
-use nsh_core::element::{AccessibilityRole, SignalEquals, scroll, signal_with};
+use nsh_core::element::{AccessibilityRole, SignalEquals, computed, scroll, signal_with};
 use nsh_core::prelude::*;
 
 use super::{
@@ -97,11 +97,80 @@ fn filter_button(
     element
 }
 
+fn confirm_row(
+    id: String,
+    title: String,
+    tx: Option<UnboundedSender<ArtifactsAction>>,
+    pending: Signal<Option<String>>,
+) -> AnyElement {
+    let detail = format!("「{title}」· 可在废纸篓恢复");
+    let row_label = format!("移入废纸篓，{title}");
+    let confirm_label = format!("确认移入废纸篓，{title}");
+    view()
+        .role(AccessibilityRole::Alert)
+        .label(row_label)
+        .flex_row()
+        .items_stretch()
+        .w_full()
+        .min_h(px(44.0))
+        .flex_shrink_0()
+        .rounded(move || active_theme().radius)
+        .overflow_hidden()
+        .bg(move || active_theme().destructive.opacity(0.12))
+        .child(
+            view()
+                .w(px(2.0))
+                .flex_shrink_0()
+                .bg(move || active_theme().destructive),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w_0()
+                .px_2()
+                .py_1p5()
+                .flex_col()
+                .justify_center()
+                .gap_0p5()
+                .child(
+                    text("移入废纸篓？")
+                        .text_size(text_xs_size)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || active_theme().foreground),
+                )
+                .child(meta_text(detail).flex_1().min_w_0().app_class("truncate")),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .pr_2()
+                .flex_shrink_0()
+                .child(kumu_button("取消", ButtonVariant::Ghost).on_press(move || {
+                    pending.set(None);
+                }))
+                .child(
+                    kumu_button("移入废纸篓", ButtonVariant::Danger)
+                        .accessibility_label(confirm_label)
+                        .on_press(move || {
+                            pending.set(None);
+                            send(&tx, ArtifactsAction::Remove(id.clone()));
+                        }),
+                ),
+        )
+        .into_element()
+}
+
 fn row_element(
     row: ArtifactRow,
     tx: Option<UnboundedSender<ArtifactsAction>>,
     remove: Signal<Option<String>>,
-) -> impl IntoElement {
+    confirming: bool,
+) -> AnyElement {
+    if confirming {
+        return confirm_row(row.id, row.title, tx, remove);
+    }
     let tx_open = tx.clone();
     let tx_reveal = tx.clone();
     let tx_copy = tx.clone();
@@ -173,6 +242,9 @@ fn row_element(
                 .gap_0p5()
                 .app_class("cursor-pointer")
                 .on_press(move || {
+                    if remove.get_untracked().is_some() {
+                        remove.set(None);
+                    }
                     send(&tx_row, ArtifactsAction::Open(id_row.clone()));
                 })
                 .child(
@@ -213,6 +285,7 @@ fn row_element(
                 .child(meta_text(row.size).app_class("truncate")),
         )
         .children(trailing)
+        .into_element()
 }
 
 fn group_element(
@@ -268,7 +341,12 @@ fn group_element(
             .text_color(move || active_theme().muted_foreground),
     );
     for row in group.rows {
-        section = section.child(row_element(row, tx.clone(), remove));
+        let tx_row = tx.clone();
+        let row_id = row.id.clone();
+        let confirming = computed(move || remove.get().as_deref() == Some(row_id.as_str()));
+        section = section.child(dynamic(move || {
+            row_element(row.clone(), tx_row.clone(), remove, confirming.get())
+        }));
     }
     section
 }
@@ -344,6 +422,16 @@ pub(super) fn ArtifactsRoot(props: ArtifactsRootProps) -> impl IntoElement {
     if let Some(mut rx) = events_rx {
         spawn(async move {
             while let Some(next) = rx.next().await {
+                if let Some(id) = pending_remove.get_untracked() {
+                    let present = next
+                        .groups
+                        .iter()
+                        .flat_map(|group| &group.rows)
+                        .any(|row| row.id == id);
+                    if !present {
+                        pending_remove.set(None);
+                    }
+                }
                 state.set(next);
             }
         });
@@ -507,50 +595,6 @@ pub(super) fn ArtifactsRoot(props: ArtifactsRootProps) -> impl IntoElement {
         })
     };
 
-    let confirm = dynamic(move || {
-        let Some(id) = pending_remove.get() else {
-            return view().into_element();
-        };
-        let snapshot = state.get();
-        let title = snapshot
-            .groups
-            .iter()
-            .flat_map(|group| group.rows.iter())
-            .find(|row| row.id == id)
-            .map(|row| row.title.clone())
-            .unwrap_or_else(|| id.clone());
-        let tx_remove = actions_tx.clone();
-        let id_remove = id.clone();
-        view()
-            .flex_row()
-            .flex_shrink_0()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_2()
-            .border_t_1()
-            .border_t_color(move || active_theme().border)
-            .bg(move || active_theme().background)
-            .child(
-                text(format!("删除「{title}」？"))
-                    .flex_1()
-                    .min_w_0()
-                    .app_class("truncate")
-                    .text_size(text_xs_size)
-                    .text_color(move || active_theme().foreground),
-            )
-            .child(kumu_button("取消", ButtonVariant::Ghost).on_press(move || {
-                pending_remove.set(None);
-            }))
-            .child(
-                kumu_button("移入废纸篓", ButtonVariant::Danger).on_press(move || {
-                    pending_remove.set(None);
-                    send(&tx_remove, ArtifactsAction::Remove(id_remove.clone()));
-                }),
-            )
-            .into_element()
-    });
-
     view()
         .flex_col()
         .flex_1()
@@ -565,5 +609,4 @@ pub(super) fn ArtifactsRoot(props: ArtifactsRootProps) -> impl IntoElement {
         })
         .child(toolbar)
         .child(body)
-        .child(confirm)
 }

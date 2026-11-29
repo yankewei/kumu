@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use futures::channel::mpsc::unbounded;
 use nsh_core::element::Root;
@@ -163,17 +164,35 @@ fn current_session_filter_and_search_narrow_the_list() {
     assert_eq!(groups[0].title, "其它");
 }
 
-#[test]
-fn the_drawer_draws_a_group_and_opens_its_row() {
-    let (events_tx, events_rx) = unbounded();
-    let (actions_tx, mut actions_rx) = unbounded();
-    let _ = events_tx;
-    let initial = ArtifactsSnapshot {
+fn drawer_snapshot(rows: usize) -> ArtifactsSnapshot {
+    let rows: Vec<ArtifactRow> = (0..rows)
+        .map(|index| {
+            let (id, title) = if index == 0 {
+                ("20261128-153012-a1b2".to_string(), "登录页方案".to_string())
+            } else {
+                (
+                    format!("20261128-153012-a1b{}", index + 2),
+                    format!("补充方案 {index}"),
+                )
+            };
+            ArtifactRow {
+                id,
+                title,
+                kind: ArtifactKind::Markdown,
+                updated_at: "2026-11-28T07:30:12Z".into(),
+                updated: "刚刚".into(),
+                size: "1.2 KB".into(),
+                entry: PathBuf::from("/tmp/project/.kumu/artifacts/a/index.md"),
+                dir: PathBuf::from("/tmp/project/.kumu/artifacts/a"),
+            }
+        })
+        .collect();
+    ArtifactsSnapshot {
         project_id: Some(1),
         loaded: true,
         error: None,
         filter: ArtifactFilter::All,
-        total: 1,
+        total: rows.len(),
         groups: vec![ArtifactGroup {
             key: "agent-session:current".into(),
             title: "登录页重构".into(),
@@ -181,33 +200,117 @@ fn the_drawer_draws_a_group_and_opens_its_row() {
             current: true,
             ended: false,
             rank: 0,
-            rows: vec![ArtifactRow {
-                id: "20261128-153012-a1b2".into(),
-                title: "登录页方案".into(),
-                kind: ArtifactKind::Markdown,
-                updated_at: "2026-11-28T07:30:12Z".into(),
-                updated: "刚刚".into(),
-                size: "1.2 KB".into(),
-                entry: PathBuf::from("/tmp/project/.kumu/artifacts/a/index.md"),
-                dir: PathBuf::from("/tmp/project/.kumu/artifacts/a"),
-            }],
+            rows,
         }],
-    };
+    }
+}
+
+type Drawer = (
+    nsh_testing::Headless,
+    futures::channel::mpsc::UnboundedReceiver<ArtifactsAction>,
+    futures::channel::mpsc::UnboundedSender<ArtifactsSnapshot>,
+);
+
+fn drawer_app(rows: usize) -> Drawer {
+    let (events_tx, events_rx) = unbounded();
+    let (actions_tx, actions_rx) = unbounded();
     let mount_id = register_mount(ArtifactsMount {
-        initial,
+        initial: drawer_snapshot(rows),
         events_rx,
         actions_tx,
     });
     let root = Root::new::<view::ArtifactsRoot>(move || view::ArtifactsRootProps {
         mount_id: mount_id.into(),
     });
-    let mut app =
-        nsh_testing::Headless::start(EngineConfig::new(root)).expect("start artifacts NSH");
+    let app = nsh_testing::Headless::start(EngineConfig::new(root)).expect("start artifacts NSH");
+    (app, actions_rx, events_tx)
+}
+
+#[test]
+fn the_drawer_draws_a_group_and_opens_its_row() {
+    let (mut app, mut actions_rx, _events) = drawer_app(1);
     app.wait_for("登录页重构").expect("shows the session group");
     app.wait_for("登录页方案").expect("shows the artifact row");
     app.press("登录页方案").expect("press the artifact row");
     assert!(matches!(
         actions_rx.try_recv().ok(),
         Some(ArtifactsAction::Open(id)) if id == "20261128-153012-a1b2"
+    ));
+}
+
+#[test]
+fn the_drawer_confirms_a_removal_in_place() {
+    let (mut app, mut actions_rx, _events) = drawer_app(1);
+    app.wait_for("登录页方案").expect("shows the artifact row");
+
+    app.press("label:移入废纸篓 >> nth=0")
+        .expect("press the row's trash icon");
+    app.wait_for("移入废纸篓？").expect("confirms on the row");
+    app.wait_for("text:/可在废纸篓恢复/")
+        .expect("says the artifact can be restored");
+
+    app.press("text:取消").expect("cancel the removal");
+    app.wait_for_gone("移入废纸篓？", Duration::from_secs(2))
+        .expect("the confirmation closes");
+    assert!(actions_rx.try_recv().is_err(), "cancel removes nothing");
+
+    app.press("label:移入废纸篓 >> nth=0")
+        .expect("press the row's trash icon again");
+    app.press("label:确认移入废纸篓，登录页方案")
+        .expect("commit the removal");
+    assert!(matches!(
+        actions_rx.try_recv().ok(),
+        Some(ArtifactsAction::Remove(id)) if id == "20261128-153012-a1b2"
+    ));
+}
+
+#[test]
+fn opening_another_row_closes_the_confirmation() {
+    let (mut app, mut actions_rx, _events) = drawer_app(2);
+    app.wait_for("补充方案 1").expect("shows the second row");
+
+    app.press("label:移入废纸篓 >> nth=0")
+        .expect("press the first row's trash icon");
+    app.wait_for("移入废纸篓？")
+        .expect("confirms on the first row");
+
+    app.press("补充方案 1")
+        .expect("press the other row while confirming");
+    app.wait_for_gone("移入废纸篓？", Duration::from_secs(2))
+        .expect("the confirmation closes");
+    assert!(
+        matches!(
+            actions_rx.try_recv().ok(),
+            Some(ArtifactsAction::Open(id)) if id == "20261128-153012-a1b3"
+        ),
+        "the press still opens the row it landed on"
+    );
+}
+
+#[test]
+fn a_row_filtered_out_does_not_keep_a_hidden_confirmation() {
+    let (mut app, mut actions_rx, events_tx) = drawer_app(2);
+    app.wait_for("补充方案 1").expect("shows the second row");
+
+    app.press("label:移入废纸篓 >> nth=0")
+        .expect("press the first row's trash icon");
+    app.wait_for("移入废纸篓？")
+        .expect("confirms on the first row");
+
+    // A filter or search hides the confirming row: its confirmation must go
+    // with it, so the next press is not swallowed as a cancel.
+    let mut filtered = drawer_snapshot(2);
+    filtered.groups[0].rows.remove(0);
+    filtered.total = 1;
+    events_tx
+        .unbounded_send(filtered)
+        .expect("push the filtered snapshot");
+
+    app.wait_for_gone("移入废纸篓？", Duration::from_secs(2))
+        .expect("the confirmation goes with its row");
+    app.press("补充方案 1").expect("press the remaining row");
+    assert!(matches!(
+        actions_rx.try_recv().ok(),
+        Some(ArtifactsAction::Open(id)) if id == "20261128-153012-a1b3"
     ));
 }
