@@ -1,7 +1,8 @@
 //! Automatic MCP server registration for supported coding agents.
 //!
 //! Writes a stable wrapper executable at `~/.kumu/bin/kumu-mcp` that delegates
-//! to `"$KUMU_APP_BINARY" mcp` (falling back to the last launched Kumu binary),
+//! to `"$KUMU_APP_BINARY" mcp`, falling back to the Kumu binary that last
+//! launched (then the installed app) when invoked outside a Kumu pane,
 //! then registers it non-destructively into each agent's MCP configuration file:
 //! - Claude Code: `~/.claude.json` (`mcpServers.kumu`)
 //! - Cursor CLI:  `~/.cursor/mcp.json` (`mcpServers.kumu`)
@@ -48,23 +49,15 @@ pub fn mcp_wrapper_path() -> io::Result<PathBuf> {
     Ok(home_dir()?.join(".kumu/bin/kumu-mcp"))
 }
 
+/// Where the installed app bundle lives when Kumu is not started from one.
+const INSTALLED_APP_BINARY: &str = "/Applications/Kumu.app/Contents/MacOS/kumu";
+
 /// Ensure `~/.kumu/bin/kumu-mcp` exists, is executable, and falls back to the
-/// current Kumu binary path when invoked outside a Kumu terminal pane.
+/// current Kumu binary (then the installed app) when invoked outside a Kumu
+/// terminal pane.
 pub fn ensure_mcp_wrapper() -> io::Result<PathBuf> {
     let wrapper = mcp_wrapper_path()?;
-    let fallback_exe = std::env::current_exe()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "kumu".to_string());
-    let escaped = fallback_exe.replace('\'', "'\\''");
-    let script = format!(
-        "#!/bin/sh\n\
-         # Managed by Kumu. Runs Kumu's stdio MCP server.\n\
-         if [ -n \"${{KUMU_APP_BINARY:-}}\" ] && [ -x \"$KUMU_APP_BINARY\" ]; then\n\
-           exec \"$KUMU_APP_BINARY\" mcp \"$@\"\n\
-         fi\n\
-         exec '{escaped}' mcp \"$@\"\n"
-    );
+    let script = wrapper_script(&wrapper_binaries());
     if std::fs::read_to_string(&wrapper).ok().as_deref() == Some(script.as_str()) {
         return Ok(wrapper);
     }
@@ -88,6 +81,45 @@ pub fn ensure_mcp_wrapper() -> io::Result<PathBuf> {
     }
     write_res?;
     Ok(wrapper)
+}
+
+/// Binaries the wrapper tries when `$KUMU_APP_BINARY` is unset or stale: the
+/// binary that wrote this wrapper, then the installed app bundle.
+fn wrapper_binaries() -> Vec<String> {
+    let mut candidates: Vec<String> = std::env::current_exe()
+        .ok()
+        .filter(|path| path.is_absolute())
+        .map(|path| path.to_string_lossy().into_owned())
+        .into_iter()
+        .collect();
+    if !candidates.iter().any(|path| path == INSTALLED_APP_BINARY) {
+        candidates.push(INSTALLED_APP_BINARY.to_string());
+    }
+    candidates
+}
+
+/// The wrapper script. Candidates are tried in order and only an executable
+/// one is used, so a dev build that was deleted (a removed worktree) does not
+/// leave every agent's Kumu MCP server broken.
+fn wrapper_script(candidates: &[String]) -> String {
+    let list = candidates
+        .iter()
+        .map(|path| format!(" '{}'", path.replace('\'', "'\\''")))
+        .collect::<String>();
+    format!(
+        "#!/bin/sh\n\
+         # Managed by Kumu. Runs Kumu's stdio MCP server.\n\
+         if [ -n \"${{KUMU_APP_BINARY:-}}\" ] && [ -x \"$KUMU_APP_BINARY\" ]; then\n\
+           exec \"$KUMU_APP_BINARY\" mcp \"$@\"\n\
+         fi\n\
+         for kumu_bin in{list}; do\n\
+           if [ -x \"$kumu_bin\" ]; then\n\
+             exec \"$kumu_bin\" mcp \"$@\"\n\
+           fi\n\
+         done\n\
+         echo 'kumu-mcp: no runnable Kumu binary; set KUMU_APP_BINARY' >&2\n\
+         exit 127\n"
+    )
 }
 
 fn config_path(agent: &str) -> io::Result<PathBuf> {
@@ -435,5 +467,31 @@ mod tests {
         assert_eq!(codex_toml_status(&removed, wrapper), Status::Missing);
         assert!(removed.contains("[mcp_servers.other]"));
         assert!(!removed.contains("[mcp_servers.kumu]"));
+    }
+
+    #[test]
+    fn wrapper_script_tries_each_candidate_and_can_fail_loudly() {
+        let candidates = vec![
+            "/Users/me/.herdr/worktrees/kumu/x/target/debug/kumu".to_string(),
+            INSTALLED_APP_BINARY.to_string(),
+        ];
+        let script = wrapper_script(&candidates);
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(script.contains(
+            "for kumu_bin in '/Users/me/.herdr/worktrees/kumu/x/target/debug/kumu' \
+             '/Applications/Kumu.app/Contents/MacOS/kumu'; do\n"
+        ));
+        assert!(script.contains("if [ -x \"$kumu_bin\" ]; then"));
+        assert!(script.contains("exit 127"));
+        assert!(script.ends_with("\n"));
+    }
+
+    #[test]
+    fn wrapper_script_escapes_single_quotes_in_paths() {
+        let script = wrapper_script(&["/Users/it's kumu/bin/kumu".to_string()]);
+        assert!(
+            script.contains("'/Users/it'\\''s kumu/bin/kumu'"),
+            "{script}"
+        );
     }
 }
