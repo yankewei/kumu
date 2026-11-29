@@ -1,6 +1,7 @@
 //! Frontend UI: Home window, native macOS title bar, and Pure Rust NSH Settings window.
 
 pub(crate) mod home;
+pub(crate) mod native_focus;
 pub(crate) mod titlebar;
 
 pub use crate::nsh_ui::settings::SettingsWindow;

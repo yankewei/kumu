@@ -186,7 +186,7 @@ impl TerminalView {
         let Some(text) = format_dropped_paths(paths.paths()) else {
             return;
         };
-        self.focus.focus(window, cx);
+        self.focus(window, cx);
         cx.emit(TerminalEvent::Activated);
         let pane = self.pane.0;
         self.workspace
@@ -251,7 +251,7 @@ impl TerminalView {
         self.workspace.update(cx, |workspace, _| {
             workspace.terminal_search_clear(pane);
         });
-        self.focus.focus(window, cx);
+        self.focus(window, cx);
         cx.emit(TerminalEvent::ChromeChanged);
         cx.notify();
     }

@@ -323,7 +323,11 @@ impl TerminalView {
         self.painted.borrow_mut().rows.clear();
     }
 
+    /// Focus this pane's terminal. Also takes the keyboard back from a native
+    /// child view (an artifact preview's web view) that kept AppKit's first
+    /// responder after it was torn down.
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        crate::ui::native_focus::restore_first_responder(window);
         self.focus.focus(window, cx);
     }
 
@@ -547,7 +551,7 @@ impl Render for TerminalView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    this.focus.focus(window, cx);
+                    this.focus(window, cx);
                     cx.emit(TerminalEvent::Activated);
                     // ⌘-click opens the link under the pointer,
                     // like Ghostty on macOS; it is never the
@@ -572,7 +576,7 @@ impl Render for TerminalView {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    this.focus.focus(window, cx);
+                    this.focus(window, cx);
                     cx.emit(TerminalEvent::Activated);
                     if !this.press_mouse(ev.button, ev.position, &ev.modifiers, cx) {
                         this.paste(cx);
@@ -582,7 +586,7 @@ impl Render for TerminalView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    this.focus.focus(window, cx);
+                    this.focus(window, cx);
                     cx.emit(TerminalEvent::Activated);
                     if ev.modifiers.shift {
                         this.press_mouse(ev.button, ev.position, &ev.modifiers, cx);
