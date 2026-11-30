@@ -4,6 +4,7 @@
 //! The CLI owns writes. This panel only scans the directory and keeps a small
 //! in-memory snapshot for the NSH list; it never writes artifact content.
 
+mod mermaid;
 mod sheet;
 mod view;
 
