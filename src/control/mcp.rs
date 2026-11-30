@@ -10,6 +10,12 @@
 //! - `kumu mcp install [agent|all]`: register Kumu's MCP server in agent configs.
 //! - `kumu mcp uninstall [agent|all]`: remove Kumu's MCP server from agent configs.
 //! - `kumu mcp status [--json]`: inspect MCP registration status across agents.
+//!
+//! Tools act on the Kumu that owns the control socket. Which pane a call belongs
+//! to is attributed per request by [`resolve_caller`], never read from the
+//! process environment, because a shared agent daemon keeps the environment of
+//! whichever pane started it. That attribution is the client's claim, not proof:
+//! this server speaks stdio to a local process and cannot authenticate it.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -152,9 +158,15 @@ fn status_cli(args: &[String]) -> i32 {
     0
 }
 
+/// Whether this process may see the tools at all. The pane's PTY sets
+/// `KUMU_TERMINAL` next to the control variables, so one variable answers it.
+///
+/// This is a capability check, not identity. A shared agent daemon inherits the
+/// variable from the pane that started it, which is reason enough to let the
+/// tools through; which pane a call belongs to is decided per request by
+/// [`resolve_caller`].
 fn in_kumu_terminal() -> bool {
     std::env::var("KUMU_TERMINAL").as_deref() == Ok("1")
-        || std::env::var_os("KUMU_PANE").is_some_and(|v| !v.is_empty())
 }
 
 /// Run the stdio NDJSON MCP loop until EOF on stdin.
