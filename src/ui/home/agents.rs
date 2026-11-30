@@ -39,6 +39,9 @@ pub(super) struct AgentEntry {
     pub(super) osc_title: Option<String>,
     /// Agent id (e.g. `"claude"`, `"opencode"`).
     pub(super) agent: String,
+    /// The conversation the agent reported running here. Identity only: whether
+    /// Kumu resumes it on restart is a separate decision.
+    pub(super) session: Option<String>,
     /// Whether the background shell-process watcher has observed this agent's
     /// process in the pane's process tree (so it can safely prune it on exit).
     pub(super) process_tracked: bool,
@@ -257,6 +260,7 @@ impl AgentEntry {
             prompt_title: None,
             osc_title: None,
             agent,
+            session: None,
             process_tracked: false,
             unseen: false,
             osc7501_active: false,
@@ -274,6 +278,7 @@ impl AgentEntry {
     /// agent identity updates from `Session` or OSC status events.
     pub(super) fn switch_agent(&mut self, agent: String) {
         self.agent = agent;
+        self.session = None;
         self.session_title = None;
         self.prompt_title = None;
         self.osc_title = None;
@@ -304,6 +309,27 @@ impl AgentEntry {
             .or(self.osc_title.as_deref())
             .filter(|s| !s.trim().is_empty())
     }
+}
+
+/// The conversation behind a pane's agent entry, or the one it was launched with.
+fn conversation(
+    entry: Option<&AgentEntry>,
+    launch: Option<&PaneLaunch>,
+) -> Option<(String, String)> {
+    if let Some(entry) = entry
+        && let Some(session) = entry.session.as_deref()
+    {
+        return Some((entry.agent.clone(), session.to_string()));
+    }
+    let PaneLaunch::Agent {
+        agent,
+        session: Some(session),
+        ..
+    } = launch?
+    else {
+        return None;
+    };
+    Some((agent.clone(), session.clone()))
 }
 
 impl KumuApp {
@@ -601,13 +627,19 @@ impl KumuApp {
         }
     }
 
+    /// The conversation a pane is running: the agent and session its own process
+    /// last reported, falling back to the spec Kumu launched it with.
+    ///
+    /// A report is identity, not a promise to resume it. `session_launch` refuses
+    /// to adopt a shell pane when auto-resume is off, and the pane's conversation
+    /// should still be known while it runs: artifacts bind to it, `pane_*` calls
+    /// resolve to it, and the sidebar names it.
+    pub(super) fn pane_conversation(&self, pane: PaneId) -> Option<(String, String)> {
+        conversation(self.agent_status.get(&pane), self.launches.get(&pane))
+    }
+
     fn sync_persisted_session_title(&self, pane: PaneId, project: i64, cx: &Context<Self>) {
-        let Some(PaneLaunch::Agent {
-            agent,
-            session: Some(session_id),
-            ..
-        }) = self.launches.get(&pane)
-        else {
+        let Some((agent, session_id)) = self.pane_conversation(pane) else {
             return;
         };
         let Some(title) = self
@@ -617,18 +649,16 @@ impl KumuApp {
         else {
             return;
         };
-        self.workspace
-            .read(cx)
-            .update_agent_session_auto_title(project, agent, session_id, title);
+        self.workspace.read(cx).update_agent_session_auto_title(
+            project,
+            &agent,
+            &session_id,
+            title,
+        );
     }
 
     fn touch_persisted_session(&mut self, pane: PaneId, project: i64, cx: &Context<Self>) {
-        let Some(PaneLaunch::Agent {
-            agent,
-            session: Some(session_id),
-            ..
-        }) = self.launches.get(&pane)
-        else {
+        let Some((agent, session_id)) = self.pane_conversation(pane) else {
             return;
         };
         let key = (project, agent.clone(), session_id.clone());
@@ -643,7 +673,7 @@ impl KumuApp {
         self.last_session_touch.insert(key, now);
         self.workspace
             .read(cx)
-            .touch_agent_session(project, agent, session_id);
+            .touch_agent_session(project, &agent, &session_id);
     }
 
     /// Whether the user can actually see this pane right now: the window has
@@ -808,11 +838,12 @@ mod formal_verify;
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentEntry, Osc7501AlertKey, accepts_status, osc7501_attention_notification,
+        AgentEntry, Osc7501AlertKey, accepts_status, conversation, osc7501_attention_notification,
         osc7501_status_signal, resolve_program_status_agent, should_activate_osc7501,
         should_alert_osc7501, should_remove_shell_entry_on_clear, should_suppress_hook_attention,
         unseen_after_status,
     };
+    use crate::agent::launch::PaneLaunch;
     use crate::agent::{AgentState, StatusSignal, StatusSource};
     use crate::term::{ProgramBlockKind, ProgramState, TermNotification, TermProgramStatus};
 
@@ -996,6 +1027,7 @@ mod tests {
         entry.osc_title = Some("Old task title".into());
         entry.session_title = Some("Old session".into());
         entry.prompt_title = Some("Old prompt".into());
+        entry.session = Some("ses_old".into());
         entry.state = Some(AgentState::Waiting);
 
         entry.switch_agent("codex".into());
@@ -1007,7 +1039,30 @@ mod tests {
         assert_eq!(entry.session_title, None);
         assert_eq!(entry.prompt_title, None);
         assert_eq!(entry.state, None);
+        assert_eq!(entry.session, None);
         assert!(entry.last_osc7501_key.is_none());
+    }
+
+    /// A reported session is the pane's identity even when Kumu will not resume
+    /// it, so it outranks the spec the pane was launched with.
+    #[test]
+    fn a_reported_session_outranks_the_launched_one() {
+        let mut entry = AgentEntry::idle("opencode".into());
+        entry.session = Some("ses_reported".into());
+        let launch = PaneLaunch::resume_agent("opencode", "ses_launched", None);
+
+        assert_eq!(
+            conversation(Some(&entry), Some(&launch)),
+            Some(("opencode".into(), "ses_reported".into()))
+        );
+
+        entry.session = None;
+        assert_eq!(
+            conversation(Some(&entry), Some(&launch)),
+            Some(("opencode".into(), "ses_launched".into()))
+        );
+        assert_eq!(conversation(Some(&entry), None), None);
+        assert_eq!(conversation(None, Some(&PaneLaunch::Shell)), None);
     }
 
     #[test]

@@ -10,16 +10,22 @@
 //! - `kumu mcp install [agent|all]`: register Kumu's MCP server in agent configs.
 //! - `kumu mcp uninstall [agent|all]`: remove Kumu's MCP server from agent configs.
 //! - `kumu mcp status [--json]`: inspect MCP registration status across agents.
+//!
+//! Tools act on the Kumu that owns the control socket. Which pane a call belongs
+//! to is attributed per request by [`resolve_caller`], never read from the
+//! process environment, because a shared agent daemon keeps the environment of
+//! whichever pane started it. That attribution is the client's claim, not proof:
+//! this server speaks stdio to a local process and cannot authenticate it.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use super::cli::{call, caller_pane, pane_target, print_json, runtime_error, usage_error};
 use super::cli_artifact::{
-    artifact_from_path, artifact_json, control_pane, notify_app, pane_belongs_to,
-    publish_project_root, resolve_root,
+    artifact_from_path, artifact_json, notify_app, pane_belongs_to, publish_project_root,
+    resolve_root,
 };
 use super::protocol::{PaneSummary, Request, ScrollDirection};
 use super::{MAX_HISTORY, MAX_SCROLL_LINES};
@@ -152,9 +158,15 @@ fn status_cli(args: &[String]) -> i32 {
     0
 }
 
+/// Whether this process may see the tools at all. The pane's PTY sets
+/// `KUMU_TERMINAL` next to the control variables, so one variable answers it.
+///
+/// This is a capability check, not identity. A shared agent daemon inherits the
+/// variable from the pane that started it, which is reason enough to let the
+/// tools through; which pane a call belongs to is decided per request by
+/// [`resolve_caller`].
 fn in_kumu_terminal() -> bool {
     std::env::var("KUMU_TERMINAL").as_deref() == Ok("1")
-        || std::env::var_os("KUMU_PANE").is_some_and(|v| !v.is_empty())
 }
 
 /// Run the stdio NDJSON MCP loop until EOF on stdin.
@@ -347,6 +359,105 @@ fn tool_err(message: impl Into<String>) -> Value {
     })
 }
 
+/// The `tools/call` `_meta` key naming the agent session that issued the call.
+/// It is the only caller identity a stateless stdio transport carries.
+const META_SESSION: &str = "ai.opencode/sessionID";
+
+/// The pane a `tools/call` came from, or `None` when the request does not say
+/// clearly enough.
+///
+/// A pane's own shell exports `KUMU_PANE` and the CLI trusts it, because that
+/// process is a child of the pane. An agent behind a shared background daemon is
+/// not: the daemon keeps the `KUMU_PANE` of whichever pane started it, so a call
+/// from another project would publish into that first project and read that
+/// first window. The request's own session id is authoritative. The inherited
+/// variable is only a hint, and only while it agrees with this process's project.
+fn resolve_caller(meta: Option<&Value>) -> Option<PaneSummary> {
+    let session = meta
+        .and_then(|meta| meta.get(META_SESSION))
+        .and_then(Value::as_str)
+        .filter(|session| !session.is_empty());
+    let env_pane = caller_pane();
+    if session.is_none() && env_pane.is_none() {
+        return None;
+    }
+    let panes = list_panes()?;
+    let cwd = std::env::current_dir().ok()?;
+    select_caller(session, env_pane, &cwd, &panes)
+}
+
+fn list_panes() -> Option<Vec<PaneSummary>> {
+    let value = call(&Request::Panes).ok()?;
+    serde_json::from_value(value.get("panes")?.clone()).ok()
+}
+
+/// [`resolve_caller`] without the process environment: the request's session
+/// wins, then `KUMU_PANE` verified against the working directory, then nothing.
+///
+/// A wrong pane is worse than no pane. It publishes into another project and
+/// aims relative reads at another window, and neither shows up as an error.
+fn select_caller(
+    session: Option<&str>,
+    env_pane: Option<u64>,
+    cwd: &Path,
+    panes: &[PaneSummary],
+) -> Option<PaneSummary> {
+    let cwd_root = project_root_of(cwd);
+
+    if let Some(session) = session {
+        let matching: Vec<PaneSummary> = panes
+            .iter()
+            .filter(|pane| pane.agent_session_id.as_deref() == Some(session))
+            .cloned()
+            .collect();
+        match matching.as_slice() {
+            [pane] => return Some(pane.clone()),
+            [] => {}
+            several => {
+                // A resumed session can sit in two panes. Only the working
+                // directory can separate them, and it may not.
+                let root = cwd_root.as_deref();
+                let mut here = several
+                    .iter()
+                    .filter(|pane| root.is_some_and(|root| pane_belongs_to(pane, root)))
+                    .cloned();
+                if let (Some(pane), None) = (here.next(), here.next()) {
+                    return Some(pane);
+                }
+                eprintln!(
+                    "[kumu-mcp] {} panes report session {session}; this directory does not pick one",
+                    several.len()
+                );
+                return None;
+            }
+        }
+    }
+
+    let pane = env_pane.and_then(|id| panes.iter().find(|pane| pane.id == id))?;
+    if let Some(root) = &cwd_root
+        && !pane_belongs_to(pane, root)
+    {
+        eprintln!(
+            "[kumu-mcp] ignoring inherited KUMU_PANE={} ({}) because this process runs in {}",
+            pane.id,
+            pane.project_path,
+            root.display()
+        );
+        return None;
+    }
+    Some(pane.clone())
+}
+
+/// The project root `cwd` sits in, or `None` when it sits in no project, such as
+/// a scratch or home directory. A pane is kept when the directory cannot judge
+/// it: the agent may have changed directory inside its own project.
+fn project_root_of(cwd: &Path) -> Option<PathBuf> {
+    match artifacts::resolve_project_root_with_fallback(cwd, None) {
+        Ok((root, false)) => Some(root),
+        _ => None,
+    }
+}
+
 fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return Err((-32602, "Invalid params: missing tool name".into()));
@@ -359,18 +470,19 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
         return Err((-32602, "Invalid params: arguments must be an object".into()));
     }
 
+    let caller = resolve_caller(params.get("_meta"));
     let result = match name {
-        "artifact_publish" => call_artifact_publish(&args),
-        "artifact_list" => call_artifact_list(&args),
-        "artifact_open" => call_artifact_open(&args),
-        "artifact_remove" => call_artifact_remove(&args),
+        "artifact_publish" => call_artifact_publish(&args, caller.as_ref()),
+        "artifact_list" => call_artifact_list(&args, caller.as_ref()),
+        "artifact_open" => call_artifact_open(&args, caller.as_ref()),
+        "artifact_remove" => call_artifact_remove(&args, caller.as_ref()),
         "pane_list" => call_pane_list(),
-        "pane_read" => call_pane_read(&args),
-        "pane_scroll" => call_pane_scroll(&args),
-        "pane_split" => call_pane_split(&args),
-        "pane_send" => call_pane_send(&args),
-        "pane_wait" => call_pane_wait(&args),
-        "pane_close" => call_pane_close(&args),
+        "pane_read" => call_pane_read(&args, caller.as_ref()),
+        "pane_scroll" => call_pane_scroll(&args, caller.as_ref()),
+        "pane_split" => call_pane_split(&args, caller.as_ref()),
+        "pane_send" => call_pane_send(&args, caller.as_ref()),
+        "pane_wait" => call_pane_wait(&args, caller.as_ref()),
+        "pane_close" => call_pane_close(&args, caller.as_ref()),
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
     Ok(result)
@@ -388,7 +500,7 @@ fn u64_arg(args: &Value, key: &str) -> Option<u64> {
     args.get(key).and_then(Value::as_u64)
 }
 
-fn call_artifact_publish(args: &Value) -> Value {
+fn call_artifact_publish(args: &Value, caller: Option<&PaneSummary>) -> Value {
     let content = str_arg(args, "content");
     let file = str_arg(args, "file");
     if content.is_some() == file.is_some() {
@@ -418,18 +530,17 @@ fn call_artifact_publish(args: &Value) -> Value {
         })
         .unwrap_or_default();
 
-    let pane = caller_pane().and_then(control_pane);
-    let pane_project = pane
-        .as_ref()
-        .map(|p| p.project_path.as_str())
-        .filter(|p| !p.is_empty());
+    let pane_project = caller
+        .map(|pane| pane.project_path.as_str())
+        .filter(|project| !project.is_empty());
     let project_root = match publish_project_root(project, pane_project) {
         Ok((root, _)) => root,
         Err(error) => return tool_err(error),
     };
 
-    let session = match pane.filter(|pane| pane_belongs_to(pane, &project_root)) {
+    let session = match caller.filter(|pane| pane_belongs_to(pane, &project_root)) {
         Some(pane) if pane.agent.is_some() => {
+            let pane = pane.clone();
             let PaneSummary {
                 id,
                 agent,
@@ -491,7 +602,7 @@ fn call_artifact_publish(args: &Value) -> Value {
 
     let _ = notify_app(
         Request::ArtifactPublished {
-            from: caller_pane(),
+            from: caller.map(|pane| pane.id),
             project_path: project_root.to_string_lossy().into_owned(),
             artifact: published.id().to_string(),
         },
@@ -502,7 +613,7 @@ fn call_artifact_publish(args: &Value) -> Value {
     if open_after {
         opened = notify_app(
             Request::ArtifactOpen {
-                from: caller_pane(),
+                from: caller.map(|pane| pane.id),
                 project_path: project_root.to_string_lossy().into_owned(),
                 artifact: published.id().to_string(),
             },
@@ -525,12 +636,12 @@ fn call_artifact_publish(args: &Value) -> Value {
     tool_ok(summary, data)
 }
 
-fn call_artifact_list(args: &Value) -> Value {
+fn call_artifact_list(args: &Value, caller: Option<&PaneSummary>) -> Value {
     let project = str_arg(args, "project").map(PathBuf::from);
     let session = str_arg(args, "session");
     let limit = u64_arg(args, "limit").map(|n| n as usize);
 
-    let root = match resolve_root(project.as_deref()) {
+    let root = match resolve_root(project.as_deref(), caller) {
         Ok(root) => root,
         Err(error) => return tool_err(error),
     };
@@ -560,7 +671,7 @@ fn call_artifact_list(args: &Value) -> Value {
     )
 }
 
-fn call_artifact_open(args: &Value) -> Value {
+fn call_artifact_open(args: &Value, caller: Option<&PaneSummary>) -> Value {
     let Some(target) = str_arg(args, "target") else {
         return tool_err("Missing required argument 'target' (artifact id or path).");
     };
@@ -568,7 +679,7 @@ fn call_artifact_open(args: &Value) -> Value {
     let (root, id) = match artifact_from_path(&target) {
         Some((path_root, path_id)) if project.is_none() => (path_root, path_id),
         _ => {
-            let root = match resolve_root(project.as_deref()) {
+            let root = match resolve_root(project.as_deref(), caller) {
                 Ok(root) => root,
                 Err(error) => return tool_err(error),
             };
@@ -585,7 +696,7 @@ fn call_artifact_open(args: &Value) -> Value {
     };
     match notify_app(
         Request::ArtifactOpen {
-            from: caller_pane(),
+            from: caller.map(|pane| pane.id),
             project_path: root.to_string_lossy().into_owned(),
             artifact: id.clone(),
         },
@@ -599,12 +710,12 @@ fn call_artifact_open(args: &Value) -> Value {
     }
 }
 
-fn call_artifact_remove(args: &Value) -> Value {
+fn call_artifact_remove(args: &Value, caller: Option<&PaneSummary>) -> Value {
     let Some(id) = str_arg(args, "id") else {
         return tool_err("Missing required argument 'id'.");
     };
     let project = str_arg(args, "project").map(PathBuf::from);
-    let root = match resolve_root(project.as_deref()) {
+    let root = match resolve_root(project.as_deref(), caller) {
         Ok(root) => root,
         Err(error) => return tool_err(error),
     };
@@ -618,7 +729,7 @@ fn call_artifact_remove(args: &Value) -> Value {
         Ok(trashed) => {
             let _ = notify_app(
                 Request::ArtifactPublished {
-                    from: caller_pane(),
+                    from: caller.map(|pane| pane.id),
                     project_path: root.to_string_lossy().into_owned(),
                     artifact: id.clone(),
                 },
@@ -660,7 +771,7 @@ fn call_pane_list() -> Value {
     }
 }
 
-fn call_pane_read(args: &Value) -> Value {
+fn call_pane_read(args: &Value, caller: Option<&PaneSummary>) -> Value {
     let target = pane_target(str_arg(args, "target"));
     let history = u64_arg(args, "history")
         .map(|n| (n as usize).min(MAX_HISTORY))
@@ -668,7 +779,7 @@ fn call_pane_read(args: &Value) -> Value {
     let tail = u64_arg(args, "tail").map(|n| n as usize);
     match call(&Request::Read {
         pane: target,
-        from: caller_pane(),
+        from: caller.map(|pane| pane.id),
         history,
     }) {
         Ok(mut value) => {
@@ -693,7 +804,7 @@ fn call_pane_read(args: &Value) -> Value {
     }
 }
 
-fn call_pane_scroll(args: &Value) -> Value {
+fn call_pane_scroll(args: &Value, caller: Option<&PaneSummary>) -> Value {
     let direction = match str_arg(args, "direction").as_deref() {
         Some("up") => ScrollDirection::Up,
         Some("down") => ScrollDirection::Down,
@@ -702,7 +813,7 @@ fn call_pane_scroll(args: &Value) -> Value {
     let lines = u64_arg(args, "lines").map(|n| (n as u16).clamp(1, MAX_SCROLL_LINES));
     match call(&Request::Scroll {
         pane: pane_target(str_arg(args, "target")),
-        from: caller_pane(),
+        from: caller.map(|pane| pane.id),
         direction,
         lines,
         col: None,
@@ -713,7 +824,7 @@ fn call_pane_scroll(args: &Value) -> Value {
     }
 }
 
-fn call_pane_split(args: &Value) -> Value {
+fn call_pane_split(args: &Value, caller: Option<&PaneSummary>) -> Value {
     let Some(direction) = str_arg(args, "direction") else {
         return tool_err("Missing required argument 'direction' ('right' or 'down').");
     };
@@ -724,7 +835,7 @@ fn call_pane_split(args: &Value) -> Value {
     match call(&Request::Split {
         direction,
         agent,
-        from: caller_pane(),
+        from: caller.map(|pane| pane.id),
         prompt,
     }) {
         Ok(value) => {
@@ -738,7 +849,7 @@ fn call_pane_split(args: &Value) -> Value {
     }
 }
 
-fn call_pane_send(args: &Value) -> Value {
+fn call_pane_send(args: &Value, caller: Option<&PaneSummary>) -> Value {
     let Some(target) = str_arg(args, "target") else {
         return tool_err("Missing required argument 'target'.");
     };
@@ -748,7 +859,7 @@ fn call_pane_send(args: &Value) -> Value {
     let enter = bool_arg(args, "enter", true);
     match call(&Request::Send {
         pane: pane_target(Some(target)),
-        from: caller_pane(),
+        from: caller.map(|pane| pane.id),
         text,
         enter,
     }) {
@@ -757,7 +868,7 @@ fn call_pane_send(args: &Value) -> Value {
     }
 }
 
-fn call_pane_wait(args: &Value) -> Value {
+fn call_pane_wait(args: &Value, caller: Option<&PaneSummary>) -> Value {
     let Some(target) = str_arg(args, "target") else {
         return tool_err("Missing required argument 'target'.");
     };
@@ -765,7 +876,7 @@ fn call_pane_wait(args: &Value) -> Value {
     let next = bool_arg(args, "next", false);
     match call(&Request::Wait {
         pane: pane_target(Some(target)),
-        from: caller_pane(),
+        from: caller.map(|pane| pane.id),
         timeout_secs,
         next,
     }) {
@@ -780,14 +891,14 @@ fn call_pane_wait(args: &Value) -> Value {
     }
 }
 
-fn call_pane_close(args: &Value) -> Value {
+fn call_pane_close(args: &Value, caller: Option<&PaneSummary>) -> Value {
     let Some(target) = str_arg(args, "target") else {
         return tool_err("Missing required argument 'target'.");
     };
     let allow_self = bool_arg(args, "allowSelf", false);
     match call(&Request::Close {
         pane: pane_target(Some(target)),
-        from: caller_pane(),
+        from: caller.map(|pane| pane.id),
         allow_self,
     }) {
         Ok(value) => tool_ok("Closed pane".into(), value),
@@ -1265,5 +1376,100 @@ mod tests {
         assert_eq!(items[0]["id"], id);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn project(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("kumu-mcp-caller-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::canonicalize(&dir).unwrap()
+    }
+
+    fn pane(id: u64, project: &std::path::Path, session: Option<&str>) -> PaneSummary {
+        PaneSummary {
+            id,
+            project: 1,
+            project_name: "p".into(),
+            title: format!("pane {id}"),
+            command: "opencode".into(),
+            cwd: project.to_string_lossy().into_owned(),
+            agent: Some("opencode".into()),
+            focused: false,
+            selected: true,
+            project_path: project.to_string_lossy().into_owned(),
+            agent_session_id: session.map(ToOwned::to_owned),
+            tab_name: "t".into(),
+            cols: 80,
+            rows: 24,
+            exited: false,
+        }
+    }
+
+    /// A shared agent daemon keeps the `KUMU_PANE` of the pane that started it.
+    /// A request that names its session must win over that left-over value.
+    #[test]
+    fn a_request_session_names_its_pane_over_an_inherited_one() {
+        let a = project("session-a");
+        let b = project("session-b");
+        let panes = [pane(7, &a, Some("ses_a")), pane(8, &b, Some("ses_b"))];
+
+        let caller = select_caller(Some("ses_b"), Some(7), &b, &panes);
+
+        assert_eq!(caller.map(|pane| pane.id), Some(8));
+    }
+
+    /// Two splits in one project share a working directory and a `kumu mcp`
+    /// process; only the session tells them apart.
+    #[test]
+    fn a_request_session_separates_two_panes_in_one_project() {
+        let a = project("splits");
+        let panes = [
+            pane(7, &a, Some("ses_left")),
+            pane(8, &a, Some("ses_right")),
+        ];
+
+        let caller = select_caller(Some("ses_right"), Some(7), &a, &panes);
+
+        assert_eq!(caller.map(|pane| pane.id), Some(8));
+    }
+
+    /// A resumed or forked session can sit in two panes. Guessing one would
+    /// publish into the wrong window, so an unresolvable claim names no pane.
+    #[test]
+    fn a_session_shared_by_two_panes_resolves_to_nothing() {
+        let a = project("shared");
+        let panes = [pane(7, &a, Some("ses_same")), pane(8, &a, Some("ses_same"))];
+
+        assert!(select_caller(Some("ses_same"), Some(7), &a, &panes).is_none());
+    }
+
+    /// Without a session id the inherited pane still counts, but only where it
+    /// agrees with the project this process actually runs in.
+    #[test]
+    fn an_inherited_pane_counts_only_in_its_own_project() {
+        let a = project("own");
+        let b = project("other");
+        let panes = [pane(7, &a, Some("ses_a"))];
+
+        assert_eq!(
+            select_caller(None, Some(7), &a, &panes).map(|pane| pane.id),
+            Some(7)
+        );
+        assert!(select_caller(None, Some(7), &b, &panes).is_none());
+    }
+
+    /// A directory in no project cannot judge the pane, and the agent may have
+    /// changed directory inside its own project, so the pane is kept.
+    #[test]
+    fn a_directory_outside_any_project_keeps_the_pane() {
+        let a = project("scratch-owner");
+        let scratch = std::env::temp_dir().join(format!("kumu-mcp-scratch-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let panes = [pane(7, &a, Some("ses_a"))];
+
+        let caller = select_caller(None, Some(7), &scratch, &panes);
+
+        assert_eq!(caller.map(|pane| pane.id), Some(7));
     }
 }

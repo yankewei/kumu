@@ -264,7 +264,7 @@ fn list(args: &[String]) -> i32 {
             other => return usage_error(&format!("unknown option {other}")),
         }
     }
-    let root = match resolve_root(project.as_deref()) {
+    let root = match resolve_root_from_env(project.as_deref()) {
         Ok(root) => root,
         Err(error) => return runtime_error(&error),
     };
@@ -330,7 +330,7 @@ fn path(args: &[String]) -> i32 {
     let Some(id) = id else {
         return usage_error("name the artifact id");
     };
-    let root = match resolve_root(project.as_deref()) {
+    let root = match resolve_root_from_env(project.as_deref()) {
         Ok(root) => root,
         Err(error) => return runtime_error(&error),
     };
@@ -375,7 +375,7 @@ fn open(args: &[String]) -> i32 {
     let (root, id) = match artifact_from_path(&target) {
         Some((path_root, path_id)) if project.is_none() => (path_root, path_id),
         _ => {
-            let root = match resolve_root(project.as_deref()) {
+            let root = match resolve_root_from_env(project.as_deref()) {
                 Ok(root) => root,
                 Err(error) => return runtime_error(&error),
             };
@@ -436,7 +436,7 @@ fn remove(args: &[String]) -> i32 {
     let Some(id) = id else {
         return usage_error("name the artifact id");
     };
-    let root = match resolve_root(project.as_deref()) {
+    let root = match resolve_root_from_env(project.as_deref()) {
         Ok(root) => root,
         Err(error) => return runtime_error(&error),
     };
@@ -535,8 +535,15 @@ pub(super) fn pane_belongs_to(pane: &PaneSummary, root: &Path) -> bool {
     artifacts::resolve_project_root(path, Some(path)).is_ok_and(|pane_root| pane_root == root)
 }
 
-pub(super) fn resolve_root(project: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(pane) = caller_pane().and_then(control_pane)
+/// The project root a command works in, given the pane that issued it.
+///
+/// `pane` is the caller the transport already resolved. It is `None` when the
+/// caller is unknown, or when the pane was ruled out as an inherited value.
+pub(super) fn resolve_root(
+    project: Option<&Path>,
+    pane: Option<&PaneSummary>,
+) -> Result<PathBuf, String> {
+    if let Some(pane) = pane
         && project.is_none()
         && !pane.project_path.is_empty()
     {
@@ -552,6 +559,13 @@ pub(super) fn control_pane(pane: u64) -> Option<PaneSummary> {
     let value = call(&Request::Panes).ok()?;
     let panes: Vec<PaneSummary> = serde_json::from_value(value.get("panes")?.clone()).ok()?;
     panes.into_iter().find(|candidate| candidate.id == pane)
+}
+
+/// [`resolve_root`] for the CLI. A CLI process is a child of the pane's own
+/// shell, where the PTY set `KUMU_PANE`, so the variable names this window.
+pub(super) fn resolve_root_from_env(project: Option<&Path>) -> Result<PathBuf, String> {
+    let pane = caller_pane().and_then(control_pane);
+    resolve_root(project, pane.as_ref())
 }
 
 pub(super) fn notify_app(request: Request, required: bool) -> Result<ArtifactNotifyResult, String> {

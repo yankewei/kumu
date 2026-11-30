@@ -939,10 +939,7 @@ impl KumuApp {
             .map(AgentEntry::display_title)
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| snapshot.label());
-        let agent_session_id = match self.launches.get(&pane) {
-            Some(PaneLaunch::Agent { session, .. }) => session.clone(),
-            _ => None,
-        };
+        let agent_session_id = self.pane_conversation(pane).map(|(_, session)| session);
         Some(PaneSummary {
             id: pane.0,
             project,
