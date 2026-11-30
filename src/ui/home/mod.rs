@@ -421,6 +421,7 @@ impl KumuApp {
                     }
                     entry.agent = agent.to_string();
                 }
+                entry.session = Some(session.clone());
                 let initial_title = entry.custom_title().unwrap_or("").to_string();
                 if can_resume(agent, session)
                     && let Some((project_id, project_root)) = &project_info
