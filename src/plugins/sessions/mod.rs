@@ -341,7 +341,15 @@ impl Plugin for SessionsPanel {
             _actions_task: actions_task,
         };
         panel.scan_artifacts(cx);
-        panel.push_snapshot(cx);
+        // The panel is created from a `KumuApp` listener, so the app is still
+        // leased: the host's session/pane queries read it and would double
+        // lease it. Read them after the click returns.
+        let deferred = cx.entity().downgrade();
+        (**cx).defer(move |cx| {
+            if let Some(panel) = deferred.upgrade() {
+                panel.update(cx, |panel, cx| panel.push_snapshot(cx));
+            }
+        });
         Self::watch(cx);
         panel
     }
