@@ -19,6 +19,7 @@ use crate::theme::KumuTheme;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteSection {
     Agents,
+    Sessions,
     Projects,
     Tabs,
     Actions,
@@ -28,6 +29,7 @@ impl PaletteSection {
     pub fn label(self) -> &'static str {
         match self {
             Self::Agents => "活动 Agent",
+            Self::Sessions => "历史会话",
             Self::Projects => "项目",
             Self::Tabs => "当前项目页签",
             Self::Actions => "快捷操作",
@@ -46,6 +48,12 @@ pub enum PaletteIcon {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaletteTarget {
     RevealAgent(PaneId),
+    ResumeSession {
+        project_id: i64,
+        agent: String,
+        session_id: String,
+        cwd: String,
+    },
     SelectProject(i64),
     SelectTab(usize),
     NewTab,

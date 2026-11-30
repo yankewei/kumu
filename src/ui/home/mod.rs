@@ -22,7 +22,7 @@ mod workspace;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::agent::launch::{PaneLaunch, session_launch};
+use crate::agent::launch::{PaneLaunch, can_resume, normalize_cwd_override, session_launch};
 use crate::agent::status::clean_osc_title;
 use crate::app::layout::{PaneId, PaneNode, ProjectTabs, SplitAxis, TabId};
 use crate::app::{NotificationSettings, Workspace, WorkspaceEvent};
@@ -89,6 +89,8 @@ pub struct KumuApp {
     window_active: bool,
     /// Active agent state per pane. Idle and plain shell panes have no entry.
     agent_status: HashMap<PaneId, AgentEntry>,
+    /// Throttles `last_active_at` SQLite touches per `(project_id, agent, session_id)`.
+    last_session_touch: HashMap<(i64, String, String), std::time::Instant>,
     /// Current git branch checked out in each root project directory; absent
     /// for non-git folders or before the first background probe completes.
     project_branches: HashMap<i64, String>,
@@ -282,11 +284,27 @@ impl KumuApp {
                 {
                     return;
                 }
-                let next = match (resume_failed, this.launches.get(&pane).cloned()) {
-                    (true, Some(PaneLaunch::Agent { agent, .. })) => PaneLaunch::Agent {
-                        agent,
-                        session: None,
-                    },
+                let previous_launch = this.launches.get(&pane).cloned();
+                if *resume_failed
+                    && let Some(PaneLaunch::Agent {
+                        agent: stale_agent,
+                        session: Some(stale_session),
+                        ..
+                    }) = &previous_launch
+                {
+                    this.workspace.read(cx).delete_agent_session(
+                        *project,
+                        stale_agent,
+                        stale_session,
+                    );
+                    this.toast_overlay.push(ToastItem::info(
+                        format!("stale-session-{pane:?}"),
+                        Some("会话无法恢复".into()),
+                        "本地对话已过期或被移除，已为你启动新会话。",
+                    ));
+                }
+                let next = match (*resume_failed, previous_launch) {
+                    (true, Some(launch @ PaneLaunch::Agent { .. })) => launch.fresh(),
                     _ => PaneLaunch::Shell,
                 };
                 if next.is_shell() {
@@ -349,10 +367,25 @@ impl KumuApp {
                     .read(cx)
                     .pane_is_shell(pane.0)
                     .unwrap_or(false);
+                let project_info = this.pane_project(pane, cx).and_then(|pid| {
+                    this.workspace
+                        .read(cx)
+                        .project(pid)
+                        .map(|p| (p.id, p.path.clone()))
+                });
+                let observed_cwd = this
+                    .workspace
+                    .read(cx)
+                    .pane_cwd(pane.0)
+                    .or_else(|| project_info.as_ref().map(|(_, path)| path.clone()));
+                let cwd_override = project_info
+                    .as_ref()
+                    .and_then(|(_, root)| normalize_cwd_override(observed_cwd.as_deref(), root));
                 if let Some(launch) = session_launch(
                     this.launches.get(&pane),
                     agent,
                     session,
+                    cwd_override,
                     this.auto_resume,
                     shell_pane,
                 ) && this.launches.get(&pane) != Some(&launch)
@@ -387,6 +420,19 @@ impl KumuApp {
                         entry.prompt_title = None;
                     }
                     entry.agent = agent.to_string();
+                }
+                let initial_title = entry.custom_title().unwrap_or("").to_string();
+                if can_resume(agent, session)
+                    && let Some((project_id, project_root)) = &project_info
+                {
+                    let cwd = observed_cwd.as_deref().unwrap_or(project_root.as_str());
+                    this.workspace.read(cx).upsert_agent_session(
+                        *project_id,
+                        agent,
+                        session,
+                        cwd,
+                        &initial_title,
+                    );
                 }
                 this.sync_pane_agent_status(pane, cx);
                 cx.notify();
@@ -572,6 +618,7 @@ impl KumuApp {
             artifact_unread: HashSet::new(),
             window_active: window.is_window_active(),
             agent_status: HashMap::new(),
+            last_session_touch: HashMap::new(),
             project_branches: HashMap::new(),
             agents_collapsed: false,
             store_error: startup_error,

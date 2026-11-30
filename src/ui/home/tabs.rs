@@ -104,23 +104,44 @@ impl KumuApp {
         let Some(project_id) = project_id else {
             return;
         };
-        if !self.tabs_by_project.contains_key(&project_id) {
-            self.ensure_project_layout(project_id, cx);
-            self.select_project(project_id, cx);
-            return;
-        }
+        self.new_tab_in(project_id, crate::agent::launch::PaneLaunch::Shell, cx);
+    }
+
+    /// Open a new tab running `launch` in `project_id`, select it, and return
+    /// the newly created pane id.
+    pub(super) fn new_tab_in(
+        &mut self,
+        project_id: i64,
+        launch: crate::agent::launch::PaneLaunch,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         let pane = PaneId(self.next_pane);
-        let Some(tabs) = self.tabs_by_project.get_mut(&project_id) else {
-            return;
-        };
-        let index = (tabs.selected + 1).min(tabs.tabs.len());
-        tabs.tabs.insert(
-            index,
-            ProjectTab::new(String::new(), PaneNode::leaf(pane), pane),
-        );
-        tabs.selected = index;
         self.next_pane += 1;
-        self.launches.remove(&pane);
+        if let Some(tabs) = self.tabs_by_project.get_mut(&project_id) {
+            let index = (tabs.selected + 1).min(tabs.tabs.len());
+            tabs.tabs.insert(
+                index,
+                ProjectTab::new(String::new(), PaneNode::leaf(pane), pane),
+            );
+            tabs.selected = index;
+        } else {
+            self.tabs_by_project.insert(
+                project_id,
+                ProjectTabs {
+                    tabs: vec![ProjectTab::new(String::new(), PaneNode::leaf(pane), pane)],
+                    selected: 0,
+                },
+            );
+        }
+        if launch.is_shell() {
+            self.launches.remove(&pane);
+        } else {
+            if let crate::agent::launch::PaneLaunch::Agent { agent, .. } = &launch {
+                self.agent_status
+                    .insert(pane, super::AgentEntry::idle(agent.clone()));
+            }
+            self.launches.insert(pane, launch);
+        }
         if self.selected != Some(project_id) {
             if let Some(previous) = self.selected {
                 self.hide_project_panes(previous, cx);
@@ -136,6 +157,7 @@ impl KumuApp {
         self.sync_plugin_project(cx);
         self.persist_workspace(cx);
         cx.notify();
+        Some(pane)
     }
 
     /// Move to the next (+1) or previous (-1) tab, wrapping.

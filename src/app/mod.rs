@@ -15,7 +15,7 @@ use gpui::{Context, EventEmitter, Global};
 
 pub use self::core::{NotificationSettings, SpawnedTerminal, WorkspaceCore, WorkspaceEvent};
 use crate::agent::launch::PaneLaunch;
-use crate::db::Project;
+use crate::db::{AgentSessionRecord, Project};
 use crate::term::{KeyInput, MouseInput, MouseMods, Snapshot, Term, TermColors};
 use crate::theme;
 
@@ -154,6 +154,74 @@ impl Workspace {
     /// Last OSC 0/2 title observed for `pane` (visible or parked).
     pub fn pane_title(&self, pane: u64) -> Option<String> {
         self.lock().pane_title(pane)
+    }
+
+    /// Best-known working directory for `pane`.
+    pub fn pane_cwd(&self, pane: u64) -> Option<String> {
+        self.lock().pane_cwd(pane)
+    }
+
+    pub fn upsert_agent_session(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+        cwd: &str,
+        title: &str,
+    ) {
+        self.lock()
+            .upsert_agent_session(project_id, agent, session_id, cwd, title);
+    }
+
+    pub fn update_agent_session_auto_title(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+        title: &str,
+    ) {
+        self.lock()
+            .update_agent_session_auto_title(project_id, agent, session_id, title);
+    }
+
+    pub fn touch_agent_session(&self, project_id: i64, agent: &str, session_id: &str) {
+        self.lock()
+            .touch_agent_session(project_id, agent, session_id);
+    }
+
+    pub fn set_agent_session_pinned(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+        pinned: bool,
+    ) {
+        self.lock()
+            .set_agent_session_pinned(project_id, agent, session_id, pinned);
+    }
+
+    pub fn rename_agent_session(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+        title: &str,
+    ) {
+        self.lock()
+            .rename_agent_session(project_id, agent, session_id, title);
+    }
+
+    pub fn delete_agent_session(&self, project_id: i64, agent: &str, session_id: &str) {
+        self.lock()
+            .delete_agent_session(project_id, agent, session_id);
+    }
+
+    pub fn project_agent_sessions(&self, project_id: i64) -> Vec<AgentSessionRecord> {
+        self.lock().project_agent_sessions(project_id)
+    }
+
+    pub fn recent_agent_sessions(&self, limit: usize) -> Vec<AgentSessionRecord> {
+        self.lock().recent_agent_sessions(limit)
     }
 
     /// Snapshot the current process table once so callers checking several

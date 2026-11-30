@@ -9,6 +9,7 @@
 
 mod projects;
 mod schema;
+mod sessions;
 mod settings;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +18,7 @@ use rusqlite::{Connection, Result};
 
 use schema::prepare;
 
+pub use sessions::AgentSessionRecord;
 pub use settings::{
     SETTING_AUTO_RESUME, SETTING_FONT, SETTING_FONT_SIZE, SETTING_NOTIFICATION_SOUND,
     SETTING_NOTIFICATIONS, SETTING_ONBOARDING_DONE, SETTING_PLUGIN_WIDTH, SETTING_SEEDED,
@@ -158,7 +160,7 @@ mod tests {
                 )
                 .unwrap()
         };
-        for table in ["projects", "workspace_state", "settings"] {
+        for table in ["projects", "workspace_state", "settings", "agent_sessions"] {
             assert_eq!(table_exists(table), 1, "{table} must exist");
         }
         for retired in ["sessions", "messages", "todos", "todo_agent_links"] {
@@ -572,5 +574,43 @@ mod tests {
                 .unwrap(),
             SCHEMA_VERSION
         );
+    }
+
+    #[test]
+    fn agent_sessions_preserve_manual_titles_order_pinned_first_and_cascade_on_project_delete() {
+        let store = store();
+        let proj = store.insert_project("kumu", "/repo/kumu").unwrap();
+
+        store
+            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "自动标题 1")
+            .unwrap();
+        store
+            .upsert_agent_session(proj, "codex", "s2", "/repo/kumu/sub", "自动标题 2")
+            .unwrap();
+
+        // Manual rename prevents subsequent automatic overwrites.
+        store
+            .rename_agent_session(proj, "claude", "s1", "手动置顶会话")
+            .unwrap();
+        store
+            .update_agent_session_auto_title(proj, "claude", "s1", "不应覆盖的标题")
+            .unwrap();
+        store
+            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "也不应覆盖")
+            .unwrap();
+        store
+            .set_agent_session_pinned(proj, "claude", "s1", true)
+            .unwrap();
+
+        let rows = store.project_agent_sessions(proj).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].agent_session_id, "s1");
+        assert!(rows[0].pinned);
+        assert_eq!(rows[0].title, "手动置顶会话");
+        assert_eq!(rows[1].cwd, "/repo/kumu/sub");
+
+        // Deleting the owning project cascades to its recorded sessions.
+        store.delete_project(proj).unwrap();
+        assert!(store.project_agent_sessions(proj).unwrap().is_empty());
     }
 }

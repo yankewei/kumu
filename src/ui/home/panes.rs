@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use crate::agent::launch::PaneLaunch;
 use crate::app::layout::{PaneDirection, PaneId, PaneNode, ProjectTab, ProjectTabs, SplitAxis};
 use crate::nsh_ui::agent_picker::{
-    ActiveAgentPicker, AgentPickerAnchor, AgentPickerItem, AgentPickerOutcome,
+    ActiveAgentPicker, AgentPickerAnchor, AgentPickerItem, AgentPickerOutcome, RecentSessionItem,
 };
 use crate::theme::KumuTheme;
 use gpui::*;
@@ -179,31 +179,118 @@ impl KumuApp {
                 logo: agent.logo,
             })
             .collect();
+        let owner_project = self.pane_project(pane, cx).or(self.selected);
+        let recent_sessions = owner_project
+            .map(|pid| self.recent_closed_picker_items(pid, 3, cx))
+            .unwrap_or_default();
         let theme = KumuTheme::global(cx).clone();
         self.active_agent_picker = Some(ActiveAgentPicker::open(
             anchor,
             items,
+            recent_sessions,
             &theme,
             window,
             cx,
             move |this, outcome, window, cx| {
                 this.active_agent_picker = None;
                 match outcome {
-                    AgentPickerOutcome::Selected(agent) => this.split_pane_with(
-                        pane,
-                        SplitAxis::Horizontal,
-                        PaneLaunch::Agent {
-                            agent,
-                            session: None,
-                        },
-                        cx,
-                    ),
+                    AgentPickerOutcome::Selected(agent) => {
+                        this.split_pane_with(
+                            pane,
+                            SplitAxis::Horizontal,
+                            PaneLaunch::new_agent(agent),
+                            cx,
+                        );
+                        this.focus_terminal(window, cx);
+                    }
+                    AgentPickerOutcome::Resume {
+                        agent,
+                        session_id,
+                        cwd,
+                    } => {
+                        if let Some(pid) = owner_project {
+                            this.resume_session_in_project(
+                                super::plugins_host::ResumeSessionSpec {
+                                    project_id: pid,
+                                    agent: &agent,
+                                    session_id: &session_id,
+                                    cwd: &cwd,
+                                    new_tab: false,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }
                     AgentPickerOutcome::Dismissed => this.focus_terminal(window, cx),
                 }
                 cx.notify();
             },
         ));
         cx.notify();
+    }
+
+    fn recent_closed_picker_items(
+        &self,
+        project_id: i64,
+        limit: usize,
+        cx: &App,
+    ) -> Vec<RecentSessionItem> {
+        let workspace = self.workspace.read(cx);
+        let Some(project_info) = workspace.project(project_id) else {
+            return Vec::new();
+        };
+        let project_root = std::path::Path::new(&project_info.path);
+        let live_keys: HashSet<(&str, &str)> = self
+            .tabs_by_project
+            .get(&project_id)
+            .into_iter()
+            .flat_map(|tabs| &tabs.tabs)
+            .flat_map(|tab| tab.layout.panes())
+            .filter_map(|p| match self.launches.get(&p) {
+                Some(PaneLaunch::Agent {
+                    agent,
+                    session: Some(sid),
+                    ..
+                }) => Some((agent.as_str(), sid.as_str())),
+                _ => None,
+            })
+            .collect();
+
+        workspace
+            .project_agent_sessions(project_id)
+            .into_iter()
+            .filter(|rec| {
+                !live_keys.contains(&(rec.agent.as_str(), rec.agent_session_id.as_str()))
+                    && crate::agent::installed(&rec.agent)
+            })
+            .take(limit)
+            .map(|rec| {
+                let def = crate::agent::AGENTS.iter().find(|a| a.id == rec.agent);
+                let agent_name = def
+                    .map(|a| a.name.to_owned())
+                    .unwrap_or_else(|| rec.agent.clone());
+                let title = if rec.title.trim().is_empty() {
+                    format!("{agent_name} 会话")
+                } else {
+                    rec.title
+                };
+                let subtitle =
+                    match crate::plugins::sessions::relative_subdir(&rec.cwd, project_root) {
+                        Some(sub) => format!("{agent_name} · {sub}"),
+                        None => agent_name.clone(),
+                    };
+                RecentSessionItem {
+                    agent_id: rec.agent,
+                    agent_name,
+                    logo: def.and_then(|a| a.logo),
+                    session_id: rec.agent_session_id,
+                    cwd: rec.cwd,
+                    title,
+                    subtitle,
+                }
+            })
+            .collect()
     }
 
     /// Split `pane` along `axis`, open another shell in the same tab, and

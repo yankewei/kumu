@@ -31,15 +31,34 @@ pub struct AgentPickerItem {
     pub logo: Option<&'static str>,
 }
 
+/// One recently closed conversation in the current project, offered below the
+/// fresh-agent choices for one-click resumption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentSessionItem {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub logo: Option<&'static str>,
+    pub session_id: String,
+    pub cwd: String,
+    pub title: String,
+    pub subtitle: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentPickerOutcome {
     Selected(String),
+    Resume {
+        agent: String,
+        session_id: String,
+        cwd: String,
+    },
     Dismissed,
 }
 
 struct AgentPickerMount {
     anchor: AgentPickerAnchor,
     items: Vec<AgentPickerItem>,
+    recent_sessions: Vec<RecentSessionItem>,
     outcome_tx: UnboundedSender<AgentPickerOutcome>,
 }
 
@@ -50,13 +69,16 @@ mod view {
     use nsh_base::theme as active_theme;
     use nsh_core::prelude::*;
 
-    use super::{AgentPickerAnchor, AgentPickerItem, AgentPickerOutcome, MOUNTS};
+    use super::{
+        AgentPickerAnchor, AgentPickerItem, AgentPickerOutcome, MOUNTS, RecentSessionItem,
+    };
     use crate::nsh_ui::assets::icon_svg;
-    use crate::nsh_ui::components::{ControlTone, kumu_agent_logo, kumu_list_button};
+    use crate::nsh_ui::components::{ControlTone, kumu_agent_logo, kumu_list_button, meta_text};
     use crate::nsh_ui::theme::text_xs_size;
     use crate::ui::titlebar::TITLE_BAR_HEIGHT;
 
     const CARD_WIDTH: f32 = 208.0;
+    const CARD_WIDTH_WITH_RECENT: f32 = 248.0;
     const CARD_MARGIN: f32 = 8.0;
 
     #[derive(Clone, Debug, PartialEq, Props)]
@@ -96,12 +118,57 @@ mod view {
             .into_element()
     }
 
+    fn render_recent_row(
+        item: &RecentSessionItem,
+        tx: &Option<UnboundedSender<AgentPickerOutcome>>,
+    ) -> AnyElement {
+        let agent = item.agent_id.clone();
+        let session_id = item.session_id.clone();
+        let cwd = item.cwd.clone();
+        let tx_row = tx.clone();
+        let label = format!("恢复会话：{}", item.title);
+        kumu_list_button(label, false, ControlTone::Default)
+            .flex_shrink_0()
+            .min_h(px(38.0))
+            .px_2()
+            .py_1()
+            .gap_2()
+            .on_press(move || {
+                send(
+                    &tx_row,
+                    AgentPickerOutcome::Resume {
+                        agent: agent.clone(),
+                        session_id: session_id.clone(),
+                        cwd: cwd.clone(),
+                    },
+                );
+            })
+            .child(kumu_agent_logo(&item.agent_id, item.logo))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        text(item.title.clone())
+                            .w_full()
+                            .app_class("truncate")
+                            .text_size(text_xs_size)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || active_theme().foreground),
+                    )
+                    .child(meta_text(item.subtitle.clone()).app_class("truncate")),
+            )
+            .into_element()
+    }
+
     #[component]
     pub(super) fn AgentPickerRoot(props: AgentPickerRootProps) -> impl IntoElement {
         let mount = MOUNTS.take(props.mount_id.get_untracked());
-        let (anchor, items, tx) = match mount {
-            Some(m) => (m.anchor, m.items, Some(m.outcome_tx)),
-            None => (AgentPickerAnchor::default(), Vec::new(), None),
+        let (anchor, items, recent, tx) = match mount {
+            Some(m) => (m.anchor, m.items, m.recent_sessions, Some(m.outcome_tx)),
+            None => (AgentPickerAnchor::default(), Vec::new(), Vec::new(), None),
         };
 
         let tx_backdrop = tx.clone();
@@ -112,13 +179,18 @@ mod view {
             }
         };
 
+        let card_width = if recent.is_empty() {
+            CARD_WIDTH
+        } else {
+            CARD_WIDTH_WITH_RECENT
+        };
         // The card hangs to the left of the press, so it stays on screen even
         // at the right edge of a pane. The shell's root starts below the GPUI
         // title bar; the overlay spans the whole window, so add that bar back.
-        let left = (anchor.x - CARD_WIDTH + 20.0).max(CARD_MARGIN);
+        let left = (anchor.x - card_width + 20.0).max(CARD_MARGIN);
         let top = anchor.y + TITLE_BAR_HEIGHT + 12.0;
 
-        let rows: Vec<AnyElement> = if items.is_empty() {
+        let mut rows: Vec<AnyElement> = if items.is_empty() {
             vec![
                 view()
                     .flex_row()
@@ -143,11 +215,37 @@ mod view {
             items.iter().map(|item| render_row(item, &tx)).collect()
         };
 
+        if !recent.is_empty() {
+            rows.push(
+                view()
+                    .w_full()
+                    .h(px(1.0))
+                    .my_1()
+                    .bg(move || active_theme().border)
+                    .into_element(),
+            );
+            rows.push(
+                view()
+                    .px_2()
+                    .py_0p5()
+                    .child(
+                        text("最近关闭")
+                            .text_size(text_xs_size)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || active_theme().muted_foreground),
+                    )
+                    .into_element(),
+            );
+            for item in &recent {
+                rows.push(render_recent_row(item, &tx));
+            }
+        }
+
         let card = view()
             .absolute()
             .left(px(left))
             .top(px(top))
-            .w(px(CARD_WIDTH))
+            .w(px(card_width))
             .p_1()
             .flex_col()
             .gap_0p5()
@@ -197,6 +295,7 @@ impl ActiveAgentPicker {
     pub fn open<V: 'static>(
         anchor: AgentPickerAnchor,
         items: Vec<AgentPickerItem>,
+        recent_sessions: Vec<RecentSessionItem>,
         theme: &KumuTheme,
         window: &mut Window,
         cx: &mut Context<V>,
@@ -206,6 +305,7 @@ impl ActiveAgentPicker {
         let mount_id = MOUNTS.register(AgentPickerMount {
             anchor,
             items,
+            recent_sessions,
             outcome_tx,
         });
 
@@ -271,6 +371,7 @@ mod tests {
                 name: "Codex".into(),
                 logo: Some("codex.svg"),
             }],
+            recent_sessions: Vec::new(),
             outcome_tx: tx,
         });
         let root = nsh_core::element::Root::new::<view::AgentPickerRoot>(move || {

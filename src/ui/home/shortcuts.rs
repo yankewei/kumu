@@ -21,6 +21,7 @@ use crate::theme::{self, DEFAULT_FONT_SIZE, FONT_SIZES, KumuTheme, ThemeMode};
 pub(super) enum WindowShortcut {
     ToggleCommandPalette,
     ToggleSidebar,
+    ToggleSessionsPanel,
     OpenSettings,
     NewTab,
     CloseTab,
@@ -69,13 +70,14 @@ pub(super) fn classify_window_shortcut(
 
     // Mutating or toggling shortcuts ignore key repeat while held so a held ⌘W
     // cannot accidentally confirm its own close prompt.
-    if is_held && matches!(key, "k" | "b" | "," | "t" | "w" | "d" | "enter") {
+    if is_held && matches!(key, "k" | "b" | "s" | "," | "t" | "w" | "d" | "enter") {
         return None;
     }
 
     match key {
         "k" if !mods.shift => Some(WindowShortcut::ToggleCommandPalette),
         "b" if !mods.shift => Some(WindowShortcut::ToggleSidebar),
+        "s" if mods.shift => Some(WindowShortcut::ToggleSessionsPanel),
         "," if !mods.shift => Some(WindowShortcut::OpenSettings),
         "t" if !mods.shift => Some(WindowShortcut::NewTab),
         "w" if !mods.shift => Some(WindowShortcut::CloseTab),
@@ -217,6 +219,12 @@ impl KumuApp {
         match shortcut {
             WindowShortcut::ToggleCommandPalette => self.open_command_palette(window, cx),
             WindowShortcut::ToggleSidebar => self.toggle_sidebar(cx),
+            WindowShortcut::ToggleSessionsPanel => {
+                if let Some(spec) = crate::plugins::spec(crate::plugins::sessions::ID) {
+                    self.toggle_plugin(spec, window, cx);
+                }
+                self.focus_terminal(window, cx);
+            }
             WindowShortcut::OpenSettings => self.open_settings(false, cx),
             WindowShortcut::NewTab => {
                 self.new_tab(cx);
@@ -534,7 +542,83 @@ impl KumuApp {
             });
         }
 
-        // 2. Projects & worktrees.
+        // 2. Resumable closed sessions across projects (current project first).
+        {
+            let workspace = self.workspace.read(cx);
+            let live_sessions: std::collections::HashSet<(i64, &str, &str)> = self
+                .tabs_by_project
+                .iter()
+                .flat_map(|(&pid, tabs)| {
+                    tabs.tabs
+                        .iter()
+                        .flat_map(move |t| t.layout.panes().into_iter().map(move |p| (pid, p)))
+                })
+                .filter_map(|(pid, pane)| match self.launches.get(&pane) {
+                    Some(crate::agent::launch::PaneLaunch::Agent {
+                        agent,
+                        session: Some(sid),
+                        ..
+                    }) => Some((pid, agent.as_str(), sid.as_str())),
+                    _ => None,
+                })
+                .collect();
+
+            let mut recorded = workspace.recent_agent_sessions(50);
+            let current_proj = self.selected;
+            recorded.sort_by_key(|rec| (Some(rec.project_id) != current_proj, !rec.pinned));
+
+            for rec in recorded {
+                if live_sessions.contains(&(
+                    rec.project_id,
+                    rec.agent.as_str(),
+                    rec.agent_session_id.as_str(),
+                )) || !installed(&rec.agent)
+                {
+                    continue;
+                }
+                let Some(proj) = workspace.project(rec.project_id) else {
+                    continue;
+                };
+                let def = AGENTS.iter().find(|d| d.id == rec.agent);
+                let agent_name = def.map_or(rec.agent.as_str(), |d| d.name);
+                let title = if rec.title.trim().is_empty() {
+                    format!("{agent_name} 会话")
+                } else {
+                    rec.title.clone()
+                };
+                let subdir = crate::plugins::sessions::relative_subdir(
+                    &rec.cwd,
+                    std::path::Path::new(&proj.path),
+                );
+                let subtitle = match (Some(rec.project_id) == current_proj, subdir) {
+                    (true, Some(sub)) => format!("{agent_name} · {sub}"),
+                    (true, None) => agent_name.to_string(),
+                    (false, Some(sub)) => format!("{} · {agent_name} · {sub}", proj.name),
+                    (false, None) => format!("{} · {agent_name}", proj.name),
+                };
+                items.push(PaletteItem {
+                    section: PaletteSection::Sessions,
+                    title,
+                    subtitle: Some(subtitle),
+                    keywords: format!(
+                        "session resume history 会话 恢复 {} {} {} {} {}",
+                        rec.agent, agent_name, proj.name, rec.cwd, rec.agent_session_id
+                    ),
+                    icon: PaletteIcon::AgentLogo(def.and_then(|d| d.logo)),
+                    agent_state: None,
+                    badge: rec.pinned.then(|| "已置顶".to_string()),
+                    shortcut: None,
+                    target: PaletteTarget::ResumeSession {
+                        project_id: rec.project_id,
+                        agent: rec.agent,
+                        session_id: rec.agent_session_id,
+                        cwd: rec.cwd,
+                    },
+                });
+            }
+        }
+
+        // 3. Projects & worktrees.
         for project in sidebar.projects {
             if project.kind == super::sidebar_nsh::ProjectRowKind::RepoHeader {
                 continue;
@@ -728,7 +812,7 @@ impl KumuApp {
                 icon: PaletteIcon::Svg(spec.icon),
                 agent_state: None,
                 badge: open.then(|| "已打开".to_string()),
-                shortcut: None,
+                shortcut: (spec.id == crate::plugins::sessions::ID).then_some("⌘⇧S"),
                 target: PaletteTarget::TogglePlugin(spec.id),
             });
         }
@@ -815,6 +899,24 @@ impl KumuApp {
             PaletteTarget::RevealAgent(pane) => {
                 self.reveal_agent(pane, window, cx);
             }
+            PaletteTarget::ResumeSession {
+                project_id,
+                agent,
+                session_id,
+                cwd,
+            } => {
+                self.resume_session_in_project(
+                    super::plugins_host::ResumeSessionSpec {
+                        project_id,
+                        agent: &agent,
+                        session_id: &session_id,
+                        cwd: &cwd,
+                        new_tab: false,
+                    },
+                    window,
+                    cx,
+                );
+            }
             PaletteTarget::SelectProject(project_id) => {
                 self.select_project(project_id, cx);
                 self.focus_terminal(window, cx);
@@ -855,10 +957,7 @@ impl KumuApp {
                     self.split_pane_with(
                         self.focused,
                         SplitAxis::Horizontal,
-                        crate::agent::launch::PaneLaunch::Agent {
-                            agent,
-                            session: None,
-                        },
+                        crate::agent::launch::PaneLaunch::new_agent(agent),
                         cx,
                     );
                     self.focus_terminal(window, cx);

@@ -295,6 +295,15 @@ impl AgentEntry {
             .or_else(|| agent_display_name(&self.agent))
             .unwrap_or_else(|| self.agent.clone())
     }
+
+    /// Meaningful session-specific title (excluding generic agent fallback name).
+    pub(super) fn custom_title(&self) -> Option<&str> {
+        self.session_title
+            .as_deref()
+            .or(self.prompt_title.as_deref())
+            .or(self.osc_title.as_deref())
+            .filter(|s| !s.trim().is_empty())
+    }
 }
 
 impl KumuApp {
@@ -425,6 +434,7 @@ impl KumuApp {
             StatusSignal::Exited => unreachable!(),
         }
         entry.unseen = unseen_after_status(entry.unseen, previous, entry.state, attended);
+        self.touch_persisted_session(pane, project, cx);
         self.sync_pane_agent_status(pane, cx);
         cx.notify();
     }
@@ -537,6 +547,7 @@ impl KumuApp {
             None
         };
 
+        self.touch_persisted_session(pane, project, cx);
         self.sync_pane_agent_status(pane, cx);
         if let Some(notification) = alert {
             self.raise_attention(terminal, project, &notification, window, cx);
@@ -563,6 +574,7 @@ impl KumuApp {
         } else if entry.prompt_title.is_none() {
             entry.prompt_title = Some(title.to_string());
         }
+        self.sync_persisted_session_title(pane, project, cx);
         cx.notify();
     }
 
@@ -584,8 +596,54 @@ impl KumuApp {
         let next = clean_osc_title(title, &entry.agent);
         if next != entry.osc_title {
             entry.osc_title = next;
+            self.sync_persisted_session_title(pane, project, cx);
             cx.notify();
         }
+    }
+
+    fn sync_persisted_session_title(&self, pane: PaneId, project: i64, cx: &Context<Self>) {
+        let Some(PaneLaunch::Agent {
+            agent,
+            session: Some(session_id),
+            ..
+        }) = self.launches.get(&pane)
+        else {
+            return;
+        };
+        let Some(title) = self
+            .agent_status
+            .get(&pane)
+            .and_then(AgentEntry::custom_title)
+        else {
+            return;
+        };
+        self.workspace
+            .read(cx)
+            .update_agent_session_auto_title(project, agent, session_id, title);
+    }
+
+    fn touch_persisted_session(&mut self, pane: PaneId, project: i64, cx: &Context<Self>) {
+        let Some(PaneLaunch::Agent {
+            agent,
+            session: Some(session_id),
+            ..
+        }) = self.launches.get(&pane)
+        else {
+            return;
+        };
+        let key = (project, agent.clone(), session_id.clone());
+        let now = Instant::now();
+        if self
+            .last_session_touch
+            .get(&key)
+            .is_some_and(|prev| now.duration_since(*prev) < Duration::from_secs(30))
+        {
+            return;
+        }
+        self.last_session_touch.insert(key, now);
+        self.workspace
+            .read(cx)
+            .touch_agent_session(project, agent, session_id);
     }
 
     /// Whether the user can actually see this pane right now: the window has

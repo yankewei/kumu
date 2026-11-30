@@ -3,9 +3,13 @@ use std::time::Duration;
 use gpui::*;
 
 use super::{AgentEntry, KumuApp, agent_display_name, shell_prompt, submits_after_paste};
-use crate::agent::launch::PaneLaunch;
-use crate::app::layout::ProjectTabs;
-use crate::plugins::{PaneTarget, PluginHost, PluginProject, PluginSpec, SendOutcome};
+use crate::agent::launch::{PaneLaunch, normalize_cwd_override};
+use crate::app::layout::{PaneId, ProjectTabs, SplitAxis};
+use crate::nsh_ui::toast::ToastItem;
+use crate::plugins::{
+    PaneTarget, PluginHost, PluginProject, PluginSpec, SendOutcome, SessionHostTools,
+    SessionMutation, SessionOpenRequest,
+};
 use crate::term::KeyInput;
 use crate::theme::KumuTheme;
 
@@ -17,6 +21,15 @@ pub(super) const PLUGIN_MAX_WIDTH: f32 = 480.;
 /// Safety upper bound before clearing deferred terminal resizes or a closed
 /// plugin view if the NSH settle callback never arrives.
 const PANEL_SETTLE_FALLBACK: Duration = Duration::from_millis(360);
+
+/// Parameters for resuming a recorded conversation inside a project.
+pub(super) struct ResumeSessionSpec<'a> {
+    pub(super) project_id: i64,
+    pub(super) agent: &'a str,
+    pub(super) session_id: &'a str,
+    pub(super) cwd: &'a str,
+    pub(super) new_tab: bool,
+}
 
 impl KumuApp {
     /// The project a plugin panel shows, if one is selected.
@@ -34,6 +47,10 @@ impl KumuApp {
         let listing = home.clone();
         let sheet_opener = home.clone();
         let sheet_closer = home.clone();
+        let all_panes_home = home.clone();
+        let list_sessions_home = home.clone();
+        let mutate_sessions_home = home.clone();
+        let open_session_home = home.clone();
         PluginHost::with_panes(
             move |project, pane, text, cx| {
                 let Some(home) = home.upgrade() else {
@@ -67,6 +84,61 @@ impl KumuApp {
                 }
             },
         )
+        .with_session_tools(SessionHostTools::new(
+            move |project, cx| {
+                all_panes_home
+                    .upgrade()
+                    .map(|home| home.read(cx).project_all_panes(project, cx))
+                    .unwrap_or_default()
+            },
+            move |project, cx| {
+                list_sessions_home
+                    .upgrade()
+                    .map(|home| {
+                        home.read(cx)
+                            .workspace
+                            .read(cx)
+                            .project_agent_sessions(project)
+                    })
+                    .unwrap_or_default()
+            },
+            move |op, cx| {
+                if let Some(home) = mutate_sessions_home.upgrade() {
+                    home.update(cx, |app, cx| {
+                        let ws = app.workspace.read(cx);
+                        match op {
+                            SessionMutation::SetPinned {
+                                project_id,
+                                agent,
+                                session_id,
+                                pinned,
+                            } => {
+                                ws.set_agent_session_pinned(project_id, &agent, &session_id, pinned)
+                            }
+                            SessionMutation::Rename {
+                                project_id,
+                                agent,
+                                session_id,
+                                title,
+                            } => ws.rename_agent_session(project_id, &agent, &session_id, &title),
+                            SessionMutation::Delete {
+                                project_id,
+                                agent,
+                                session_id,
+                            } => ws.delete_agent_session(project_id, &agent, &session_id),
+                        }
+                        cx.notify();
+                    });
+                }
+            },
+            move |req, window, cx| {
+                if let Some(home) = open_session_home.upgrade() {
+                    home.update(cx, |app, cx| {
+                        app.handle_session_open_request(req, window, cx)
+                    });
+                }
+            },
+        ))
     }
 
     /// The panes a plugin may hand text to, in layout order. For agent panes,
@@ -124,6 +196,231 @@ impl KumuApp {
             .collect()
     }
 
+    /// Every pane across all tabs of `project`, so the Sessions drawer knows
+    /// which recorded conversations are already running in background tabs.
+    pub(super) fn project_all_panes(&self, project: i64, cx: &App) -> Vec<PaneTarget> {
+        let Some(tabs) = self.tabs_by_project.get(&project) else {
+            return Vec::new();
+        };
+        let workspace = self.workspace.read(cx);
+        let active_tab = tabs.selected;
+        let mut out = Vec::new();
+        for (tab_idx, tab) in tabs.tabs.iter().enumerate() {
+            let tab_name = Self::tab_name(tabs, tab_idx);
+            let is_active_tab = tab_idx == active_tab && self.selected == Some(project);
+            for (index, pane) in tab.layout.panes().into_iter().enumerate() {
+                let agent_entry = self.agent_status.get(&pane);
+                let agent = agent_entry.map(|entry| entry.agent.clone()).or_else(|| {
+                    match self.launches.get(&pane) {
+                        Some(PaneLaunch::Agent { agent, .. }) => Some(agent.clone()),
+                        _ => None,
+                    }
+                });
+                let state = agent_entry.and_then(|entry| entry.state);
+                let agent_session_id = match self.launches.get(&pane) {
+                    Some(PaneLaunch::Agent { session, .. }) => session.clone(),
+                    _ => None,
+                };
+                let title = agent_entry
+                    .map(AgentEntry::display_title)
+                    .filter(|label| !label.is_empty())
+                    .or_else(|| {
+                        workspace
+                            .terminal_handle(pane.0)
+                            .map(|term| term.label())
+                            .filter(|label| !label.is_empty())
+                    })
+                    .or_else(|| agent.as_deref().and_then(agent_display_name))
+                    .unwrap_or_else(|| "终端".to_string());
+                out.push(PaneTarget {
+                    pane: pane.0,
+                    ordinal: index + 1,
+                    tab_name: tab_name.clone(),
+                    title,
+                    agent,
+                    agent_session_id,
+                    state,
+                    focused: is_active_tab && pane == tab.focused,
+                });
+            }
+        }
+        out
+    }
+
+    /// Resume a recorded conversation in `spec.project_id` (or focus its
+    /// existing pane when already open in any tab of `spec.project_id`).
+    pub(super) fn resume_session_in_project(
+        &mut self,
+        spec: ResumeSessionSpec<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ResumeSessionSpec {
+            project_id,
+            agent,
+            session_id,
+            cwd,
+            new_tab,
+        } = spec;
+        if let Some(tabs) = self.tabs_by_project.get(&project_id) {
+            for tab in &tabs.tabs {
+                for pane in tab.layout.panes() {
+                    if let Some(PaneLaunch::Agent {
+                        agent: live_agent,
+                        session: Some(live_session),
+                        ..
+                    }) = self.launches.get(&pane)
+                        && live_agent == agent
+                        && live_session == session_id
+                    {
+                        self.focus_pane_from_user(pane, cx);
+                        self.focus_terminal(window, cx);
+                        return;
+                    }
+                }
+            }
+        }
+
+        let Some(project_root) = self
+            .workspace
+            .read(cx)
+            .project(project_id)
+            .map(|p| p.path.clone())
+        else {
+            return;
+        };
+
+        let cwd_override = normalize_cwd_override(Some(cwd), &project_root);
+        let missing_subdir = cwd_override
+            .as_deref()
+            .is_some_and(|dir| !std::path::Path::new(dir).is_dir());
+        let launch = PaneLaunch::resume_agent(agent, session_id, cwd_override);
+
+        if self.selected != Some(project_id) {
+            self.select_project(project_id, cx);
+        }
+
+        let has_active_pane = self
+            .active_tab(project_id)
+            .is_some_and(|tab| !tab.layout.panes().is_empty());
+        if new_tab || !has_active_pane {
+            self.new_tab_in(project_id, launch, cx);
+        } else {
+            self.split_pane_with(self.focused, SplitAxis::Horizontal, launch, cx);
+        }
+
+        if missing_subdir {
+            self.toast_overlay.push(ToastItem::info(
+                format!("cwd-fallback-{session_id}"),
+                Some("原启动子目录已不存在".into()),
+                "已在项目根目录为你尝试恢复会话。",
+            ));
+        }
+        self.focus_terminal(window, cx);
+    }
+
+    fn handle_session_open_request(
+        &mut self,
+        req: SessionOpenRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match req {
+            SessionOpenRequest::FocusPane(pane) => {
+                self.focus_pane_from_user(PaneId(pane), cx);
+                self.focus_terminal(window, cx);
+            }
+            SessionOpenRequest::Resume {
+                project_id,
+                agent,
+                session_id,
+                cwd,
+                new_tab,
+            } => {
+                self.resume_session_in_project(
+                    ResumeSessionSpec {
+                        project_id,
+                        agent: &agent,
+                        session_id: &session_id,
+                        cwd: &cwd,
+                        new_tab,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            SessionOpenRequest::Handoff {
+                project_id,
+                target_agent,
+                cwd,
+                context_prompt,
+            } => {
+                let Some(project_root) = self
+                    .workspace
+                    .read(cx)
+                    .project(project_id)
+                    .map(|p| p.path.clone())
+                else {
+                    return;
+                };
+                if self.selected != Some(project_id) {
+                    self.select_project(project_id, cx);
+                }
+                let cwd_override = normalize_cwd_override(Some(&cwd), &project_root);
+                let launch = PaneLaunch::Agent {
+                    agent: target_agent,
+                    session: None,
+                    cwd: cwd_override,
+                };
+                let has_active_pane = self
+                    .active_tab(project_id)
+                    .is_some_and(|tab| !tab.layout.panes().is_empty());
+                if has_active_pane {
+                    self.split_pane_with(self.focused, SplitAxis::Horizontal, launch, cx);
+                } else {
+                    self.new_tab_in(project_id, launch, cx);
+                }
+                let target_pane = self.focused.0;
+                self.focus_terminal(window, cx);
+                if !context_prompt.trim().is_empty() {
+                    let workspace = self.workspace.clone();
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(550))
+                            .await;
+                        workspace.read_with(cx, |ws, _| {
+                            if let Some(term) = ws.terminal_handle(target_pane) {
+                                term.paste(context_prompt.as_str());
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            SessionOpenRequest::NewAgentSplit { project_id, agent } => {
+                if self.selected != Some(project_id) {
+                    self.select_project(project_id, cx);
+                }
+                let launch = PaneLaunch::new_agent(agent);
+                let has_active_pane = self
+                    .active_tab(project_id)
+                    .is_some_and(|tab| !tab.layout.panes().is_empty());
+                if has_active_pane {
+                    self.split_pane_with(self.focused, SplitAxis::Horizontal, launch, cx);
+                } else {
+                    self.new_tab_in(project_id, launch, cx);
+                }
+                self.focus_terminal(window, cx);
+            }
+            SessionOpenRequest::OpenArtifactsPanel => {
+                if let Some(spec) = crate::plugins::spec(crate::plugins::artifacts::ID)
+                    && self.open_plugin != Some(spec.id)
+                {
+                    self.toggle_plugin(spec, window, cx);
+                }
+            }
+        }
+    }
     /// Paste `text` into one pane of `project`, or into its focused pane when
     /// `pane` is `None`. An agent pane also receives Enter, because the user is
     /// handing the agent an instruction; a shell keeps the text on its command

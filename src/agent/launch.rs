@@ -29,18 +29,49 @@ pub enum PaneLaunch {
         /// Agent-side conversation id. `None` starts a new one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
+        /// Subdirectory override when the conversation started away from the
+        /// project root. Omitted when equal to `project.path`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
 }
 
 impl PaneLaunch {
+    pub fn new_agent(agent: impl Into<String>) -> Self {
+        Self::Agent {
+            agent: agent.into(),
+            session: None,
+            cwd: None,
+        }
+    }
+
+    pub fn resume_agent(
+        agent: impl Into<String>,
+        session: impl Into<String>,
+        cwd: Option<String>,
+    ) -> Self {
+        Self::Agent {
+            agent: agent.into(),
+            session: Some(session.into()),
+            cwd,
+        }
+    }
+
     pub fn is_shell(&self) -> bool {
         matches!(self, Self::Shell)
+    }
+
+    pub fn cwd_override(&self) -> Option<&str> {
+        match self {
+            Self::Agent { cwd, .. } => cwd.as_deref(),
+            Self::Shell => None,
+        }
     }
 
     /// The agent command this pane runs, or `None` for a shell pane — and for
     /// an agent that cannot be launched here (missing binary, unknown id).
     pub fn agent_command(&self) -> Option<AgentCommand> {
-        let Self::Agent { agent, session } = self else {
+        let Self::Agent { agent, session, .. } = self else {
             return None;
         };
         // An uninstalled agent must not take the pane down: the caller falls
@@ -62,13 +93,35 @@ impl PaneLaunch {
     /// The same pane without a conversation to resume.
     pub fn fresh(self) -> Self {
         match self {
-            Self::Agent { agent, .. } => Self::Agent {
+            Self::Agent { agent, cwd, .. } => Self::Agent {
                 agent,
                 session: None,
+                cwd,
             },
             Self::Shell => Self::Shell,
         }
     }
+}
+
+/// Normalize a working directory into a compact `PaneLaunch::Agent.cwd`
+/// override (`None` when empty or identical to `project_path`).
+pub fn normalize_cwd_override(cwd: Option<&str>, project_path: &str) -> Option<String> {
+    let raw = cwd?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let clean_cwd = raw.trim_end_matches('/');
+    let clean_proj = project_path.trim().trim_end_matches('/');
+    if clean_cwd.is_empty() || clean_cwd == clean_proj {
+        None
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+/// Whether `agent` supports CLI conversation resumption for `session`.
+pub fn can_resume(agent: &str, session: &str) -> bool {
+    !resume_args(agent, Some(session)).is_empty()
 }
 
 pub struct AgentCommand {
@@ -191,10 +244,15 @@ pub fn session_launch(
     current: Option<&PaneLaunch>,
     agent: &str,
     session: &str,
+    cwd: Option<String>,
     adopt_shell: bool,
     shell_pane: bool,
 ) -> Option<PaneLaunch> {
     let session = clean_session(session)?;
+    let inherited_cwd = match current {
+        Some(PaneLaunch::Agent { cwd: existing, .. }) => cwd.or_else(|| existing.clone()),
+        _ => cwd,
+    };
     match current {
         Some(PaneLaunch::Agent { agent: running, .. }) if running == agent => {}
         Some(PaneLaunch::Agent { .. }) if shell_pane => {
@@ -212,6 +270,7 @@ pub fn session_launch(
     Some(PaneLaunch::Agent {
         agent: agent.to_string(),
         session: Some(session.to_string()),
+        cwd: inherited_cwd,
     })
 }
 
@@ -263,6 +322,7 @@ mod tests {
         PaneLaunch::Agent {
             agent: name.into(),
             session: session.map(str::to_string),
+            cwd: None,
         }
     }
 
@@ -296,13 +356,21 @@ mod tests {
                 Some(&agent("codex", Some("ok"))),
                 "codex",
                 "--yolo",
+                None,
                 true,
                 false
             ),
             None
         );
         assert_eq!(
-            session_launch(Some(&agent("codex", Some("ok"))), "grok", "abc", true, true),
+            session_launch(
+                Some(&agent("codex", Some("ok"))),
+                "grok",
+                "abc",
+                None,
+                true,
+                true
+            ),
             None
         );
         assert_eq!(
@@ -317,25 +385,43 @@ mod tests {
     fn a_reported_session_updates_a_pane_and_adopts_resumable_shells() {
         let picked = agent("codex", Some("old"));
         assert_eq!(
-            session_launch(Some(&picked), "codex", "new", true, false),
+            session_launch(Some(&picked), "codex", "new", None, true, false),
             Some(agent("codex", Some("new")))
         );
         // An agent started by hand in a shell pane becomes resumable.
         assert_eq!(
-            session_launch(None, "opencode", "ses-1", true, true),
+            session_launch(
+                None,
+                "opencode",
+                "ses-1",
+                Some("/repo/sub".into()),
+                true,
+                true
+            ),
+            Some(PaneLaunch::resume_agent(
+                "opencode",
+                "ses-1",
+                Some("/repo/sub".into())
+            ))
+        );
+        assert_eq!(
+            session_launch(
+                Some(&PaneLaunch::Shell),
+                "opencode",
+                "ses-1",
+                None,
+                true,
+                true
+            ),
             Some(agent("opencode", Some("ses-1")))
         );
         assert_eq!(
-            session_launch(Some(&PaneLaunch::Shell), "opencode", "ses-1", true, true),
-            Some(agent("opencode", Some("ses-1")))
-        );
-        assert_eq!(
-            session_launch(None, "opencode", "ses-1", false, true),
+            session_launch(None, "opencode", "ses-1", None, false, true),
             None,
             "auto resume off leaves the shell alone"
         );
         assert_eq!(
-            session_launch(None, "grok", "ses-1", true, true),
+            session_launch(None, "grok", "ses-1", None, true, true),
             None,
             "an agent with no resume syntax keeps its shell"
         );
@@ -344,6 +430,7 @@ mod tests {
                 Some(&agent("grok", Some("old"))),
                 "grok",
                 "new",
+                None,
                 true,
                 false
             ),
@@ -356,17 +443,17 @@ mod tests {
     fn only_a_shell_pane_may_switch_agents() {
         let picked = agent("opencode", Some("old"));
         assert_eq!(
-            session_launch(Some(&picked), "claude", "new", true, false),
+            session_launch(Some(&picked), "claude", "new", None, true, false),
             None,
             "a stale process must not repurpose an agent pane"
         );
         assert_eq!(
-            session_launch(Some(&picked), "claude", "new", true, true),
+            session_launch(Some(&picked), "claude", "new", None, true, true),
             Some(agent("claude", Some("new"))),
             "the same shell now runs another agent"
         );
         assert_eq!(
-            session_launch(Some(&picked), "claude", "new", false, true),
+            session_launch(Some(&picked), "claude", "new", None, false, true),
             Some(agent("claude", Some("new"))),
             "switching agents does not need the resume setting"
         );

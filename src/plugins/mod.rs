@@ -11,6 +11,7 @@
 
 pub mod artifacts;
 mod git_log;
+pub mod sessions;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -18,7 +19,7 @@ use std::rc::Rc;
 use gpui::*;
 
 use crate::agent::AgentState;
-use crate::db::Project;
+use crate::db::{AgentSessionRecord, Project};
 
 /// What happened to text a panel handed to a terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +116,80 @@ type PanesFn = dyn Fn(i64, &App) -> Vec<PaneTarget>;
 type DismissSheetFn = dyn Fn(&mut App);
 type OpenSheetFn = dyn Fn(ActiveSheet, &mut Window, &mut App);
 type CloseSheetFn = dyn Fn(&mut Window, &mut App);
+type ProjectAllPanesFn = dyn Fn(i64, &App) -> Vec<PaneTarget>;
+type ListSessionsFn = dyn Fn(i64, &App) -> Vec<AgentSessionRecord>;
+type MutateSessionFn = dyn Fn(SessionMutation, &mut App);
+type OpenSessionFn = dyn Fn(SessionOpenRequest, &mut Window, &mut App);
+
+/// Mutations the Sessions panel performs on the durable `agent_sessions` index.
+#[derive(Clone, Debug)]
+pub enum SessionMutation {
+    SetPinned {
+        project_id: i64,
+        agent: String,
+        session_id: String,
+        pinned: bool,
+    },
+    Rename {
+        project_id: i64,
+        agent: String,
+        session_id: String,
+        title: String,
+    },
+    Delete {
+        project_id: i64,
+        agent: String,
+        session_id: String,
+    },
+}
+
+/// Window actions triggered from a session row or header control.
+#[derive(Clone, Debug)]
+pub enum SessionOpenRequest {
+    FocusPane(u64),
+    Resume {
+        project_id: i64,
+        agent: String,
+        session_id: String,
+        cwd: String,
+        new_tab: bool,
+    },
+    Handoff {
+        project_id: i64,
+        target_agent: String,
+        cwd: String,
+        context_prompt: String,
+    },
+    NewAgentSplit {
+        project_id: i64,
+        agent: String,
+    },
+    OpenArtifactsPanel,
+}
+
+#[derive(Clone)]
+pub struct SessionHostTools {
+    project_panes: Rc<ProjectAllPanesFn>,
+    list_sessions: Rc<ListSessionsFn>,
+    mutate_session: Rc<MutateSessionFn>,
+    open_session: Rc<OpenSessionFn>,
+}
+
+impl SessionHostTools {
+    pub fn new(
+        project_panes: impl Fn(i64, &App) -> Vec<PaneTarget> + 'static,
+        list_sessions: impl Fn(i64, &App) -> Vec<AgentSessionRecord> + 'static,
+        mutate_session: impl Fn(SessionMutation, &mut App) + 'static,
+        open_session: impl Fn(SessionOpenRequest, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            project_panes: Rc::new(project_panes),
+            list_sessions: Rc::new(list_sessions),
+            mutate_session: Rc::new(mutate_session),
+            open_session: Rc::new(open_session),
+        }
+    }
+}
 
 /// A mounted full-window sheet overlay together with a graceful dismiss trigger
 /// that plays the sheet's slide-out animation before the host unmounts it.
@@ -149,6 +224,7 @@ pub struct PluginHost {
     panes: Rc<PanesFn>,
     open_sheet: Option<Rc<OpenSheetFn>>,
     close_sheet: Option<Rc<CloseSheetFn>>,
+    sessions: Option<SessionHostTools>,
 }
 
 impl PluginHost {
@@ -162,6 +238,7 @@ impl PluginHost {
             panes: Rc::new(panes),
             open_sheet: None,
             close_sheet: None,
+            sessions: None,
         }
     }
 
@@ -174,6 +251,40 @@ impl PluginHost {
         self.open_sheet = Some(Rc::new(open_sheet));
         self.close_sheet = Some(Rc::new(close_sheet));
         self
+    }
+
+    /// Attach session-index queries and pane resumption callbacks.
+    pub fn with_session_tools(mut self, tools: SessionHostTools) -> Self {
+        self.sessions = Some(tools);
+        self
+    }
+
+    /// Every pane across all tabs of `project`.
+    pub fn all_project_panes(&self, project: i64, cx: &App) -> Vec<PaneTarget> {
+        match &self.sessions {
+            Some(tools) => (tools.project_panes)(project, cx),
+            None => (self.panes)(project, cx),
+        }
+    }
+
+    /// Recorded resumable sessions for `project`.
+    pub fn project_sessions(&self, project: i64, cx: &App) -> Vec<AgentSessionRecord> {
+        self.sessions
+            .as_ref()
+            .map(|tools| (tools.list_sessions)(project, cx))
+            .unwrap_or_default()
+    }
+
+    pub fn mutate_session(&self, op: SessionMutation, cx: &mut App) {
+        if let Some(tools) = &self.sessions {
+            (tools.mutate_session)(op, cx);
+        }
+    }
+
+    pub fn open_session(&self, req: SessionOpenRequest, window: &mut Window, cx: &mut App) {
+        if let Some(tools) = &self.sessions {
+            (tools.open_session)(req, window, cx);
+        }
     }
 
     /// Write `text` into the focused pane of `project`.
@@ -302,6 +413,7 @@ impl PluginSpec {
 /// Every plugin, in title-bar order.
 pub fn specs() -> impl Iterator<Item = PluginSpec> {
     [
+        PluginSpec::of::<sessions::SessionsPanel>(),
         PluginSpec::of::<git_log::GitLogPanel>(),
         PluginSpec::of::<artifacts::ArtifactsPanel>(),
     ]

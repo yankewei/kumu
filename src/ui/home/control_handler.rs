@@ -475,10 +475,7 @@ impl KumuApp {
             )));
             return;
         }
-        let launch = PaneLaunch::Agent {
-            agent: agent.to_owned(),
-            session: None,
-        };
+        let launch = PaneLaunch::new_agent(agent);
         let is_visible_tab = self.selected == Some(project)
             && self
                 .tabs_by_project

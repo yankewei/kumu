@@ -75,6 +75,27 @@ impl KumuApp {
             for launch in self.launches.values_mut() {
                 *launch = launch.clone().fresh();
             }
+        } else {
+            // Seed `agent_sessions` with any resumable panes carried over from
+            // `workspace_state` so pre-upgrade conversations appear immediately.
+            let workspace = self.workspace.read(cx);
+            for (project_id, tabs) in &self.tabs_by_project {
+                let Some(project_info) = workspace.project(*project_id) else {
+                    continue;
+                };
+                for pane in tabs.panes() {
+                    if let Some(PaneLaunch::Agent {
+                        agent,
+                        session: Some(session_id),
+                        cwd,
+                    }) = self.launches.get(&pane)
+                        && crate::agent::launch::can_resume(agent, session_id)
+                    {
+                        let dir = cwd.as_deref().unwrap_or(project_info.path.as_str());
+                        workspace.upsert_agent_session(*project_id, agent, session_id, dir, "");
+                    }
+                }
+            }
         }
         self.selected = selected;
         self.next_pane = next_pane;

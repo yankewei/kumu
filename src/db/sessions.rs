@@ -1,0 +1,216 @@
+use rusqlite::{Result, params};
+
+use super::Store;
+
+/// Persisted metadata for an agent conversation observed inside a project.
+///
+/// Online status and live pane attachment stay in memory (`KumuApp`); this
+/// table stores only durable facts needed to list, pin, rename, and `--resume`
+/// conversations across pane closes and app restarts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSessionRecord {
+    pub id: i64,
+    pub project_id: i64,
+    pub agent: String,
+    pub agent_session_id: String,
+    pub cwd: String,
+    pub title: String,
+    pub title_manual: bool,
+    pub pinned: bool,
+    pub created_at: String,
+    pub last_active_at: String,
+}
+
+fn map_row(row: &rusqlite::Row<'_>) -> Result<AgentSessionRecord> {
+    Ok(AgentSessionRecord {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        agent: row.get(2)?,
+        agent_session_id: row.get(3)?,
+        cwd: row.get(4)?,
+        title: row.get(5)?,
+        title_manual: row.get::<_, i64>(6)? != 0,
+        pinned: row.get::<_, i64>(7)? != 0,
+        created_at: row.get(8)?,
+        last_active_at: row.get(9)?,
+    })
+}
+
+impl Store {
+    /// Insert or refresh a resumable agent session in `project_id`.
+    ///
+    /// Preserves `title_manual` titles set by the user and keeps the existing
+    /// non-empty `cwd` / `title` when an incremental update passes an empty one.
+    pub fn upsert_agent_session(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+        cwd: &str,
+        title: &str,
+    ) -> Result<()> {
+        let title = title.trim();
+        let cwd = cwd.trim();
+        self.conn.execute(
+            "INSERT INTO agent_sessions (
+                 project_id, agent, agent_session_id, cwd, title,
+                 created_at, last_active_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'), datetime('now'))
+             ON CONFLICT(project_id, agent, agent_session_id) DO UPDATE SET
+                 cwd = CASE
+                     WHEN excluded.cwd != '' THEN excluded.cwd
+                     ELSE agent_sessions.cwd
+                 END,
+                 title = CASE
+                     WHEN agent_sessions.title_manual != 0 THEN agent_sessions.title
+                     WHEN excluded.title != '' THEN excluded.title
+                     ELSE agent_sessions.title
+                 END,
+                 last_active_at = datetime('now')",
+            params![project_id, agent, session_id, cwd, title],
+        )?;
+        Ok(())
+    }
+
+    /// Update an automatic title reported for `(project_id, agent, session_id)`
+    /// without disturbing user-renamed entries or creating a row on its own.
+    pub fn update_agent_session_auto_title(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+        title: &str,
+    ) -> Result<()> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE agent_sessions
+             SET title = ?4,
+                 last_active_at = datetime('now')
+             WHERE project_id = ?1
+               AND agent = ?2
+               AND agent_session_id = ?3
+               AND title_manual = 0",
+            params![project_id, agent, session_id, title],
+        )?;
+        Ok(())
+    }
+
+    /// Refresh `last_active_at` when an existing session transitions state.
+    pub fn touch_agent_session(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agent_sessions
+             SET last_active_at = datetime('now')
+             WHERE project_id = ?1
+               AND agent = ?2
+               AND agent_session_id = ?3",
+            params![project_id, agent, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Pin or unpin a session inside its owning project.
+    pub fn set_agent_session_pinned(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+        pinned: bool,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agent_sessions
+             SET pinned = ?4
+             WHERE project_id = ?1
+               AND agent = ?2
+               AND agent_session_id = ?3",
+            params![project_id, agent, session_id, i64::from(pinned)],
+        )?;
+        Ok(())
+    }
+
+    /// Set a user-chosen title (`title_manual = 1`). Passing an empty string
+    /// clears `title_manual` so future agent-reported titles can populate it.
+    pub fn rename_agent_session(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+        title: &str,
+    ) -> Result<()> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            self.conn.execute(
+                "UPDATE agent_sessions
+                 SET title_manual = 0
+                 WHERE project_id = ?1
+                   AND agent = ?2
+                   AND agent_session_id = ?3",
+                params![project_id, agent, session_id],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE agent_sessions
+                 SET title = ?4,
+                     title_manual = 1
+                 WHERE project_id = ?1
+                   AND agent = ?2
+                   AND agent_session_id = ?3",
+                params![project_id, agent, session_id, trimmed],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Remove a session entry from Kumu's index (leaves the CLI's own on-disk
+    /// conversation files untouched).
+    pub fn delete_agent_session(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM agent_sessions
+             WHERE project_id = ?1
+               AND agent = ?2
+               AND agent_session_id = ?3",
+            params![project_id, agent, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// All recorded sessions belonging to `project_id`, pinned first and then
+    /// most recently active first.
+    pub fn project_agent_sessions(&self, project_id: i64) -> Result<Vec<AgentSessionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, agent, agent_session_id, cwd, title,
+                    title_manual, pinned, created_at, last_active_at
+             FROM agent_sessions
+             WHERE project_id = ?1
+             ORDER BY pinned DESC, last_active_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([project_id], map_row)?;
+        rows.collect()
+    }
+
+    /// Recent sessions across all projects (for the `⌘K` Command Palette).
+    pub fn recent_agent_sessions(&self, limit: usize) -> Result<Vec<AgentSessionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, agent, agent_session_id, cwd, title,
+                    title_manual, pinned, created_at, last_active_at
+             FROM agent_sessions
+             ORDER BY pinned DESC, last_active_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], map_row)?;
+        rows.collect()
+    }
+}

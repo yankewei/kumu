@@ -902,10 +902,7 @@ impl KumuApp {
         self.split_pane_with(
             anchor,
             crate::app::layout::SplitAxis::Horizontal,
-            crate::agent::launch::PaneLaunch::Agent {
-                agent: agent.to_string(),
-                session: None,
-            },
+            crate::agent::launch::PaneLaunch::new_agent(agent),
             cx,
         );
         let display = crate::agent::AGENTS

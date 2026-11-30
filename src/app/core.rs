@@ -11,7 +11,7 @@ use crate::agent::launch::{AgentCommand, PaneLaunch, SESSION_PREFIX, authenticat
 use crate::agent::status::{
     STATUS_PREFIX, StatusSignal, TITLE_PREFIX, TITLE_PROMPT_PREFIX, clean_reported_title,
 };
-use crate::db::{Project, Store, db_path};
+use crate::db::{AgentSessionRecord, Project, Store, db_path};
 use crate::term::{
     KeyInput, MouseInput, MouseMods, Snapshot, Term, TermColors, TermNotification,
     TermProgramStatus,
@@ -358,8 +358,17 @@ impl WorkspaceCore {
             return (term.snapshot(), None);
         }
         self.reclaim_terminals();
+        let spawn_path = resolve_launch_cwd(&path, launch);
         let (program, args, launch) = self.command(launch);
-        let (term, spawned) = self.spawn(pane, project_id, &path, program, args, launch, colors());
+        let (term, spawned) = self.spawn(
+            pane,
+            project_id,
+            &spawn_path,
+            program,
+            args,
+            launch,
+            colors(),
+        );
         (term.snapshot(), Some(spawned))
     }
 
@@ -391,8 +400,17 @@ impl WorkspaceCore {
         let Some(path) = self.project(project_id).map(|project| project.path.clone()) else {
             return (false, None);
         };
+        let spawn_path = resolve_launch_cwd(&path, launch);
         let (program, args, launch) = self.command(launch);
-        let (_term, spawned) = self.spawn(pane, project_id, &path, program, args, launch, colors());
+        let (_term, spawned) = self.spawn(
+            pane,
+            project_id,
+            &spawn_path,
+            program,
+            args,
+            launch,
+            colors(),
+        );
         let Some(term_id) = self.pane_term.remove(&pane) else {
             return (false, Some(spawned));
         };
@@ -562,6 +580,109 @@ impl WorkspaceCore {
     /// Last OSC 0/2 title observed for `pane` (visible or parked).
     pub fn pane_title(&self, pane: u64) -> Option<String> {
         self.live_for_pane(pane).map(|live| live.last_title.clone())
+    }
+
+    /// Best-known working directory for `pane`: prefers an OSC 7 update when the
+    /// terminal moved away from its launch directory, falling back to the live
+    /// shell process's OS working directory (for shells without OSC 7) and then
+    /// the snapshot's launch directory.
+    pub fn pane_cwd(&self, pane: u64) -> Option<String> {
+        let live = self.live_for_pane(pane)?;
+        let snap_cwd = live.term.snapshot().cwd;
+        let project_root = self
+            .project(live.project)
+            .map(|p| p.path.as_str())
+            .unwrap_or("");
+        if !snap_cwd.is_empty() && snap_cwd != project_root {
+            return Some(snap_cwd);
+        }
+        if let Some(pid) = live.term.child_pid()
+            && let Some(os_cwd) = process_cwd(pid)
+            && !os_cwd.is_empty()
+        {
+            return Some(os_cwd);
+        }
+        (!snap_cwd.is_empty()).then_some(snap_cwd)
+    }
+
+    pub fn upsert_agent_session(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+        cwd: &str,
+        title: &str,
+    ) {
+        if !self.persistent {
+            return;
+        }
+        let _ = self
+            .store
+            .upsert_agent_session(project_id, agent, session_id, cwd, title);
+    }
+
+    pub fn update_agent_session_auto_title(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+        title: &str,
+    ) {
+        if !self.persistent {
+            return;
+        }
+        let _ = self
+            .store
+            .update_agent_session_auto_title(project_id, agent, session_id, title);
+    }
+
+    pub fn touch_agent_session(&self, project_id: i64, agent: &str, session_id: &str) {
+        if !self.persistent {
+            return;
+        }
+        let _ = self
+            .store
+            .touch_agent_session(project_id, agent, session_id);
+    }
+
+    pub fn set_agent_session_pinned(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+        pinned: bool,
+    ) {
+        let _ = self
+            .store
+            .set_agent_session_pinned(project_id, agent, session_id, pinned);
+    }
+
+    pub fn rename_agent_session(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+        title: &str,
+    ) {
+        let _ = self
+            .store
+            .rename_agent_session(project_id, agent, session_id, title);
+    }
+
+    pub fn delete_agent_session(&self, project_id: i64, agent: &str, session_id: &str) {
+        let _ = self
+            .store
+            .delete_agent_session(project_id, agent, session_id);
+    }
+
+    pub fn project_agent_sessions(&self, project_id: i64) -> Vec<AgentSessionRecord> {
+        self.store
+            .project_agent_sessions(project_id)
+            .unwrap_or_default()
+    }
+
+    pub fn recent_agent_sessions(&self, limit: usize) -> Vec<AgentSessionRecord> {
+        self.store.recent_agent_sessions(limit).unwrap_or_default()
     }
 
     /// Snapshot the current process table once so callers checking several
@@ -1277,6 +1398,51 @@ fn tree_runs(ps: &str, root: u32, program: &str) -> bool {
     ProcessTree::parse(ps).runs_program(root, program)
 }
 
+/// Prefer `launch.cwd` when it names an existing directory on disk; fall back
+/// to `project_path` if the subdirectory was moved or removed.
+pub(crate) fn resolve_launch_cwd(project_path: &str, launch: &PaneLaunch) -> String {
+    if let Some(dir) = launch.cwd_override()
+        && Path::new(dir).is_dir()
+    {
+        return dir.to_string();
+    }
+    project_path.to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn process_cwd(pid: u32) -> Option<String> {
+    use std::ffi::CStr;
+    use std::mem::{MaybeUninit, size_of};
+
+    let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let expected = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: `info` points to writable stack storage of exact size `expected`
+    // for `PROC_PIDVNODEPATHINFO`; return value is checked before reading.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            expected,
+        )
+    };
+    if ret != expected {
+        return None;
+    }
+    // SAFETY: `proc_pidinfo` returned `expected` bytes, initializing `info`.
+    let info = unsafe { info.assume_init() };
+    // SAFETY: `vip_path` is a NUL-terminated buffer populated by XNU.
+    let cstr = unsafe { CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
+    let text = cstr.to_str().ok()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_cwd(_pid: u32) -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -1292,19 +1458,13 @@ mod tests {
     #[test]
     fn only_an_immediately_failed_resume_gets_a_fresh_retry() {
         let now = Instant::now();
-        let resumed = PaneLaunch::Agent {
-            agent: "codex".into(),
-            session: Some("abc".into()),
-        };
+        let resumed = PaneLaunch::resume_agent("codex", "abc", None);
         assert!(super::resume_failed(&resumed, now));
         assert!(!super::resume_failed(
             &resumed,
             now - Duration::from_secs(10)
         ));
-        let fresh = PaneLaunch::Agent {
-            agent: "codex".into(),
-            session: None,
-        };
+        let fresh = PaneLaunch::new_agent("codex");
         assert!(!super::resume_failed(&fresh, now));
         assert!(!super::resume_failed(&PaneLaunch::Shell, now));
     }

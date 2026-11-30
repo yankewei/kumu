@@ -12,7 +12,7 @@ const STORE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Schema version stored in `PRAGMA user_version`. Bump it with a new
 /// `migrate_vN` step; opening an older database applies the steps it is
 /// missing exactly once.
-pub(super) const SCHEMA_VERSION: i64 = 9;
+pub(super) const SCHEMA_VERSION: i64 = 10;
 
 impl Store {
     pub(super) fn init(&mut self) -> Result<(), OpenError> {
@@ -58,6 +58,9 @@ impl Store {
         if version < 9 {
             Self::migrate_v9_conn(&transaction)?;
         }
+        if version < 10 {
+            Self::migrate_v10_conn(&transaction)?;
+        }
         if version < SCHEMA_VERSION {
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -94,7 +97,22 @@ impl Store {
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS agent_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                agent TEXT NOT NULL,
+                agent_session_id TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                title_manual INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                last_active_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(project_id, agent, agent_session_id)
+            );
+            CREATE INDEX IF NOT EXISTS agent_sessions_project_order
+                ON agent_sessions(project_id, pinned DESC, last_active_at DESC);",
         )?;
         Ok(())
     }
@@ -283,6 +301,28 @@ impl Store {
         if has_settings {
             conn.execute("DELETE FROM settings WHERE key = 'todo_default_agent'", [])?;
         }
+        Ok(())
+    }
+
+    /// Durable index of resumable agent conversations per project.
+    fn migrate_v10_conn(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS agent_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                agent TEXT NOT NULL,
+                agent_session_id TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                title_manual INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                last_active_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(project_id, agent, agent_session_id)
+            );
+            CREATE INDEX IF NOT EXISTS agent_sessions_project_order
+                ON agent_sessions(project_id, pinned DESC, last_active_at DESC);",
+        )?;
         Ok(())
     }
 }

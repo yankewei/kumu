@@ -1313,10 +1313,7 @@ mod tests {
 
     #[test]
     fn an_agent_pane_survives_a_save_and_restore() {
-        let launch = PaneLaunch::Agent {
-            agent: "codex".into(),
-            session: Some("session-1".into()),
-        };
+        let launch = PaneLaunch::resume_agent("codex", "session-1", None);
         let saved = SavedWorkspace {
             version: WORKSPACE_STATE_VERSION,
             layout: SavedNode::ProjectTabs {
@@ -1349,20 +1346,8 @@ mod tests {
                     tabs: vec![tab("", leaf(7), 7)],
                 }],
                 launches: BTreeMap::from([
-                    (
-                        7,
-                        PaneLaunch::Agent {
-                            agent: "codex".into(),
-                            session: None,
-                        },
-                    ),
-                    (
-                        99,
-                        PaneLaunch::Agent {
-                            agent: "opencode".into(),
-                            session: None,
-                        },
-                    ),
+                    (7, PaneLaunch::new_agent("codex")),
+                    (99, PaneLaunch::new_agent("opencode")),
                 ]),
             },
             focused: 7,
