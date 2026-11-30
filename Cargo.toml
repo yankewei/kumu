@@ -23,6 +23,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151" }
 sha2 = "0.10"
 jsonc-parser = { version = "0.34.0", features = ["cst", "serde_json"] }
+merman = { version = "0.9.0", default-features = false, features = ["svg", "layout-cytoscape", "all-diagrams"] }
 
 [dev-dependencies]
 gpui = { package = "gpui-fast", version = "=0.1.19", default-features = false, features = ["font-kit", "test-support"] }

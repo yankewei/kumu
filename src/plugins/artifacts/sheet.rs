@@ -3,8 +3,10 @@
 //! `web_view` backed by a per-sheet loopback HTTP server, with an
 //! external-browser fallback if WebKit is unavailable.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -21,6 +23,18 @@ use crate::nsh_ui::theme::{appearance, nsh_theme};
 use crate::theme::KumuTheme;
 
 const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
+/// Diagrams rendered per sheet; the rest fall back to their code block.
+const MAX_MERMAID_SOURCES: usize = 64;
+/// The reading column (820) less its padding and the diagram frame's.
+const MAX_DIAGRAM_WIDTH: f32 = 820.0 - 2.0 * 32.0 - 2.0 * 12.0;
+
+/// What the sheet knows about one Mermaid fence, keyed by its exact source.
+#[derive(Clone, Debug)]
+pub(super) enum DiagramState {
+    Rendering,
+    Ready(super::mermaid::Diagram),
+    Failed,
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct SheetSnapshot {
@@ -38,6 +52,8 @@ pub(super) struct SheetSnapshot {
     pub(super) webview_url: Option<String>,
     /// The loopback origin external navigations are compared against.
     pub(super) webview_origin: Option<String>,
+    /// Rendered Mermaid diagrams, keyed by the fence's source.
+    pub(super) mermaid: Arc<HashMap<String, DiagramState>>,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +97,9 @@ pub(super) struct ArtifactSheet {
     error: Option<String>,
     notice: Option<String>,
     reload_generation: u64,
+    mermaid: Arc<HashMap<String, DiagramState>>,
+    mermaid_generation: u64,
+    mermaid_theme: u64,
     app_view: Option<Entity<AppView>>,
     server: Option<ArtifactServer>,
     events_tx: Option<UnboundedSender<SheetEvent>>,
@@ -128,6 +147,9 @@ impl ArtifactSheet {
             notice: None,
             server,
             reload_generation: 0,
+            mermaid: Default::default(),
+            mermaid_generation: 0,
+            mermaid_theme: 0,
             app_view: None,
             events_tx: Some(events_tx),
             events_rx: Some(events_rx),
@@ -171,6 +193,9 @@ impl ArtifactSheet {
             notice: None,
             server: None,
             reload_generation: 0,
+            mermaid: Default::default(),
+            mermaid_generation: 0,
+            mermaid_theme: 0,
             app_view: None,
             events_tx: Some(events_tx),
             events_rx: Some(events_rx),
@@ -226,6 +251,7 @@ impl ArtifactSheet {
                 view.set_theme(Some(mapped), cx);
                 view.set_appearance(mode, cx);
             });
+            this.refresh_mermaid(cx);
         }));
 
         self._actions_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -263,6 +289,7 @@ impl ArtifactSheet {
         }));
         self.app_view = Some(app_view);
         self.push_snapshot();
+        self.refresh_mermaid(cx);
     }
 
     pub(super) fn request_close(&self) {
@@ -277,6 +304,7 @@ impl ArtifactSheet {
             self.body = None;
             self.server = None;
             self.error = Some(format!("artifact {} 已不存在", self.artifact.id()));
+            self.refresh_mermaid(cx);
             self.push_snapshot();
             cx.notify();
             return;
@@ -308,6 +336,76 @@ impl ArtifactSheet {
         }
         self.push_snapshot();
         cx.notify();
+        self.refresh_mermaid(cx);
+    }
+
+    /// Render every Mermaid fence in the Markdown body off the UI thread.
+    /// Only the current generation's results land in the snapshot, so a
+    /// reload or theme change discards work for an older body or palette.
+    fn refresh_mermaid(&mut self, cx: &mut Context<Self>) {
+        let body = if self.artifact.meta.kind == ArtifactKind::Markdown {
+            self.body.as_deref()
+        } else {
+            None
+        };
+        let Some(body) = body else {
+            if !self.mermaid.is_empty() {
+                self.mermaid = Default::default();
+                self.push_snapshot();
+                cx.notify();
+            }
+            return;
+        };
+        let revision = cx.default_global::<crate::theme::ThemeRevision>().0;
+        let sources = super::mermaid::sources(body);
+        if revision == self.mermaid_theme
+            && sources.len() == self.mermaid.len()
+            && sources
+                .iter()
+                .all(|source| self.mermaid.contains_key(source))
+        {
+            return;
+        }
+        self.mermaid_generation = self.mermaid_generation.wrapping_add(1);
+        let generation = self.mermaid_generation;
+        self.mermaid_theme = revision;
+        let spec = super::mermaid::ThemeSpec::from_theme(KumuTheme::global(cx));
+        self.mermaid = Arc::new(
+            sources
+                .iter()
+                .take(MAX_MERMAID_SOURCES)
+                .map(|source| (source.clone(), DiagramState::Rendering))
+                .collect(),
+        );
+        self.push_snapshot();
+        cx.notify();
+
+        for source in sources.into_iter().take(MAX_MERMAID_SOURCES) {
+            let render_source = source.clone();
+            let theme = spec.clone();
+            let task =
+                cx.background_spawn(
+                    async move { super::mermaid::render_svg(&render_source, &theme) },
+                );
+            cx.spawn(async move |this, cx| {
+                let diagram = task.await;
+                let _ = this.update(cx, |sheet, cx| {
+                    if sheet.mermaid_generation != generation {
+                        return;
+                    }
+                    let state = match diagram {
+                        Some(diagram) => DiagramState::Ready(diagram),
+                        None => DiagramState::Failed,
+                    };
+                    let mut diagram = (*sheet.mermaid).clone();
+                    diagram.insert(source, state);
+                    sheet.mermaid = Arc::new(diagram);
+                    sheet.push_snapshot();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     fn push_snapshot(&self) {
@@ -379,6 +477,7 @@ impl ArtifactSheet {
                 .server
                 .as_ref()
                 .map(|server| server.origin().to_string()),
+            mermaid: self.mermaid.clone(),
         }
     }
 
@@ -450,11 +549,14 @@ fn read_body(artifact: &Artifact) -> (Option<String>, Option<String>) {
 mod nsh_view {
     use futures::StreamExt;
     use futures::channel::mpsc::UnboundedSender;
+    use nsh_base::text_view::{CustomNode, MarkdownExtension};
     use nsh_base::{TextViewMenuItem, sheet, text_view, theme as active_theme};
-    use nsh_core::element::{SignalEquals, scroll, signal_with};
+    use nsh_core::element::{ImageSrc, SignalEquals, scroll, signal_with, svg};
     use nsh_core::prelude::*;
 
-    use super::{SheetAction, SheetEvent, SheetSnapshot, take_mount};
+    use super::{
+        DiagramState, MAX_DIAGRAM_WIDTH, SheetAction, SheetEvent, SheetSnapshot, take_mount,
+    };
     use crate::artifacts::ArtifactKind;
     use crate::nsh_ui::assets::icon_svg;
     use crate::nsh_ui::components::{
@@ -576,6 +678,7 @@ mod nsh_view {
                     updated: String::new(),
                     webview_url: None,
                     webview_origin: None,
+                    mermaid: Default::default(),
                 },
                 None,
                 None,
@@ -759,6 +862,7 @@ mod nsh_view {
             } else {
                 body
             };
+            let mermaid = snapshot.mermaid;
             scroll()
                 .smooth_wheel(true)
                 .flex_1()
@@ -769,6 +873,39 @@ mod nsh_view {
                         view().flex_1().max_w(px(820.0)).px_8().py_6().child(
                             text_view()
                                 .markdown(markdown)
+                                .extensions(vec![MarkdownExtension::language("mermaid", "mermaid")])
+                                .render_custom(move |node: &CustomNode| {
+                                    if node.name != "mermaid" {
+                                        return text(node.text.clone()).into_element();
+                                    }
+                                    let diagram =
+                                        mermaid.get(&node.text).and_then(|state| match state {
+                                            DiagramState::Ready(diagram) => Some(diagram.clone()),
+                                            DiagramState::Rendering | DiagramState::Failed => None,
+                                        });
+                                    if let Some(diagram) = diagram {
+                                        let width = diagram.width.min(MAX_DIAGRAM_WIDTH);
+                                        let height = diagram.height * width / diagram.width;
+                                        return view()
+                                            .test_id("mermaid-diagram")
+                                            .label("Mermaid 图")
+                                            .w_full()
+                                            .p_3()
+                                            .rounded(move || active_theme().radius)
+                                            .border_1()
+                                            .border_color(move || active_theme().border)
+                                            .child(
+                                                svg(ImageSrc::svg_markup(&diagram.svg))
+                                                    .w(px(width))
+                                                    .h(px(height)),
+                                            )
+                                            .into_element();
+                                    }
+                                    text_view()
+                                        .markdown(format!("```mermaid\n{}\n```", node.text))
+                                        .selectable(true)
+                                        .into_element()
+                                })
                                 .selectable(true)
                                 .context_menu(vec![
                                     TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK)
@@ -913,11 +1050,74 @@ mod tests {
             updated: "2026-11-28T07:30:12Z".into(),
             webview_url: None,
             webview_origin: None,
+            mermaid: Default::default(),
         });
         app.wait_for("登录页方案").expect("shows the title");
         app.wait_for("正文").expect("shows the markdown body");
         app.press("关闭").expect("press close");
         assert!(matches!(actions.try_recv().ok(), Some(SheetAction::Close)));
+    }
+
+    #[gpui::test]
+    fn refresh_mermaid_renders_a_flowchart_from_the_body(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(KumuTheme::load_bundled());
+            cx.set_global(crate::theme::ThemeRevision(1));
+        });
+        let sheet = cx.new(|cx| {
+            ArtifactSheet::new_inline_markdown(
+                "登录流程".into(),
+                "# 登录流程\n\n```mermaid\nflowchart TD\n  A[打开] --> B{已登录?}\n```\n".into(),
+                Rc::new(|_, _| {}),
+                cx,
+            )
+        });
+        sheet.update(cx, |sheet, cx| sheet.refresh_mermaid(cx));
+        cx.run_until_parked();
+        let svg = sheet
+            .read_with(cx, |sheet, _| {
+                sheet.mermaid.values().find_map(|state| match state {
+                    DiagramState::Ready(diagram) => Some(diagram.svg.clone()),
+                    DiagramState::Rendering | DiagramState::Failed => None,
+                })
+            })
+            .expect("renders the flowchart");
+        assert!(svg.contains("<svg"));
+    }
+
+    #[test]
+    fn a_rendered_mermaid_fence_shows_as_an_image() {
+        let body = "# 图\n\n```mermaid\nflowchart TD\n  A-->B\n```\n";
+        let source = super::super::mermaid::sources(body)
+            .pop()
+            .expect("one mermaid fence");
+        let mut diagrams = HashMap::new();
+        diagrams.insert(
+            source,
+            DiagramState::Ready(super::super::mermaid::Diagram {
+                svg: r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#
+                    .into(),
+                width: 16.0,
+                height: 16.0,
+            }),
+        );
+        let (mut app, _actions) = start(SheetSnapshot {
+            title: "流程图".into(),
+            kind: ArtifactKind::Markdown,
+            meta: "Claude Code · markdown · 刚刚".into(),
+            body: Some(body.into()),
+            error: None,
+            notice: None,
+            entry: "/tmp/diagram.md".into(),
+            source: "/tmp/diagram.md".into(),
+            size: "64 B".into(),
+            updated: "2026-11-28T07:30:12Z".into(),
+            webview_url: None,
+            webview_origin: None,
+            mermaid: Arc::new(diagrams),
+        });
+        app.wait_for("id:mermaid-diagram")
+            .expect("shows the diagram image");
     }
 
     #[test]
@@ -954,6 +1154,7 @@ mod tests {
             updated: "2026-11-28T07:30:12Z".into(),
             webview_url: None,
             webview_origin: None,
+            mermaid: Default::default(),
         });
         app.wait_for("HTML artifact")
             .expect("shows the html placeholder");
