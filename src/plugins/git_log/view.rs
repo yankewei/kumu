@@ -16,7 +16,7 @@ use super::{
 };
 use crate::git::{Commit, WorkingTreeDiffScope};
 use crate::nsh_ui::assets::icon_svg;
-use crate::nsh_ui::components::meta_text;
+use crate::nsh_ui::components::{kumu_segmented_tab, kumu_segmented_tabs, meta_text};
 use crate::nsh_ui::theme::{TOKEN_LINK, TOKEN_SUCCESS, TOKEN_WARNING, kumu_color, text_xs_size};
 
 #[derive(Clone, Debug, PartialEq, Props)]
@@ -163,65 +163,52 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
     let tx_clear_search = actions_tx.clone();
     let tx_body = actions_tx.clone();
 
-    let toolbar = dynamic(move || {
-        let snap = state.get();
-        if snap.project_id.is_none() {
-            return view().into_element();
-        }
-        let changes_count = snap.change_count;
-        let total_commits = snap.commits.len();
-        let changes_label = if changes_count > 0 {
-            format!("改动 {changes_count}")
-        } else {
-            "改动".to_string()
-        };
-        let history_label = if total_commits > 0 {
-            format!("历史 {total_commits}")
-        } else {
-            "历史".to_string()
-        };
-        let active_tab = snap.tab;
-        let branch = snap.branch.clone().unwrap_or_else(|| "—".to_string());
+    let toolbar = when(
+        move || state.get().project_id.is_some(),
+        move || {
+            let tx_c = tx_tabs.clone();
+            let tx_h = tx_tabs.clone();
+            let tx_q = tx_search.clone();
+            let tx_clr = tx_clear_search.clone();
 
-        let tx_c = tx_tabs.clone();
-        let tx_h = tx_tabs.clone();
-        let make_tab_btn =
-            move |label: String, target: PanelTab, tx: Option<UnboundedSender<GitPanelAction>>| {
-                let active = active_tab == target;
-                let mut btn = view()
-                    .role(AccessibilityRole::Button)
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(4.0))
-                    .items_center()
-                    .justify_center()
-                    .app_class("cursor-pointer")
-                    .on_press(move || send_action(&tx, GitPanelAction::SelectTab(target)));
-                if active {
-                    btn = btn.bg(move || active_theme().background);
-                } else {
-                    btn = btn.hover(|s| s.bg(move || active_theme().accent.opacity(0.4)));
-                }
-                btn.child(
-                    text(label)
-                        .text_size(text_xs_size)
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(move || {
-                            if active {
-                                active_theme().foreground
+            let segmented = kumu_segmented_tabs("Git 视图")
+                .flex_shrink_0()
+                .child(
+                    kumu_segmented_tab(
+                        move || {
+                            let count = state.get().change_count;
+                            if count > 0 {
+                                SharedString::from(format!("改动 {count}"))
                             } else {
-                                active_theme().muted_foreground
+                                SharedString::from("改动")
                             }
-                        }),
+                        },
+                        move || state.get().tab == PanelTab::Changes,
+                    )
+                    .h(px(22.0))
+                    .on_press(move || {
+                        send_action(&tx_c, GitPanelAction::SelectTab(PanelTab::Changes))
+                    }),
                 )
-            };
+                .child(
+                    kumu_segmented_tab(
+                        move || {
+                            let count = state.get().commits.len();
+                            if count > 0 {
+                                SharedString::from(format!("历史 {count}"))
+                            } else {
+                                SharedString::from("历史")
+                            }
+                        },
+                        move || state.get().tab == PanelTab::History,
+                    )
+                    .h(px(22.0))
+                    .on_press(move || {
+                        send_action(&tx_h, GitPanelAction::SelectTab(PanelTab::History))
+                    }),
+                );
 
-        let mut bar = view().flex_col().flex_shrink_0().child(
-            view()
+            let top_row = view()
                 .flex_row()
                 .px_3()
                 .pt_1p5()
@@ -230,94 +217,94 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
                 .items_center()
                 .border_b_1()
                 .border_b_color(move || active_theme().sidebar_border)
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_shrink_0()
-                        .p_0p5()
-                        .gap_0p5()
-                        .rounded(move || active_theme().radius)
-                        .bg(move || active_theme().muted)
-                        .child(make_tab_btn(changes_label, PanelTab::Changes, tx_c))
-                        .child(make_tab_btn(history_label, PanelTab::History, tx_h)),
-                )
+                .child(segmented)
                 .child(
                     view().flex_1().min_w_0().flex_row().justify_end().child(
-                        meta_text(branch)
-                            .flex_shrink(1.0)
-                            .min_w_0()
-                            .app_class("truncate"),
+                        meta_text(move || {
+                            SharedString::from(
+                                state.get().branch.unwrap_or_else(|| "—".to_string()),
+                            )
+                        })
+                        .flex_shrink(1.0)
+                        .min_w_0()
+                        .app_class("truncate"),
                     ),
-                ),
-        );
+                );
 
-        if active_tab == PanelTab::History {
-            let tx_q = tx_search.clone();
-            let tx_clr = tx_clear_search.clone();
-            bar = bar.child(
-                view()
-                    .px_2()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_b_color(move || active_theme().sidebar_border)
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .px_2()
-                            .h(px(26.0))
-                            .rounded(move || active_theme().radius)
-                            .border_1()
-                            .border_color(move || active_theme().input)
-                            .bg(move || active_theme().background)
-                            .child(
-                                icon_svg("icons/search.svg", 12.0)
-                                    .text_color(move || active_theme().muted_foreground),
-                            )
-                            .child(
-                                input()
-                                    .flex_1()
-                                    .placeholder("搜索提交信息")
-                                    .placeholder_color(move || {
-                                        active_theme().muted_foreground.light
-                                    })
-                                    .text_size(text_xs_size)
-                                    .text_color(move || active_theme().foreground)
-                                    .value(move || search_draft.get())
-                                    .on_change(move |v: &str| {
-                                        search_draft.set(v.to_owned());
-                                        send_action(&tx_q, GitPanelAction::SetQuery(v.to_owned()));
-                                    }),
-                            )
-                            .child(when(
-                                move || !search_draft.get().is_empty(),
-                                move || {
-                                    let tx_clr = tx_clr.clone();
-                                    view()
-                                        .role(AccessibilityRole::Button)
-                                        .label("清空搜索")
-                                        .app_class("cursor-pointer")
-                                        .on_press(move || {
-                                            search_draft.set(String::new());
-                                            send_action(
-                                                &tx_clr,
-                                                GitPanelAction::SetQuery(String::new()),
-                                            );
+            let history_search = when(
+                move || state.get().tab == PanelTab::History,
+                move || {
+                    let tx_q = tx_q.clone();
+                    let tx_clr = tx_clr.clone();
+                    view()
+                        .px_2()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_b_color(move || active_theme().sidebar_border)
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .h(px(26.0))
+                                .rounded(move || active_theme().radius)
+                                .border_1()
+                                .border_color(move || active_theme().input)
+                                .bg(move || active_theme().background)
+                                .child(
+                                    icon_svg("icons/search.svg", 12.0)
+                                        .text_color(move || active_theme().muted_foreground),
+                                )
+                                .child(
+                                    input()
+                                        .flex_1()
+                                        .placeholder("搜索提交信息")
+                                        .placeholder_color(move || {
+                                            active_theme().muted_foreground.light
                                         })
-                                        .child(
-                                            icon_svg("icons/x.svg", 11.0).text_color(move || {
-                                                active_theme().muted_foreground
-                                            }),
-                                        )
-                                },
-                            )),
-                    ),
+                                        .text_size(text_xs_size)
+                                        .text_color(move || active_theme().foreground)
+                                        .value(move || search_draft.get())
+                                        .on_change(move |v: &str| {
+                                            search_draft.set(v.to_owned());
+                                            send_action(
+                                                &tx_q,
+                                                GitPanelAction::SetQuery(v.to_owned()),
+                                            );
+                                        }),
+                                )
+                                .child(when(
+                                    move || !search_draft.get().is_empty(),
+                                    move || {
+                                        let tx_clr = tx_clr.clone();
+                                        view()
+                                            .role(AccessibilityRole::Button)
+                                            .label("清空搜索")
+                                            .app_class("cursor-pointer")
+                                            .on_press(move || {
+                                                search_draft.set(String::new());
+                                                send_action(
+                                                    &tx_clr,
+                                                    GitPanelAction::SetQuery(String::new()),
+                                                );
+                                            })
+                                            .child(icon_svg("icons/x.svg", 11.0).text_color(
+                                                move || active_theme().muted_foreground,
+                                            ))
+                                    },
+                                )),
+                        )
+                },
             );
-        }
 
-        bar.into_element()
-    });
+            view()
+                .flex_col()
+                .flex_shrink_0()
+                .child(top_row)
+                .child(history_search)
+        },
+    );
 
     let body = dynamic(move || {
         let snap = state.get();

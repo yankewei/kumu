@@ -105,7 +105,6 @@ impl KumuApp {
         }
         // Empty workspace / empty project: keep focus on the home window root
         // so global shortcuts (`⌘K`, `⌘B`, `⌘,`, `⌘T`) still fire.
-        crate::ui::native_focus::restore_first_responder(window);
         self.window_focus.focus(window, cx);
     }
 

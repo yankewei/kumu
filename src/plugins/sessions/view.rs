@@ -16,7 +16,7 @@ use crate::agent::AgentState;
 use crate::nsh_ui::assets::icon_svg;
 use crate::nsh_ui::components::{
     ButtonVariant, ControlTone, kumu_agent_logo, kumu_button, kumu_icon_button, kumu_input,
-    meta_text, section_title,
+    kumu_segmented_tab, kumu_segmented_tabs, meta_text, section_title,
 };
 use crate::nsh_ui::theme::{
     TOKEN_LINK, TOKEN_SUCCESS, TOKEN_WARNING, kumu_color, text_sm_size, text_xs_size,
@@ -68,48 +68,6 @@ fn icon_action(
         }
     });
     kumu_icon_button(label, icon_el, ControlTone::Default, on_press)
-}
-
-fn filter_button(
-    label: &'static str,
-    active: bool,
-    tx: Option<UnboundedSender<SessionsAction>>,
-    filter: SessionFilter,
-) -> impl IntoElement {
-    let mut element = view()
-        .role(AccessibilityRole::Button)
-        .label(label)
-        .flex_1()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .h(px(24.0))
-        .px_2()
-        .rounded(move || active_theme().radius)
-        .app_class("cursor-pointer")
-        .on_press(move || send(&tx, SessionsAction::SetFilter(filter)))
-        .child(
-            text(label)
-                .text_size(text_xs_size)
-                .font_weight(if active {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(move || {
-                    if active {
-                        active_theme().foreground
-                    } else {
-                        active_theme().muted_foreground
-                    }
-                }),
-        );
-    if active {
-        element = element.bg(move || active_theme().background);
-    } else {
-        element = element.hover(|s| s.bg(move || active_theme().accent.opacity(0.4)));
-    }
-    element
 }
 
 fn confirm_remove_row(
@@ -746,65 +704,64 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
         });
     }
 
-    // Header + segmented filter bar (reacts to snapshot counts/filter).
+    // Header + segmented filter bar (Tabs stays mounted so roving focus & indicator slide smoothly).
     let top_and_filters = {
         let tx_reload = actions_tx.clone();
         let tx_all = actions_tx.clone();
         let tx_pinned = actions_tx.clone();
         let tx_art = actions_tx.clone();
-        dynamic(move || {
-            let snap = state.get();
-            let tx_reload = tx_reload.clone();
-            let top = view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .pt_2()
-                .pb_1()
-                .child(
-                    section_title("会话")
-                        .flex_1()
-                        .min_w_0()
-                        .app_class("truncate"),
-                )
-                .child(meta_text(format!("{}", snap.total)).flex_shrink_0())
-                .child(icon_action(
-                    "刷新",
-                    "icons/loader-circle.svg",
-                    false,
-                    move || send(&tx_reload, SessionsAction::Reload),
-                ));
+        let top = view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .pt_2()
+            .pb_1()
+            .child(
+                section_title("会话")
+                    .flex_1()
+                    .min_w_0()
+                    .app_class("truncate"),
+            )
+            .child(meta_text(move || format!("{}", state.get().total)).flex_shrink_0())
+            .child(icon_action(
+                "刷新",
+                "icons/loader-circle.svg",
+                false,
+                move || send(&tx_reload, SessionsAction::Reload),
+            ));
 
-            let filter = view()
-                .flex_row()
-                .mx_2()
-                .mb_1p5()
-                .p_0p5()
-                .gap_0p5()
-                .rounded(move || active_theme().radius)
-                .bg(move || active_theme().muted)
-                .child(filter_button(
-                    "全部",
-                    snap.filter == SessionFilter::All,
-                    tx_all.clone(),
-                    SessionFilter::All,
-                ))
-                .child(filter_button(
-                    "已置顶",
-                    snap.filter == SessionFilter::Pinned,
-                    tx_pinned.clone(),
-                    SessionFilter::Pinned,
-                ))
-                .child(filter_button(
-                    "含产物",
-                    snap.filter == SessionFilter::WithArtifacts,
-                    tx_art.clone(),
-                    SessionFilter::WithArtifacts,
-                ));
+        let filter = kumu_segmented_tabs("会话筛选")
+            .mx_2()
+            .mb_1p5()
+            .child(
+                kumu_segmented_tab("全部", move || state.get().filter == SessionFilter::All)
+                    .flex_1()
+                    .on_press(move || send(&tx_all, SessionsAction::SetFilter(SessionFilter::All))),
+            )
+            .child(
+                kumu_segmented_tab("已置顶", move || {
+                    state.get().filter == SessionFilter::Pinned
+                })
+                .flex_1()
+                .on_press(move || {
+                    send(&tx_pinned, SessionsAction::SetFilter(SessionFilter::Pinned))
+                }),
+            )
+            .child(
+                kumu_segmented_tab("含产物", move || {
+                    state.get().filter == SessionFilter::WithArtifacts
+                })
+                .flex_1()
+                .on_press(move || {
+                    send(
+                        &tx_art,
+                        SessionsAction::SetFilter(SessionFilter::WithArtifacts),
+                    )
+                }),
+            );
 
-            view().flex_col().child(top).child(filter)
-        })
+        view().flex_col().child(top).child(filter)
     };
 
     // Stable search input (kept outside `state.get()` dynamic block so typing never loses focus).
@@ -894,6 +851,7 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
                 ));
             }
             scroll()
+                .smooth_wheel(true)
                 .flex_1()
                 .min_h_0()
                 .w_full()

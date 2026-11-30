@@ -751,7 +751,11 @@ pub(super) mod view {
                 proj_col = proj_col.child(row);
             }
 
-            let project_list = scroll().flex_1().min_h_0().child(proj_col);
+            let project_list = scroll()
+                .smooth_wheel(true)
+                .flex_1()
+                .min_h_0()
+                .child(proj_col);
 
             let project_section = view()
                 .flex_col()

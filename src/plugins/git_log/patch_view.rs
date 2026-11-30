@@ -85,8 +85,8 @@ mod nsh_view {
     use futures::channel::mpsc::UnboundedSender;
     use nsh_base::{
         DiffAnnotation, DiffFile, DiffFileStatus, DiffIndicators, DiffLayout, DiffLineRange,
-        DiffSeparator, DiffStats, DiffView, DiffViewApi, diff_view, input, sheet,
-        theme as active_theme,
+        DiffSeparator, DiffStats, DiffView, DiffViewApi, PopoverEvent, diff_view, input, popover,
+        sheet, theme as active_theme,
     };
     use nsh_core::element::{AccessibilityRole, SignalEquals, scroll, signal_with};
     use nsh_core::prelude::*;
@@ -979,7 +979,7 @@ mod nsh_view {
                                 .child(meta_text("展开")),
                         ),
                 )
-                .child(scroll().flex_1().w_full().child(list))
+                .child(scroll().smooth_wheel(true).flex_1().w_full().child(list))
                 .into_element()
         });
 
@@ -1320,15 +1320,10 @@ mod nsh_view {
         });
 
         // --- Bottom Anchored Review Footer with Agent-Title-First Target Picker ---
-        let tx_footer = actions_tx.clone();
-        let footer = dynamic(move || {
-            let comments = comments_sig.get();
-            let count = comments.len();
+        let hint_bar = dynamic(move || {
+            let count = comments_sig.get().len();
             let notice = notice_sig.get();
             let sent = sent_sig.get();
-            let targets = targets_sig.get();
-            let active_target = active_target_sig.get();
-            let menu_open = target_menu_open.get();
 
             let (hint_text, hint_kind) = match &notice {
                 Some(SendNotice::Pasted(pane)) => (format!("已粘贴到 {pane}，按 Enter 提交"), 1u8),
@@ -1348,108 +1343,95 @@ mod nsh_view {
                 _ => active_theme().muted_foreground,
             };
 
+            text(hint_text)
+                .flex_1()
+                .min_w_0()
+                .app_class("truncate")
+                .text_size(text_xs_size)
+                .text_color(hint_color)
+        });
+
+        let tx_picker = actions_tx.clone();
+        let target_picker = dynamic(move || {
+            let targets = targets_sig.get();
+            let active_target = active_target_sig.get();
             let active_pane = active_target
                 .and_then(|pane| targets.iter().find(|t| t.pane == pane))
                 .or_else(|| targets.iter().find(|t| t.focused))
                 .or_else(|| targets.first())
                 .cloned();
+            let Some(active) = active_pane else {
+                return view().into_element();
+            };
 
-            let mut bar = view()
-                .relative()
+            let active_id = active.pane;
+            let state = active.state;
+            let has_agent = active.agent.is_some();
+            let trigger_title = active.label();
+            let trigger_icon = render_target_icon(&active, 14.0);
+
+            let trigger = view()
+                .role(AccessibilityRole::Button)
+                .label("选择接收审查意见的 Agent 窗格")
                 .flex_row()
-                .flex_shrink_0()
-                .w_full()
-                .px_4()
-                .py_2p5()
-                .gap_2()
                 .items_center()
-                .border_t_1()
-                .border_t_color(move || active_theme().border)
-                .bg(move || active_theme().background)
+                .gap_1p5()
+                .max_w(px(280.0))
+                .px_2()
+                .py_1()
+                .rounded(move || active_theme().radius)
+                .border_1()
+                .border_color(move || {
+                    if target_menu_open.get() {
+                        link_color()
+                    } else {
+                        active_theme().border
+                    }
+                })
+                .bg(move || active_theme().card)
+                .app_class("cursor-pointer")
+                .hover(|s| s.bg(move || active_theme().accent.opacity(0.6)))
+                .child(trigger_icon)
                 .child(
-                    text(hint_text)
+                    text(trigger_title)
                         .flex_1()
                         .min_w_0()
                         .app_class("truncate")
                         .text_size(text_xs_size)
-                        .text_color(hint_color),
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || active_theme().foreground),
+                )
+                .when(has_agent, |btn| {
+                    btn.child(
+                        view()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_shrink_0()
+                            .rounded(px(3.0))
+                            .bg(move || agent_state_color(state)),
+                    )
+                })
+                .child(
+                    icon_svg("icons/chevron-down.svg", 11.0)
+                        .text_color(move || active_theme().muted_foreground),
                 );
 
-            if let Some(active) = active_pane {
-                let active_id = active.pane;
-                let state = active.state;
-                let has_agent = active.agent.is_some();
-                let trigger_title = active.label();
-                let trigger_icon = render_target_icon(&active, 14.0);
-
-                let mut picker_wrapper = view().relative().flex_row().items_center().gap_1p5();
-                picker_wrapper = picker_wrapper.child(meta_text("发送到"));
-
-                let trigger = view()
-                    .role(AccessibilityRole::Button)
-                    .label("选择接收审查意见的 Agent 窗格")
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .max_w(px(280.0))
-                    .px_2()
-                    .py_1()
-                    .rounded(move || active_theme().radius)
-                    .border_1()
-                    .border_color(move || {
-                        if menu_open {
-                            link_color()
-                        } else {
-                            active_theme().border
-                        }
-                    })
-                    .bg(move || active_theme().card)
-                    .app_class("cursor-pointer")
-                    .hover(|s| s.bg(move || active_theme().accent.opacity(0.6)))
-                    .on_press(move || target_menu_open.update(|v| *v = !*v))
-                    .child(trigger_icon)
-                    .child(
-                        text(trigger_title)
-                            .flex_1()
-                            .min_w_0()
-                            .app_class("truncate")
-                            .text_size(text_xs_size)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || active_theme().foreground),
-                    )
-                    .when(has_agent, |btn| {
-                        btn.child(
-                            view()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .flex_shrink_0()
-                                .rounded(px(3.0))
-                                .bg(move || agent_state_color(state)),
-                        )
-                    })
-                    .child(
-                        icon_svg("icons/chevron-down.svg", 11.0)
-                            .text_color(move || active_theme().muted_foreground),
-                    );
-
-                picker_wrapper = picker_wrapper.child(trigger);
-
-                if menu_open {
-                    let mut menu = view()
-                        .absolute()
-                        .right_0()
-                        .bottom(px(34.0))
-                        .w(px(340.0))
-                        .max_h(px(280.0))
-                        .flex_col()
-                        .p_1()
-                        .gap_0p5()
-                        .rounded(move || active_theme().radius)
-                        .border_1()
-                        .border_color(move || active_theme().border)
-                        .bg(move || active_theme().popover)
-                        .app_class("shadow-lg");
-
+            let tx_list = tx_picker.clone();
+            let picker_popover = popover()
+                .open(move || Some(target_menu_open.get()))
+                .placement(Placement::Top)
+                .align(Align::End)
+                .offset(px(6.0))
+                .margin(px(8.0))
+                .close_on_escape(true)
+                .close_on_press_outside(true)
+                .on_open_change(move |ev: &PopoverEvent| {
+                    if let PopoverEvent::OpenChange(next, _) = ev {
+                        target_menu_open.set(*next);
+                    }
+                })
+                .trigger(trigger)
+                .child({
                     let mut list = view().flex_col().w_full().gap_0p5();
                     for target in &targets {
                         let pane = target.pane;
@@ -1460,7 +1442,7 @@ mod nsh_view {
                         let st = target.state;
                         let is_agent = target.agent.is_some();
                         let icon = render_target_icon(target, 15.0);
-                        let tx_pick = tx_footer.clone();
+                        let tx_pick = tx_list.clone();
 
                         list = list.child(
                             view()
@@ -1550,27 +1532,68 @@ mod nsh_view {
                                 }),
                         );
                     }
-                    menu = menu.child(scroll().w_full().max_h(px(268.0)).child(list));
-                    picker_wrapper = picker_wrapper.child(menu);
-                }
+                    view()
+                        .w(px(340.0))
+                        .max_h(px(280.0))
+                        .flex_col()
+                        .p_1()
+                        .rounded(move || active_theme().radius)
+                        .border_1()
+                        .border_color(move || active_theme().border)
+                        .bg(move || active_theme().popover)
+                        .shadow_lg()
+                        .font_family(move || {
+                            active_theme().font_sans.clone().unwrap_or_else(|| {
+                                SharedString::from(crate::theme::SYSTEM_FONT_FAMILY)
+                            })
+                        })
+                        .child(
+                            scroll()
+                                .smooth_wheel(true)
+                                .w_full()
+                                .max_h(px(268.0))
+                                .child(list),
+                        )
+                });
 
-                bar = bar.child(picker_wrapper);
-            }
-
-            if count > 0 {
-                let tx_send = tx_footer.clone();
-                bar = bar.child(
-                    kumu_button(format!("发送 ({count})"), ButtonVariant::Primary).on_press(
-                        move || {
-                            target_menu_open.set(false);
-                            send(&tx_send, PatchAction::SendComments);
-                        },
-                    ),
-                );
-            }
-
-            bar
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(meta_text("发送到"))
+                .child(picker_popover)
+                .into_element()
         });
+
+        let tx_send = actions_tx.clone();
+        let send_button = dynamic(move || {
+            let count = comments_sig.get().len();
+            if count == 0 {
+                return view().into_element();
+            }
+            let tx_send = tx_send.clone();
+            kumu_button(format!("发送 ({count})"), ButtonVariant::Primary)
+                .on_press(move || {
+                    target_menu_open.set(false);
+                    send(&tx_send, PatchAction::SendComments);
+                })
+                .into_element()
+        });
+
+        let footer = view()
+            .flex_row()
+            .flex_shrink_0()
+            .w_full()
+            .px_4()
+            .py_2p5()
+            .gap_2()
+            .items_center()
+            .border_t_1()
+            .border_t_color(move || active_theme().border)
+            .bg(move || active_theme().background)
+            .child(hint_bar)
+            .child(target_picker)
+            .child(send_button);
 
         let main_body = view()
             .flex_row()

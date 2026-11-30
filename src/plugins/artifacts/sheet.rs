@@ -450,7 +450,7 @@ fn read_body(artifact: &Artifact) -> (Option<String>, Option<String>) {
 mod nsh_view {
     use futures::StreamExt;
     use futures::channel::mpsc::UnboundedSender;
-    use nsh_base::{sheet, text_view, theme as active_theme};
+    use nsh_base::{TextViewMenuItem, sheet, text_view, theme as active_theme};
     use nsh_core::element::{SignalEquals, scroll, signal_with};
     use nsh_core::prelude::*;
 
@@ -465,6 +465,28 @@ mod nsh_view {
     #[derive(Clone, Debug, PartialEq, Props)]
     pub(super) struct ArtifactSheetRootProps {
         pub(super) mount_id: Prop<u64>,
+    }
+
+    /// The host of an origin, without its port: `allow_navigation` matches
+    /// hosts only, so another port on this host is allowed too.
+    pub(super) fn origin_host(origin: &str) -> Option<&str> {
+        let authority = origin.split_once("://").map(|(_, rest)| rest)?;
+        let authority = authority.split('/').next().unwrap_or(authority);
+        if let Some(rest) = authority.strip_prefix('[') {
+            return rest.split(']').next().filter(|h| !h.is_empty());
+        }
+        authority.split(':').next().filter(|h| !h.is_empty())
+    }
+
+    /// The URL an `on_error` message says `allow_navigation` refused.
+    /// Coupled to nsh's error text (`navigation to {url} is not granted`);
+    /// revisit it when upgrading nsh. `on_navigation_state_change` keeps
+    /// its own same-origin check as the fallback.
+    pub(super) fn blocked_navigation_url(message: &str) -> Option<&str> {
+        message
+            .strip_prefix("navigation to ")?
+            .strip_suffix(" is not granted")
+            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
     }
 
     fn send(tx: &Option<UnboundedSender<SheetAction>>, action: SheetAction) {
@@ -662,50 +684,57 @@ mod nsh_view {
                 }
                 if let Some(url) = snapshot.webview_url {
                     let raw_origin = snapshot.webview_origin.unwrap_or_default();
+                    let allowed_host = origin_host(&raw_origin).map(str::to_owned);
                     let origin_prefix = format!("{raw_origin}/");
                     let state_for_nav = state;
                     let page_for_nav = page;
                     let error_for_nav = web_error;
                     let external_for_nav = last_external;
+                    let mut wv = web_view(url)
+                        .incognito(true)
+                        .w_full()
+                        .h_full()
+                        .bg(move || active_theme().background)
+                        .element_ref(&page_for_nav);
+                    if let Some(host) = allowed_host {
+                        wv = wv.allow_navigation([host]);
+                    }
                     return view()
                         .flex_1()
                         .w_full()
                         .min_h_0()
                         .child(
-                            web_view(url)
-                                .incognito(true)
-                                .w_full()
-                                .h_full()
-                                .bg(move || active_theme().background)
-                                .element_ref(&page_for_nav)
-                                .on_navigation_state_change(move |nav: &WebNavigation| {
-                                    if nav.url == raw_origin || nav.url.starts_with(&origin_prefix)
-                                    {
-                                        if external_for_nav.get_untracked().is_some() {
-                                            external_for_nav.set(None);
-                                        }
-                                        return;
+                            wv.on_error(move |message: &str| {
+                                if let Some(external) = blocked_navigation_url(message) {
+                                    drop(open_url(external.to_string()));
+                                }
+                            })
+                            .on_navigation_state_change(move |nav: &WebNavigation| {
+                                if nav.url == raw_origin || nav.url.starts_with(&origin_prefix) {
+                                    if external_for_nav.get_untracked().is_some() {
+                                        external_for_nav.set(None);
                                     }
-                                    if nav.url.starts_with("http://")
-                                        || nav.url.starts_with("https://")
+                                    return;
+                                }
+                                if nav.url.starts_with("http://") || nav.url.starts_with("https://")
+                                {
+                                    if external_for_nav.get_untracked().as_deref()
+                                        != Some(nav.url.as_str())
                                     {
-                                        if external_for_nav.get_untracked().as_deref()
-                                            != Some(nav.url.as_str())
-                                        {
-                                            external_for_nav.set(Some(nav.url.clone()));
-                                            drop(open_url(nav.url.clone()));
-                                        }
-                                        if let Some(target) = state_for_nav.get().webview_url
-                                            && let Some(load) =
-                                                nsh_core::WebLoad::new(target, Vec::new())
-                                        {
-                                            page_for_nav.load(load);
-                                        }
+                                        external_for_nav.set(Some(nav.url.clone()));
+                                        drop(open_url(nav.url.clone()));
                                     }
-                                })
-                                .on_unavailable(move |message: &str| {
-                                    error_for_nav.set(Some(message.to_string()));
-                                }),
+                                    if let Some(target) = state_for_nav.get().webview_url
+                                        && let Some(load) =
+                                            nsh_core::WebLoad::new(target, Vec::new())
+                                    {
+                                        page_for_nav.load(load);
+                                    }
+                                }
+                            })
+                            .on_unavailable(move |message: &str| {
+                                error_for_nav.set(Some(message.to_string()));
+                            }),
                         )
                         .into_element();
                 }
@@ -731,6 +760,7 @@ mod nsh_view {
                 body
             };
             scroll()
+                .smooth_wheel(true)
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -740,6 +770,12 @@ mod nsh_view {
                             text_view()
                                 .markdown(markdown)
                                 .selectable(true)
+                                .context_menu(vec![
+                                    TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK)
+                                        .with_label("打开链接"),
+                                    TextViewMenuItem::new(TextViewMenuItem::COPY_LINK)
+                                        .with_label("复制链接"),
+                                ])
                                 .on_link_press(move |event: &nsh_base::TextViewLinkPressEvent| {
                                     send(&tx, SheetAction::Link(event.url.to_string()));
                                 }),
@@ -882,6 +918,25 @@ mod tests {
         app.wait_for("正文").expect("shows the markdown body");
         app.press("关闭").expect("press close");
         assert!(matches!(actions.try_recv().ok(), Some(SheetAction::Close)));
+    }
+
+    #[test]
+    fn external_navigation_is_read_from_the_origin_and_the_blocked_error() {
+        use super::nsh_view::{blocked_navigation_url, origin_host};
+
+        assert_eq!(origin_host("http://127.0.0.1:41231"), Some("127.0.0.1"));
+        assert_eq!(origin_host("http://[::1]:8080"), Some("::1"));
+        assert_eq!(origin_host("https://example.com/a/b"), Some("example.com"));
+        assert_eq!(origin_host("not a url"), None);
+        assert_eq!(
+            blocked_navigation_url("navigation to https://example.com/x is not granted"),
+            Some("https://example.com/x")
+        );
+        assert_eq!(
+            blocked_navigation_url("navigation to file:///tmp/x is not granted"),
+            None
+        );
+        assert_eq!(blocked_navigation_url("ERR_ACCESS_DENIED"), None);
     }
 
     #[test]

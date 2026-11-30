@@ -47,9 +47,10 @@ pub(super) enum TabBarAction {
 
 pub(super) mod view {
     use futures::channel::mpsc::UnboundedSender;
-    use nsh_base::theme as active_theme;
+    use nsh_base::{tabs, theme as active_theme};
     use nsh_core::element::desktop::{MenuItem, popup_menu};
     use nsh_core::element::scroll;
+    use nsh_core::geometry::Axis;
     use nsh_core::prelude::*;
 
     use super::{TabAttention, TabBarAction, TabBarSnapshot};
@@ -128,10 +129,15 @@ pub(super) mod view {
             TabBarSnapshot::Tabs {
                 project_id,
                 selected_tab_id,
-                tabs,
+                tabs: tab_items,
             } => {
-                let mut strip = view().flex_row().gap_1().items_center();
-                for tab in tabs {
+                let mut strip = tabs()
+                    .orientation(Axis::Horizontal)
+                    .accessibility_label("工作区页签")
+                    .flex_row()
+                    .gap_1()
+                    .items_center();
+                for tab in tab_items {
                     let tab_id = tab.id;
                     let active = tab.active;
                     let select_label = format!("选择页签 {}", tab.name);

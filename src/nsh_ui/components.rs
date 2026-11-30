@@ -6,9 +6,11 @@
 //! - Primary button reserved for decision commits; internal nav uses Ghost/Default/Outline.
 
 use nsh_base::{
-    ButtonElement, SwitchElement, TooltipElement, button, input, switch, theme, tooltip,
+    ButtonElement, SwitchElement, TabElement, TabsElement, TooltipElement, button, input, switch,
+    tab, tabs, theme, tooltip,
 };
 use nsh_core::element::{Input, IntoProp, Text};
+use nsh_core::geometry::Axis;
 use nsh_core::prelude::*;
 
 use super::assets::{asset_src, icon_svg};
@@ -187,9 +189,10 @@ pub fn kumu_list_button<M>(
     }
 }
 
-/// A tab button that exposes its selected state to accessibility APIs.
-pub fn kumu_tab_button(label: impl Into<SharedString>, selected: bool) -> ButtonElement {
-    button_frame()
+/// A tab button built over `nsh_base::tab()` for roving keyboard focus and
+/// `Tab` accessibility semantics inside a `tabs()` container.
+pub fn kumu_tab_button(label: impl Into<SharedString>, selected: bool) -> TabElement {
+    tab()
         .accessibility_label(label.into())
         .selected(selected)
         .flex_row()
@@ -198,6 +201,7 @@ pub fn kumu_tab_button(label: impl Into<SharedString>, selected: bool) -> Button
         .gap_1()
         .h(px(26.0))
         .px_2()
+        .rounded(move || theme().radius)
         .border_1()
         .border_color(move || {
             if selected {
@@ -205,6 +209,11 @@ pub fn kumu_tab_button(label: impl Into<SharedString>, selected: bool) -> Button
             } else {
                 AdaptiveColor::TRANSPARENT
             }
+        })
+        .active(|s| s.opacity(0.75))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .when(!reduce_motion(), |s| {
+            s.transition_colors().duration(CONTROL_COLOR_TRANSITION_MS)
         })
         .hover(|s| {
             s.bg(move || {
@@ -216,6 +225,56 @@ pub fn kumu_tab_button(label: impl Into<SharedString>, selected: bool) -> Button
             })
         })
         .selected_style(|s| s.bg(move || theme().background))
+}
+
+/// Horizontal segmented tab strip over `nsh_base::tabs()` with a native
+/// spring-animated selection indicator.
+pub fn kumu_segmented_tabs(label: impl Into<SharedString>) -> TabsElement {
+    tabs()
+        .orientation(Axis::Horizontal)
+        .accessibility_label(label.into())
+        .indicator_class("inset-y-0.5 rounded-(--radius) bg-background")
+        .relative()
+        .flex_row()
+        .p_0p5()
+        .gap_0p5()
+        .rounded(move || theme().radius)
+        .bg(move || theme().muted)
+}
+
+/// One segment inside [`kumu_segmented_tabs`]. Keeps the `Tab` mounted while
+/// `selected` updates reactively so roving focus and the sliding indicator stay
+/// continuous.
+pub fn kumu_segmented_tab(
+    label: impl IntoReactive<SharedString>,
+    selected: impl Fn() -> bool + Copy + 'static,
+) -> TabElement {
+    tab()
+        .selected(selected)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .h(px(24.0))
+        .px_2()
+        .rounded(move || theme().radius)
+        .app_class("group cursor-pointer")
+        .active(|s| s.opacity(0.75))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .when(!reduce_motion(), |s| {
+            s.transition_colors().duration(CONTROL_COLOR_TRANSITION_MS)
+        })
+        .hover(move |s| {
+            s.bg(move || {
+                if selected() {
+                    AdaptiveColor::TRANSPARENT
+                } else {
+                    theme().accent.opacity(0.4)
+                }
+            })
+        })
+        .child(text(label).text_size(text_xs_size).app_class(
+            "text-muted-foreground group-selected:text-foreground group-selected:font-medium",
+        ))
 }
 
 /// Styled Kumu single-line input over `nsh_base::input()`.

@@ -431,20 +431,24 @@ pub fn SettingsRoot(props: SettingsRootProps) -> impl IntoElement {
         .min_w_0()
         .bg(move || active_theme().background)
         .child(
-            scroll().element_ref(&content_scroll).flex_1().child(
-                view().w_full().px_8().pt_4().pb_8().items_center().child(
-                    view()
-                        .w_full()
-                        .max_w(px(640.0))
-                        .flex_col()
-                        .gap_5()
-                        .child(section_title(move || match page.get() {
-                            SettingsPage::Providers => "服务商",
-                            SettingsPage::General => "通用",
-                        }))
-                        .child(page_content),
+            scroll()
+                .smooth_wheel(true)
+                .element_ref(&content_scroll)
+                .flex_1()
+                .child(
+                    view().w_full().px_8().pt_4().pb_8().items_center().child(
+                        view()
+                            .w_full()
+                            .max_w(px(640.0))
+                            .flex_col()
+                            .gap_5()
+                            .child(section_title(move || match page.get() {
+                                SettingsPage::Providers => "服务商",
+                                SettingsPage::General => "通用",
+                            }))
+                            .child(page_content),
+                    ),
                 ),
-            ),
         );
 
     let restart_dialog = render_restart_dialog(confirm_restart_open, actions_tx);

@@ -12,7 +12,8 @@ use super::{
 use crate::artifacts::ArtifactKind;
 use crate::nsh_ui::assets::icon_svg;
 use crate::nsh_ui::components::{
-    ButtonVariant, ControlTone, kumu_button, kumu_icon_button, meta_text, section_title,
+    ButtonVariant, ControlTone, kumu_button, kumu_icon_button, kumu_segmented_tab,
+    kumu_segmented_tabs, meta_text, section_title,
 };
 use crate::nsh_ui::theme::{text_sm_size, text_xs_size};
 
@@ -54,47 +55,6 @@ fn icon_action(
         ControlTone::Default,
         on_press,
     )
-}
-
-fn filter_button(
-    label: &'static str,
-    active: bool,
-    tx: Option<UnboundedSender<ArtifactsAction>>,
-    filter: ArtifactFilter,
-) -> impl IntoElement {
-    let mut element = view()
-        .role(AccessibilityRole::Button)
-        .label(label)
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .h(px(24.0))
-        .px_2()
-        .rounded(move || active_theme().radius)
-        .app_class("cursor-pointer")
-        .on_press(move || send(&tx, ArtifactsAction::SetFilter(filter)))
-        .child(
-            text(label)
-                .text_size(text_xs_size)
-                .font_weight(if active {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(move || {
-                    if active {
-                        active_theme().foreground
-                    } else {
-                        active_theme().muted_foreground
-                    }
-                }),
-        );
-    if active {
-        element = element.bg(move || active_theme().background);
-    } else {
-        element = element.hover(|s| s.bg(move || active_theme().accent.opacity(0.4)));
-    }
-    element
 }
 
 fn confirm_row(
@@ -443,127 +403,119 @@ pub(super) fn ArtifactsRoot(props: ArtifactsRootProps) -> impl IntoElement {
         let tx_current = actions_tx.clone();
         let tx_query = actions_tx.clone();
         let tx_clear = actions_tx.clone();
-        dynamic(move || {
-            let tx_reload = tx_reload.clone();
-            let tx_all = tx_all.clone();
-            let tx_current = tx_current.clone();
-            let tx_query = tx_query.clone();
-            let tx_clear = tx_clear.clone();
-            let snapshot = state.get();
-            let mut top = view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .pt_2()
-                .pb_1()
-                .child(
-                    section_title("Artifacts")
-                        .flex_1()
-                        .min_w_0()
-                        .app_class("truncate"),
-                )
-                .child(meta_text(format!("{}", snapshot.total)).flex_shrink_0());
-            top = top.child(icon_action(
+        let top = view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .pt_2()
+            .pb_1()
+            .child(
+                section_title("Artifacts")
+                    .flex_1()
+                    .min_w_0()
+                    .app_class("truncate"),
+            )
+            .child(meta_text(move || format!("{}", state.get().total)).flex_shrink_0())
+            .child(icon_action(
                 "刷新",
                 "icons/loader-circle.svg",
                 move || {
                     send(&tx_reload, ArtifactsAction::Reload);
                 },
             ));
-            let filter = view()
+        let filter = kumu_segmented_tabs("产物筛选")
+            .mx_2()
+            .mb_1p5()
+            .child(
+                kumu_segmented_tab("全部", move || state.get().filter == ArtifactFilter::All)
+                    .on_press(move || {
+                        send(&tx_all, ArtifactsAction::SetFilter(ArtifactFilter::All))
+                    }),
+            )
+            .child(
+                kumu_segmented_tab("当前会话", move || {
+                    state.get().filter == ArtifactFilter::CurrentSession
+                })
+                .on_press(move || {
+                    send(
+                        &tx_current,
+                        ArtifactsAction::SetFilter(ArtifactFilter::CurrentSession),
+                    )
+                }),
+            );
+        let search = view().px_2().pb_1p5().child(
+            view()
                 .flex_row()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .h(px(26.0))
+                .rounded(move || active_theme().radius)
+                .border_1()
+                .border_color(move || active_theme().input)
+                .bg(move || active_theme().background)
+                .child(
+                    icon_svg("icons/search.svg", 12.0)
+                        .text_color(move || active_theme().muted_foreground),
+                )
+                .child(
+                    input()
+                        .flex_1()
+                        .placeholder("搜索 artifacts")
+                        .placeholder_color(move || active_theme().muted_foreground.light)
+                        .text_size(text_xs_size)
+                        .text_color(move || active_theme().foreground)
+                        .value(move || query_draft.get())
+                        .on_change(move |value: &str| {
+                            query_draft.set(value.to_owned());
+                            send(&tx_query, ArtifactsAction::SetQuery(value.to_owned()));
+                        }),
+                )
+                .child(when(
+                    move || !query_draft.get().is_empty(),
+                    move || {
+                        let tx = tx_clear.clone();
+                        view()
+                            .role(AccessibilityRole::Button)
+                            .label("清空搜索")
+                            .app_class("cursor-pointer")
+                            .on_press(move || {
+                                query_draft.set(String::new());
+                                send(&tx, ArtifactsAction::SetQuery(String::new()));
+                            })
+                            .child(
+                                icon_svg("icons/x.svg", 11.0)
+                                    .text_color(move || active_theme().muted_foreground),
+                            )
+                    },
+                )),
+        );
+        let error_banner = dynamic(move || match state.get().error {
+            Some(error) => view()
                 .mx_2()
                 .mb_1p5()
-                .p_0p5()
-                .gap_0p5()
+                .px_2()
+                .py_1()
                 .rounded(move || active_theme().radius)
-                .bg(move || active_theme().muted)
-                .child(filter_button(
-                    "全部",
-                    snapshot.filter == ArtifactFilter::All,
-                    tx_all.clone(),
-                    ArtifactFilter::All,
-                ))
-                .child(filter_button(
-                    "当前会话",
-                    snapshot.filter == ArtifactFilter::CurrentSession,
-                    tx_current.clone(),
-                    ArtifactFilter::CurrentSession,
-                ));
-            let search = view().px_2().pb_1p5().child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2()
-                    .h(px(26.0))
-                    .rounded(move || active_theme().radius)
-                    .border_1()
-                    .border_color(move || active_theme().input)
-                    .bg(move || active_theme().background)
-                    .child(
-                        icon_svg("icons/search.svg", 12.0)
-                            .text_color(move || active_theme().muted_foreground),
-                    )
-                    .child(
-                        input()
-                            .flex_1()
-                            .placeholder("搜索 artifacts")
-                            .placeholder_color(move || active_theme().muted_foreground.light)
-                            .text_size(text_xs_size)
-                            .text_color(move || active_theme().foreground)
-                            .value(move || query_draft.get())
-                            .on_change(move |value: &str| {
-                                query_draft.set(value.to_owned());
-                                send(&tx_query, ArtifactsAction::SetQuery(value.to_owned()));
-                            }),
-                    )
-                    .child(when(
-                        move || !query_draft.get().is_empty(),
-                        move || {
-                            let tx = tx_clear.clone();
-                            view()
-                                .role(AccessibilityRole::Button)
-                                .label("清空搜索")
-                                .app_class("cursor-pointer")
-                                .on_press(move || {
-                                    query_draft.set(String::new());
-                                    send(&tx, ArtifactsAction::SetQuery(String::new()));
-                                })
-                                .child(
-                                    icon_svg("icons/x.svg", 11.0)
-                                        .text_color(move || active_theme().muted_foreground),
-                                )
-                        },
-                    )),
-            );
-            let mut bar = view()
-                .flex_col()
-                .flex_shrink_0()
-                .border_b_1()
-                .border_b_color(move || active_theme().sidebar_border)
-                .child(top)
-                .child(filter)
-                .child(search);
-            if let Some(error) = snapshot.error {
-                bar = bar.child(
-                    view()
-                        .mx_2()
-                        .mb_1p5()
-                        .px_2()
-                        .py_1()
-                        .rounded(move || active_theme().radius)
-                        .bg(move || active_theme().destructive.opacity(0.12))
-                        .child(
-                            text(error)
-                                .text_size(text_xs_size)
-                                .text_color(move || active_theme().destructive),
-                        ),
-                );
-            }
-            bar
-        })
+                .bg(move || active_theme().destructive.opacity(0.12))
+                .child(
+                    text(error)
+                        .text_size(text_xs_size)
+                        .text_color(move || active_theme().destructive),
+                )
+                .into_element(),
+            None => view().into_element(),
+        });
+        view()
+            .flex_col()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_b_color(move || active_theme().sidebar_border)
+            .child(top)
+            .child(filter)
+            .child(search)
+            .child(error_banner)
     };
 
     let body = {
@@ -587,6 +539,7 @@ pub(super) fn ArtifactsRoot(props: ArtifactsRootProps) -> impl IntoElement {
                 list = list.child(group_element(group, tx_body.clone(), pending_remove));
             }
             scroll()
+                .smooth_wheel(true)
                 .flex_1()
                 .min_h_0()
                 .w_full()

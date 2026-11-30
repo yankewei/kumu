@@ -1003,7 +1003,8 @@ impl Render for KumuApp {
             for &terminal in &read {
                 self.unread_notifications.remove(&terminal);
                 self.toast_overlay.dismiss(terminal.to_string());
-                cx.dismiss_system_notification(&terminal.to_string());
+                cx.dismiss_system_notification(&terminal.to_string())
+                    .detach();
             }
         }
         let shell_snap = self.build_shell_snapshot(cx);

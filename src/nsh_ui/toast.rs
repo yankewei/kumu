@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use gpui::{AppContext, Context, Entity, Task, Window};
+use gpui::{AppContext, Context, Entity, Subscription, Task, Window};
 use nsh_base::{
     Anchor, ToastManager, ToastMotion, ToastOptions, ToastTransitionStatus, theme as active_theme,
     toast, toast_stack,
@@ -102,7 +102,6 @@ pub enum ToastCommand {
 pub enum ToastHostEvent {
     Clicked(String),
     Visibility(bool),
-    LayoutHeight(f32),
 }
 
 fn tone_color(tone: ToastTone) -> AdaptiveColor {
@@ -143,7 +142,6 @@ fn render_toast_stack_content(
     let shown = signal(Vec::<(String, ToastItem, ToastTransitionStatus)>::new());
     let expanded = signal(false);
     let was_visible = stored(false);
-    let last_height = stored(0.0_f32);
 
     let on_sync_event = on_event.clone();
     let sync: Rc<dyn Fn()> = Rc::new(move || {
@@ -156,7 +154,6 @@ fn render_toast_stack_content(
         shown.set(next);
         if was_visible.replace(visible) != visible {
             if !visible {
-                last_height.replace(0.0);
                 // Reset pause state when the stack empties so unmounting the
                 // overlay while hovered never stalls future toast timeouts.
                 expanded.set(false);
@@ -237,23 +234,10 @@ fn render_toast_stack_content(
         });
     }
 
-    let on_layout_event = on_event.clone();
     toast_stack()
         .placement(placement)
         .on_expanded_change(move |is_expanded: &bool| expanded.set(*is_expanded))
         .w(px(TOAST_STACK_WIDTH))
-        .on_layout(move |frame: &Bounds<Points>| {
-            let height = frame.size.height.0;
-            if height > 0.0 {
-                let prev = last_height.with(|h| *h);
-                if (height - prev).abs() > 0.5 {
-                    last_height.replace(height);
-                    if let Some(tx) = &on_layout_event {
-                        let _ = tx.unbounded_send(ToastHostEvent::LayoutHeight(height));
-                    }
-                }
-            }
-        })
         .child(each(
             shown,
             |(id, _, _)| id.clone(),
@@ -405,7 +389,8 @@ pub struct ToastOverlay {
     pub app_view: Entity<AppView>,
     cmd_tx: UnboundedSender<ToastCommand>,
     visible: Rc<Cell<bool>>,
-    height: Rc<Cell<f32>>,
+    overlay_height: Rc<Cell<f32>>,
+    _observe: Subscription,
     _task: Task<()>,
 }
 
@@ -451,9 +436,25 @@ impl ToastOverlay {
         });
 
         let visible = Rc::new(Cell::new(false));
-        let height = Rc::new(Cell::new(0.0_f32));
+        let overlay_height = Rc::new(Cell::new(0.0_f32));
+        let visible_obs = visible.clone();
+        let overlay_height_obs = overlay_height.clone();
+        let observe = cx.observe(&app_view, move |_this, view, cx| {
+            let Some(next_height) = view.read(cx).content_height().map(|p| p.0) else {
+                return;
+            };
+            if visible_obs.get()
+                && next_height > TOAST_OVERLAY_PAD * 2.0
+                && (overlay_height_obs.get() - next_height).abs() > 0.5
+            {
+                overlay_height_obs.set(next_height);
+                cx.notify();
+            }
+        });
+
         let visible_task = visible.clone();
-        let height_task = height.clone();
+        let overlay_height_task = overlay_height.clone();
+        let app_view_task = app_view.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             while let Some(ev) = event_rx.next().await {
                 match ev {
@@ -464,25 +465,20 @@ impl ToastOverlay {
                     }
                     ToastHostEvent::Visibility(is_visible) => {
                         visible_task.set(is_visible);
-                        if is_visible && height_task.get() <= 0.0 {
-                            height_task.set(TOAST_INITIAL_HEIGHT);
-                        } else if !is_visible {
-                            height_task.set(0.0);
-                        }
                         let _ = this.update_in(cx, |_host, _window, cx| {
+                            if is_visible {
+                                let measured = app_view_task
+                                    .read(cx)
+                                    .content_height()
+                                    .map(|p| p.0)
+                                    .filter(|&h| h > TOAST_OVERLAY_PAD * 2.0)
+                                    .unwrap_or(TOAST_INITIAL_HEIGHT + TOAST_OVERLAY_PAD * 2.0);
+                                overlay_height_task.set(measured);
+                            } else {
+                                overlay_height_task.set(0.0);
+                            }
                             cx.notify();
                         });
-                    }
-                    ToastHostEvent::LayoutHeight(next_height) => {
-                        if visible_task.get()
-                            && next_height > 0.0
-                            && (height_task.get() - next_height).abs() > 0.5
-                        {
-                            height_task.set(next_height);
-                            let _ = this.update_in(cx, |_host, _window, cx| {
-                                cx.notify();
-                            });
-                        }
                     }
                 }
             }
@@ -493,7 +489,8 @@ impl ToastOverlay {
             app_view,
             cmd_tx,
             visible,
-            height,
+            overlay_height,
+            _observe: observe,
             _task: task,
         }
     }
@@ -516,18 +513,17 @@ impl ToastOverlay {
 
     /// Overlay `(width, height)` in pixels while at least one toast is active.
     pub fn overlay_size(&self) -> Option<(f32, f32)> {
-        compute_overlay_size(self.visible.get(), self.height.get())
+        compute_overlay_size(self.visible.get(), self.overlay_height.get())
     }
 }
 
-fn compute_overlay_size(visible: bool, measured_height: f32) -> Option<(f32, f32)> {
+fn compute_overlay_size(visible: bool, content_height: f32) -> Option<(f32, f32)> {
     if !visible {
         return None;
     }
-    let h = measured_height.max(1.0);
     Some((
         TOAST_STACK_WIDTH + TOAST_OVERLAY_PAD * 2.0,
-        h + TOAST_OVERLAY_PAD * 2.0,
+        content_height.max(1.0),
     ))
 }
 
@@ -576,14 +572,11 @@ mod tests {
     }
 
     #[test]
-    fn overlay_size_tracks_measured_height_without_dead_zone_floor() {
-        assert_eq!(compute_overlay_size(false, 44.0), None);
+    fn overlay_size_hands_the_measured_content_height_through() {
+        assert_eq!(compute_overlay_size(false, 68.0), None);
         assert_eq!(
-            compute_overlay_size(true, 44.0),
-            Some((
-                TOAST_STACK_WIDTH + TOAST_OVERLAY_PAD * 2.0,
-                44.0 + TOAST_OVERLAY_PAD * 2.0,
-            ))
+            compute_overlay_size(true, 68.0),
+            Some((TOAST_STACK_WIDTH + TOAST_OVERLAY_PAD * 2.0, 68.0))
         );
     }
 }

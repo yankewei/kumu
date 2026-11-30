@@ -73,7 +73,7 @@ static MOUNTS: MountRegistry<DialogMount> = MountRegistry::new();
 
 mod view {
     use futures::channel::mpsc::UnboundedSender;
-    use nsh_base::theme as active_theme;
+    use nsh_base::{dialog, theme as active_theme};
     use nsh_core::element::{AccessibilityRole, scroll};
     use nsh_core::prelude::*;
 
@@ -108,8 +108,17 @@ mod view {
             ),
         };
 
+        let (dialog_role, dialog_label) = match &spec {
+            DialogSpec::TextInput { title, .. } | DialogSpec::WorktreePicker { title, .. } => {
+                (AccessibilityRole::Dialog, title.clone())
+            }
+            DialogSpec::Confirm { title, .. } | DialogSpec::Message { title, .. } => {
+                (AccessibilityRole::AlertDialog, title.clone())
+            }
+        };
+
         let tx_backdrop = tx.clone();
-        let tx_escape = tx.clone();
+        let tx_cancel = tx.clone();
         let card: AnyElement = match spec {
             DialogSpec::TextInput {
                 title,
@@ -191,6 +200,31 @@ mod view {
                 } else {
                     ButtonVariant::Primary
                 };
+                let confirm_ref = element_ref();
+                let mut confirm = kumu_button(ok_label, variant)
+                    .element_ref(&confirm_ref)
+                    .on_press(move || send(&tx_ok, DialogOutcome::Confirmed));
+                let cancel = kumu_button(cancel_label, ButtonVariant::Outline)
+                    .on_press(move || send(&tx_cancel, DialogOutcome::Dismissed));
+                // `dialog()` otherwise focuses the first control, which is
+                // Cancel: Enter would dismiss what the primary button offers.
+                // A destructive confirm keeps that safe default; the others
+                // take the focus once they are laid out.
+                if !destructive {
+                    let focused_once = stored(false);
+                    confirm = confirm.on_layout(move |_: &Bounds<Points>| {
+                        if !focused_once.replace(true) {
+                            confirm_ref.focus();
+                        }
+                    });
+                }
+                let actions = view()
+                    .mt_1()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(cancel)
+                    .child(confirm);
                 view()
                     .flex_col()
                     .w(px(380.0))
@@ -202,21 +236,7 @@ mod view {
                     .border_color(move || active_theme().border)
                     .child(section_title(title))
                     .child(meta_text(description))
-                    .child(
-                        view()
-                            .mt_1()
-                            .flex_row()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                kumu_button(cancel_label, ButtonVariant::Outline)
-                                    .on_press(move || send(&tx_cancel, DialogOutcome::Dismissed)),
-                            )
-                            .child(
-                                kumu_button(ok_label, variant)
-                                    .on_press(move || send(&tx_ok, DialogOutcome::Confirmed)),
-                            ),
-                    )
+                    .child(actions)
                     .into_element()
             }
             DialogSpec::Message {
@@ -296,7 +316,13 @@ mod view {
                     .border_color(move || active_theme().border)
                     .child(section_title(title))
                     .child(meta_text(description))
-                    .child(scroll().w_full().max_h(px(320.0)).child(rows))
+                    .child(
+                        scroll()
+                            .smooth_wheel(true)
+                            .w_full()
+                            .max_h(px(320.0))
+                            .child(rows),
+                    )
                     .child(
                         view().mt_1().flex_row().justify_end().child(
                             kumu_button("关闭", ButtonVariant::Outline)
@@ -307,34 +333,33 @@ mod view {
             }
         };
 
-        // Full-window dimmed backdrop: clicking outside the centered card or
-        // pressing Escape dismisses.
-        view()
-            .relative()
-            .flex_1()
-            .w_full()
-            .h_full()
-            .items_center()
-            .justify_center()
-            .on_key_down(move |ev: &nsh_core::KeyEvent| {
-                if ev.key == "Escape" {
-                    send(&tx_escape, DialogOutcome::Dismissed);
-                }
-            })
-            .font_family(move || {
-                active_theme()
-                    .font_sans
-                    .clone()
-                    .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-            })
+        dialog()
+            .role(dialog_role)
+            .label(dialog_label)
+            .on_cancel(move || send(&tx_cancel, DialogOutcome::Dismissed))
             .child(
                 view()
-                    .absolute()
-                    .inset(px(0.0))
-                    .app_class("bg-black/35")
-                    .on_press(move || send(&tx_backdrop, DialogOutcome::Dismissed)),
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .font_family(move || {
+                        active_theme()
+                            .font_sans
+                            .clone()
+                            .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
+                    })
+                    .child(
+                        view()
+                            .absolute()
+                            .inset(px(0.0))
+                            .app_class("bg-black/35")
+                            .on_press(move || send(&tx_backdrop, DialogOutcome::Dismissed)),
+                    )
+                    .child(card),
             )
-            .child(card)
     }
 }
 
@@ -408,8 +433,57 @@ impl ActiveDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use futures::channel::mpsc::UnboundedReceiver;
+    use nsh_core::platform::Os;
     use nsh_engine::EngineConfig;
+
+    use super::*;
+
+    fn start_windowed(
+        spec: DialogSpec,
+    ) -> (nsh_testing::Headless, UnboundedReceiver<DialogOutcome>) {
+        let (tx, rx) = unbounded::<DialogOutcome>();
+        let mount_id = MOUNTS.register(DialogMount {
+            spec,
+            outcome_tx: tx,
+        });
+        let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<view::DialogRoot>(
+            move || view::DialogRootProps {
+                mount_id: mount_id.into(),
+            },
+        ));
+        config.environment.os = Os::MacOs;
+        let app = nsh_testing::Headless::start(config).expect("start windowed dialog NSH");
+        (app, rx)
+    }
+
+    #[test]
+    fn enter_commits_a_regular_confirm() {
+        let (mut app, mut rx) = start_windowed(DialogSpec::Confirm {
+            title: "重命名项目".into(),
+            description: "这会改变项目名称。".into(),
+            ok_label: "保存".into(),
+            cancel_label: "取消".into(),
+            destructive: false,
+        });
+        app.wait_for("重命名项目").expect("title renders");
+        app.press_key("enter").expect("press Enter");
+        assert_eq!(rx.try_recv().ok(), Some(DialogOutcome::Confirmed));
+    }
+
+    #[test]
+    fn enter_keeps_a_destructive_confirm_safe() {
+        let (mut app, mut rx) = start_windowed(DialogSpec::Confirm {
+            title: "删除项目".into(),
+            description: "此操作无法撤销。".into(),
+            ok_label: "删除".into(),
+            cancel_label: "取消".into(),
+            destructive: true,
+        });
+        app.wait_for("删除项目").expect("title renders");
+        app.press_key("enter").expect("press Enter");
+        assert_eq!(rx.try_recv().ok(), Some(DialogOutcome::Dismissed));
+    }
 
     #[test]
     fn confirm_dialog_emits_confirmed_or_dismissed() {

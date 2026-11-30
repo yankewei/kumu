@@ -148,6 +148,11 @@ fn sessions_drawer_renders_and_dispatches_row_activation() {
     let mut app =
         nsh_testing::Headless::start(EngineConfig::new(root)).expect("start sessions NSH");
     app.wait_for("重构侧边栏焦点").expect("session row renders");
+    app.press("已置顶").expect("press pinned filter");
+    assert!(matches!(
+        actions_rx.try_recv().ok(),
+        Some(SessionsAction::SetFilter(SessionFilter::Pinned))
+    ));
     app.press("重构侧边栏焦点").expect("press session row");
 
     assert!(matches!(

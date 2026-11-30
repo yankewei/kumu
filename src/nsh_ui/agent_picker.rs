@@ -66,14 +66,14 @@ static MOUNTS: MountRegistry<AgentPickerMount> = MountRegistry::new();
 
 mod view {
     use futures::channel::mpsc::UnboundedSender;
-    use nsh_base::theme as active_theme;
+    use nsh_base::{CommandEntry, CommandItem as BaseCommandItem, command, theme as active_theme};
     use nsh_core::prelude::*;
 
     use super::{
         AgentPickerAnchor, AgentPickerItem, AgentPickerOutcome, MOUNTS, RecentSessionItem,
     };
     use crate::nsh_ui::assets::icon_svg;
-    use crate::nsh_ui::components::{ControlTone, kumu_agent_logo, kumu_list_button, meta_text};
+    use crate::nsh_ui::components::{kumu_agent_logo, meta_text};
     use crate::nsh_ui::theme::text_xs_size;
     use crate::ui::titlebar::TITLE_BAR_HEIGHT;
 
@@ -92,19 +92,14 @@ mod view {
         }
     }
 
-    fn render_row(
-        item: &AgentPickerItem,
-        tx: &Option<UnboundedSender<AgentPickerOutcome>>,
-    ) -> AnyElement {
-        let id = item.id.clone();
-        let tx_row = tx.clone();
-        let label = format!("新建 {} 窗格", item.name);
-        kumu_list_button(label, false, ControlTone::Default)
-            .flex_shrink_0()
+    fn agent_row(item: &AgentPickerItem) -> AnyElement {
+        view()
+            .flex_row()
+            .w_full()
             .h(px(30.0))
             .px_2()
             .gap_2()
-            .on_press(move || send(&tx_row, AgentPickerOutcome::Selected(id.clone())))
+            .items_center()
             .child(kumu_agent_logo(&item.id, item.logo))
             .child(
                 text(item.name.clone())
@@ -118,31 +113,15 @@ mod view {
             .into_element()
     }
 
-    fn render_recent_row(
-        item: &RecentSessionItem,
-        tx: &Option<UnboundedSender<AgentPickerOutcome>>,
-    ) -> AnyElement {
-        let agent = item.agent_id.clone();
-        let session_id = item.session_id.clone();
-        let cwd = item.cwd.clone();
-        let tx_row = tx.clone();
-        let label = format!("恢复会话：{}", item.title);
-        kumu_list_button(label, false, ControlTone::Default)
-            .flex_shrink_0()
+    fn recent_row(item: &RecentSessionItem) -> AnyElement {
+        view()
+            .flex_row()
+            .w_full()
             .min_h(px(38.0))
             .px_2()
             .py_1()
             .gap_2()
-            .on_press(move || {
-                send(
-                    &tx_row,
-                    AgentPickerOutcome::Resume {
-                        agent: agent.clone(),
-                        session_id: session_id.clone(),
-                        cwd: cwd.clone(),
-                    },
-                );
-            })
+            .items_center()
             .child(kumu_agent_logo(&item.agent_id, item.logo))
             .child(
                 view()
@@ -171,14 +150,6 @@ mod view {
             None => (AgentPickerAnchor::default(), Vec::new(), Vec::new(), None),
         };
 
-        let tx_backdrop = tx.clone();
-        let tx_escape = tx.clone();
-        let on_key = move |ev: &nsh_core::KeyEvent| {
-            if ev.key == "Escape" {
-                send(&tx_escape, AgentPickerOutcome::Dismissed);
-            }
-        };
-
         let card_width = if recent.is_empty() {
             CARD_WIDTH
         } else {
@@ -190,8 +161,65 @@ mod view {
         let left = (anchor.x - card_width + 20.0).max(CARD_MARGIN);
         let top = anchor.y + TITLE_BAR_HEIGHT + 12.0;
 
-        let mut rows: Vec<AnyElement> = if items.is_empty() {
-            vec![
+        // The overlay sits above a live terminal for the pointer; the
+        // command's auto-focused search field gives the keys to the list.
+        let agents_list = items.clone();
+        let recents_list = recent.clone();
+        let picker_items = move || {
+            let mut out = Vec::<BaseCommandItem>::new();
+            for (index, item) in agents_list.iter().enumerate() {
+                out.push(BaseCommandItem::new(
+                    format!("a:{index}"),
+                    item.name.clone(),
+                ));
+            }
+            for (index, item) in recents_list.iter().enumerate() {
+                out.push(
+                    BaseCommandItem::new(format!("r:{index}"), item.title.clone())
+                        .group("最近关闭")
+                        .keywords([item.subtitle.clone(), item.agent_name.clone()]),
+                );
+            }
+            out
+        };
+
+        let agents_rows = items.clone();
+        let recents_rows = recent.clone();
+        let render_item = move |entry: &CommandEntry| {
+            if let Some(index) = entry.id.strip_prefix("a:")
+                && let Ok(index) = index.parse::<usize>()
+                && let Some(item) = agents_rows.get(index)
+            {
+                return agent_row(item);
+            }
+            if let Some(index) = entry.id.strip_prefix("r:")
+                && let Ok(index) = index.parse::<usize>()
+                && let Some(item) = recents_rows.get(index)
+            {
+                return recent_row(item);
+            }
+            view().into_element()
+        };
+
+        let agents_select = items.clone();
+        let recents_select = recent.clone();
+        let no_agents = items.is_empty();
+        let tx_select = tx.clone();
+        let tx_cancel = tx.clone();
+        let picker = command()
+            .items(picker_items)
+            .auto_focus(true)
+            .placeholder("搜索 Agent 或最近会话…")
+            .accessibility_label("选择 Agent")
+            .search_bar_class("flex-row items-center gap-2 px-2 py-1.5 border-b border-border")
+            .search_class(
+                "flex-1 min-w-0 text-sm text-foreground placeholder:text-muted-foreground",
+            )
+            .list_class("max-h-[320px]")
+            .item_class("flex-row items-center rounded-md focus:bg-accent hover:bg-accent/60")
+            .separator_class("h-px bg-border my-1")
+            .render_item(render_item)
+            .empty(
                 view()
                     .flex_row()
                     .w_full()
@@ -199,47 +227,44 @@ mod view {
                     .px_2()
                     .gap_2()
                     .items_center()
-                    .rounded(move || active_theme().radius)
                     .child(
                         icon_svg("icons/bot.svg", 14.0)
                             .text_color(move || active_theme().muted_foreground),
                     )
                     .child(
-                        text("未安装 Agent")
-                            .text_size(text_xs_size)
-                            .text_color(move || active_theme().muted_foreground),
-                    )
-                    .into_element(),
-            ]
-        } else {
-            items.iter().map(|item| render_row(item, &tx)).collect()
-        };
-
-        if !recent.is_empty() {
-            rows.push(
-                view()
-                    .w_full()
-                    .h(px(1.0))
-                    .my_1()
-                    .bg(move || active_theme().border)
-                    .into_element(),
-            );
-            rows.push(
-                view()
-                    .px_2()
-                    .py_0p5()
-                    .child(
-                        text("最近关闭")
-                            .text_size(text_xs_size)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || active_theme().muted_foreground),
-                    )
-                    .into_element(),
-            );
-            for item in &recent {
-                rows.push(render_recent_row(item, &tx));
-            }
-        }
+                        text(if no_agents {
+                            "未安装 Agent"
+                        } else {
+                            "没有匹配的 Agent"
+                        })
+                        .text_size(text_xs_size)
+                        .text_color(move || active_theme().muted_foreground),
+                    ),
+            )
+            .on_select(move |id: &SharedString| {
+                if let Some(index) = id.strip_prefix("a:")
+                    && let Ok(index) = index.parse::<usize>()
+                    && let Some(item) = agents_select.get(index)
+                {
+                    send(&tx_select, AgentPickerOutcome::Selected(item.id.clone()));
+                    return;
+                }
+                if let Some(index) = id.strip_prefix("r:")
+                    && let Ok(index) = index.parse::<usize>()
+                    && let Some(item) = recents_select.get(index)
+                {
+                    send(
+                        &tx_select,
+                        AgentPickerOutcome::Resume {
+                            agent: item.agent_id.clone(),
+                            session_id: item.session_id.clone(),
+                            cwd: item.cwd.clone(),
+                        },
+                    );
+                }
+            })
+            .on_cancel(move || send(&tx_cancel, AgentPickerOutcome::Dismissed))
+            .w_full();
 
         let card = view()
             .absolute()
@@ -255,13 +280,12 @@ mod view {
             .border_color(move || active_theme().border)
             .shadow_lg()
             .overflow_hidden()
-            .children(rows);
+            .child(picker);
 
+        let tx_backdrop = tx;
         view()
             .relative()
             .size_full()
-            .focusable(true)
-            .on_key_down(on_key)
             .font_family(move || {
                 active_theme()
                     .font_sans
@@ -386,6 +410,45 @@ mod tests {
         assert_eq!(
             rx.try_recv().ok(),
             Some(AgentPickerOutcome::Selected("codex".into()))
+        );
+    }
+
+    #[test]
+    fn moving_the_keyboard_and_pressing_return_picks_an_agent() {
+        let (tx, mut rx) = unbounded::<AgentPickerOutcome>();
+        let mount_id = MOUNTS.register(AgentPickerMount {
+            anchor: AgentPickerAnchor::default(),
+            items: vec![
+                AgentPickerItem {
+                    id: "codex".into(),
+                    name: "Codex".into(),
+                    logo: Some("codex.svg"),
+                },
+                AgentPickerItem {
+                    id: "claude".into(),
+                    name: "Claude".into(),
+                    logo: Some("claude.png"),
+                },
+            ],
+            recent_sessions: Vec::new(),
+            outcome_tx: tx,
+        });
+        let root = nsh_core::element::Root::new::<view::AgentPickerRoot>(move || {
+            view::AgentPickerRootProps {
+                mount_id: mount_id.into(),
+            }
+        });
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(root)).expect("start picker NSH");
+        app.wait_for("Codex").expect("agent renders");
+        app.idle(std::time::Duration::from_millis(50))
+            .expect("let the search field take focus");
+        app.press_key("down").expect("move the highlight down");
+        app.press_key("enter")
+            .expect("choose the highlighted agent");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(AgentPickerOutcome::Selected("claude".into()))
         );
     }
 }

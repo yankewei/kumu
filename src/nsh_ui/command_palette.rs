@@ -194,19 +194,17 @@ mod view {
     use std::rc::Rc;
 
     use futures::channel::mpsc::UnboundedSender;
-    use nsh_base::{input, theme as active_theme};
-    use nsh_core::element::{AccessibilityRole, scroll};
+    use nsh_base::{
+        CommandEntry, CommandGroup, CommandItem as BaseCommandItem, command, theme as active_theme,
+    };
     use nsh_core::prelude::*;
 
-    use super::{
-        MOUNTS, PaletteIcon, PaletteItem, PaletteOutcome, PaletteSection, PaletteTarget,
-        filter_items,
-    };
+    use super::{MOUNTS, PaletteIcon, PaletteItem, PaletteOutcome, filter_items};
     use crate::agent::AgentState;
     use crate::nsh_ui::assets::{agent_logo, icon_svg};
     use crate::nsh_ui::components::meta_text;
     use crate::nsh_ui::theme::{
-        TOKEN_LINK, TOKEN_SUCCESS, TOKEN_WARNING, kumu_color, text_sm_size, text_xs_size,
+        TOKEN_LINK, TOKEN_SUCCESS, TOKEN_WARNING, kumu_color, text_xs_size,
     };
 
     #[derive(Clone, Debug, PartialEq, Props)]
@@ -288,7 +286,6 @@ mod view {
         };
 
         let query = signal(String::new());
-        let selected_pos = signal(0usize);
         let dispatched = stored(false);
 
         let emit_once = move |tx: &Option<UnboundedSender<PaletteOutcome>>,
@@ -306,179 +303,133 @@ mod view {
             }
         };
 
-        let items_enter = items.clone();
-        let tx_enter = tx.clone();
-        let submit_selected = Rc::new(move || {
-            let indices = filter_items(&items_enter, &query.get_untracked());
-            let pos = selected_pos.get_untracked();
-            if let Some(&idx) = indices.get(pos)
-                && let Some(item) = items_enter.get(idx)
-            {
-                emit_once(&tx_enter, PaletteOutcome::Selected(item.target.clone()));
-            }
-        });
-
-        let items_key = items.clone();
-        let tx_key = tx.clone();
-        let submit_key = submit_selected.clone();
-        let on_root_key = move |ev: &nsh_core::KeyEvent| {
-            if ev.key == "Escape" || (ev.modifiers.cmd && ev.key.eq_ignore_ascii_case("k")) {
-                emit_once(&tx_key, PaletteOutcome::Dismissed);
-                return;
-            }
-            let len = filter_items(&items_key, &query.get_untracked()).len();
-            if len == 0 {
-                return;
-            }
-            if ev.key == "ArrowDown" || (ev.modifiers.ctrl && ev.key.eq_ignore_ascii_case("n")) {
-                selected_pos.update(|pos| *pos = (*pos + 1) % len);
-            } else if ev.key == "ArrowUp" || (ev.modifiers.ctrl && ev.key.eq_ignore_ascii_case("p"))
-            {
-                selected_pos.update(|pos| *pos = (*pos + len - 1) % len);
-            } else if ev.key == "Enter" {
-                submit_key();
-            }
+        // The native Command filters natively, but Kumu keeps its own
+        // multi-term scoring: order the items here and turn filtering off.
+        let items_order = items.clone();
+        let command_items = move || {
+            let current_query = query.get();
+            let show_sections = current_query.trim().is_empty();
+            filter_items(&items_order, &current_query)
+                .into_iter()
+                .filter_map(|idx| {
+                    let item = items_order.get(idx)?;
+                    let mut command = BaseCommandItem::new(idx.to_string(), item.title.clone());
+                    if show_sections {
+                        command = command.group(item.section.label());
+                    }
+                    Some(command)
+                })
+                .collect::<Vec<_>>()
         };
 
-        let items_list = items.clone();
-        let tx_list = tx.clone();
-        let results_list = dynamic(move || {
-            let current_query = query.get();
-            let indices = filter_items(&items_list, &current_query);
-            let show_sections = current_query.trim().is_empty();
-            if indices.is_empty() {
-                return view()
-                    .w_full()
-                    .py_8()
-                    .items_center()
-                    .justify_center()
-                    .child(meta_text("没有匹配的结果"))
-                    .into_element();
+        let items_rows = items.clone();
+        let render_item = move |entry: &CommandEntry| {
+            let Some(item) = entry
+                .id
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| items_rows.get(index))
+            else {
+                return view().into_element();
+            };
+
+            let title = item.title.clone();
+            let subtitle = item.subtitle.clone();
+            let icon = item.icon;
+            let agent_state = item.agent_state;
+            let badge = item.badge.clone();
+            let shortcut = item.shortcut;
+
+            let mut row = view()
+                .flex_row()
+                .w_full()
+                .h(px(34.0))
+                .px_2p5()
+                .gap_2()
+                .items_center()
+                .child(render_item_icon(icon))
+                .child(
+                    text(title)
+                        .flex_shrink_0()
+                        .max_w(px(240.0))
+                        .min_w_0()
+                        .app_class("truncate")
+                        .text_size(text_xs_size)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || active_theme().foreground),
+                );
+
+            if let Some(sub) = subtitle {
+                row = row.child(
+                    text(sub)
+                        .flex_1()
+                        .min_w_0()
+                        .app_class("truncate")
+                        .text_size(text_xs_size)
+                        .text_color(move || active_theme().muted_foreground),
+                );
+            } else {
+                row = row.child(view().flex_1());
             }
 
-            let mut col = view().flex_col().w_full().p_1p5().gap_0p5();
-            let mut last_section: Option<PaletteSection> = None;
-
-            for (row_pos, idx) in indices.into_iter().enumerate() {
-                let item = &items_list[idx];
-                if show_sections && last_section != Some(item.section) {
-                    last_section = Some(item.section);
-                    let mut header = view().w_full().px_2().pb_0p5();
-                    if row_pos > 0 {
-                        header = header.pt_2();
-                    } else {
-                        header = header.pt_0p5();
-                    }
-                    col = col.child(
-                        header.child(
-                            text(item.section.label())
+            if let Some(state) = agent_state {
+                row = row.child(render_state_pill(state));
+            }
+            if let Some(badge) = badge {
+                row = row.child(
+                    view()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(move || active_theme().radius)
+                        .bg(move || active_theme().muted)
+                        .child(
+                            text(badge)
                                 .text_size(text_xs_size)
-                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || active_theme().muted_foreground),
                         ),
-                    );
-                }
-
-                let target: PaletteTarget = item.target.clone();
-                let tx_row = tx_list.clone();
-                let title = item.title.clone();
-                let subtitle = item.subtitle.clone();
-                let icon = item.icon;
-                let agent_state = item.agent_state;
-                let badge = item.badge.clone();
-                let shortcut = item.shortcut;
-
-                let mut row = view()
-                    .role(AccessibilityRole::Button)
-                    .label(title.clone())
-                    .flex_row()
-                    .w_full()
-                    .h(px(34.0))
-                    .px_2p5()
-                    .gap_2()
-                    .items_center()
-                    .rounded(move || active_theme().radius)
-                    .app_class("cursor-pointer")
-                    .bg(move || {
-                        if selected_pos.get() == row_pos {
-                            active_theme().accent
-                        } else {
-                            AdaptiveColor::TRANSPARENT
-                        }
-                    })
-                    .hover(|s| s.bg(move || active_theme().accent.opacity(0.6)))
-                    .on_press(move || {
-                        emit_once(&tx_row, PaletteOutcome::Selected(target.clone()));
-                    })
-                    .child(render_item_icon(icon))
-                    .child(
-                        text(title)
-                            .flex_shrink_0()
-                            .max_w(px(240.0))
-                            .min_w_0()
-                            .app_class("truncate")
-                            .text_size(text_xs_size)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || active_theme().foreground),
-                    );
-
-                if let Some(sub) = subtitle {
-                    row = row.child(
-                        text(sub)
-                            .flex_1()
-                            .min_w_0()
-                            .app_class("truncate")
-                            .text_size(text_xs_size)
-                            .text_color(move || active_theme().muted_foreground),
-                    );
-                } else {
-                    row = row.child(view().flex_1());
-                }
-
-                if let Some(state) = agent_state {
-                    row = row.child(render_state_pill(state));
-                }
-                if let Some(badge) = badge {
-                    row = row.child(
-                        view()
-                            .flex_shrink_0()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(move || active_theme().radius)
-                            .bg(move || active_theme().muted)
-                            .child(
-                                text(badge)
-                                    .text_size(text_xs_size)
-                                    .text_color(move || active_theme().muted_foreground),
-                            ),
-                    );
-                }
-                if let Some(shortcut) = shortcut {
-                    row = row.child(
-                        view()
-                            .flex_shrink_0()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(move || active_theme().radius)
-                            .border_1()
-                            .border_color(move || active_theme().border)
-                            .bg(move || active_theme().background)
-                            .child(
-                                text(shortcut)
-                                    .text_size(text_xs_size)
-                                    .text_color(move || active_theme().muted_foreground),
-                            ),
-                    );
-                }
-
-                col = col.child(row);
+                );
+            }
+            if let Some(shortcut) = shortcut {
+                row = row.child(
+                    view()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(move || active_theme().radius)
+                        .border_1()
+                        .border_color(move || active_theme().border)
+                        .bg(move || active_theme().background)
+                        .child(
+                            text(shortcut)
+                                .text_size(text_xs_size)
+                                .text_color(move || active_theme().muted_foreground),
+                        ),
+                );
             }
 
-            col.into_element()
-        });
+            row.into_element()
+        };
 
-        let submit_input = submit_selected.clone();
+        let render_group = move |group: &CommandGroup| {
+            view()
+                .w_full()
+                .px_2()
+                .pb_0p5()
+                .pt_2()
+                .child(
+                    text(group.heading.clone())
+                        .text_size(text_xs_size)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || active_theme().muted_foreground),
+                )
+                .into_element()
+        };
+
+        let items_select = items.clone();
+        let tx_select = tx.clone();
         let tx_backdrop = tx.clone();
+        let tx_cancel = tx.clone();
 
         let card = view()
             .flex_col()
@@ -491,36 +442,30 @@ mod view {
             .shadow_lg()
             .overflow_hidden()
             .child(
-                view()
-                    .flex_row()
-                    .w_full()
-                    .px_3()
-                    .py_2p5()
-                    .gap_2()
-                    .items_center()
-                    .border_b_1()
-                    .border_b_color(move || active_theme().border)
-                    .child(
+                command()
+                    .items(command_items)
+                    .query(move || Some(SharedString::from(query.get())))
+                    .filterable(false)
+                    .auto_focus(true)
+                    .placeholder("搜索 Agent、项目、页签或快捷操作…")
+                    .accessibility_label("命令面板")
+                    .search_bar_class(
+                        "flex-row items-center w-full gap-2 px-3 py-2.5 border-b border-border",
+                    )
+                    .search_class(
+                        "flex-1 min-w-0 text-sm text-foreground placeholder:text-muted-foreground",
+                    )
+                    .list_class("max-h-[380px]")
+                    .item_class(
+                        "flex-row items-center rounded-md focus:bg-accent hover:bg-accent/60",
+                    )
+                    .render_item(render_item)
+                    .render_group(render_group)
+                    .search_prefix(
                         icon_svg("icons/search.svg", 14.0)
                             .text_color(move || active_theme().muted_foreground),
                     )
-                    .child(
-                        input()
-                            .placeholder("搜索 Agent、项目、页签或快捷操作…")
-                            .placeholder_color(move || active_theme().muted_foreground.light)
-                            .auto_focus(true)
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(text_sm_size)
-                            .text_color(move || active_theme().foreground)
-                            .value(move || query.get())
-                            .on_change(move |v: &str| {
-                                query.set(v.to_owned());
-                                selected_pos.set(0);
-                            })
-                            .on_submit(move |_: &str| submit_input()),
-                    )
-                    .child(
+                    .search_suffix(
                         view()
                             .flex_shrink_0()
                             .px_1p5()
@@ -532,24 +477,53 @@ mod view {
                                     .text_size(text_xs_size)
                                     .text_color(move || active_theme().muted_foreground),
                             ),
-                    ),
-            )
-            .child(scroll().w_full().max_h(px(380.0)).child(results_list))
-            .child(
-                view()
-                    .flex_row()
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .gap_3()
-                    .items_center()
-                    .border_t_1()
-                    .border_t_color(move || active_theme().border)
-                    .bg(move || active_theme().muted.opacity(0.35))
-                    .child(meta_text("↑↓ 选择"))
-                    .child(meta_text("↩ 执行"))
-                    .child(meta_text("Esc 关闭")),
+                    )
+                    .empty(
+                        view()
+                            .w_full()
+                            .py_8()
+                            .items_center()
+                            .justify_center()
+                            .child(meta_text("没有匹配的结果")),
+                    )
+                    .footer(
+                        view()
+                            .flex_row()
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .gap_3()
+                            .items_center()
+                            .border_t_1()
+                            .border_t_color(move || active_theme().border)
+                            .bg(move || active_theme().muted.opacity(0.35))
+                            .child(meta_text("↑↓ 选择"))
+                            .child(meta_text("↩ 执行"))
+                            .child(meta_text("Esc 清空/关闭")),
+                    )
+                    .on_query_change(move |next: &SharedString| {
+                        query.set(next.to_string());
+                    })
+                    .on_select(move |id: &SharedString| {
+                        let Some(item) = id
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|index| items_select.get(index))
+                        else {
+                            return;
+                        };
+                        emit_once(&tx_select, PaletteOutcome::Selected(item.target.clone()));
+                    })
+                    .on_cancel(move || emit_once(&tx_cancel, PaletteOutcome::Dismissed))
+                    .w_full(),
             );
+
+        let tx_key = tx.clone();
+        let on_root_key = move |ev: &nsh_core::KeyEvent| {
+            if ev.key == "Escape" || (ev.modifiers.cmd && ev.key.eq_ignore_ascii_case("k")) {
+                emit_once(&tx_key, PaletteOutcome::Dismissed);
+            }
+        };
 
         view()
             .relative()
@@ -723,6 +697,34 @@ mod tests {
         assert_eq!(
             rx.try_recv().ok(),
             Some(PaletteOutcome::Selected(PaletteTarget::OpenSettings))
+        );
+    }
+
+    #[test]
+    fn command_palette_keyboard_moves_and_chooses_without_native_filtering() {
+        let (tx, mut rx) = unbounded::<PaletteOutcome>();
+        let mount_id = MOUNTS.register(PaletteMount {
+            items: sample_items(),
+            outcome_tx: tx,
+        });
+        let root =
+            nsh_core::element::Root::new::<view::PaletteRoot>(move || view::PaletteRootProps {
+                mount_id: mount_id.into(),
+            });
+        let mut app =
+            nsh_testing::Headless::start(EngineConfig::new(root)).expect("start palette NSH");
+        app.set_viewport(nsh_core::Size::new(
+            nsh_core::Points(1200.0),
+            nsh_core::Points(800.0),
+        ))
+        .expect("set viewport");
+        app.wait_for("修复测试").expect("agent row renders");
+
+        app.press_key("down").expect("move the highlight down");
+        app.press_key("enter").expect("choose the highlighted row");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(PaletteOutcome::Selected(PaletteTarget::SelectProject(1)))
         );
     }
 }

@@ -323,11 +323,8 @@ impl TerminalView {
         self.painted.borrow_mut().rows.clear();
     }
 
-    /// Focus this pane's terminal. Also takes the keyboard back from a native
-    /// child view (an artifact preview's web view) that kept AppKit's first
-    /// responder after it was torn down.
+    /// Focus this pane's terminal.
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
-        crate::ui::native_focus::restore_first_responder(window);
         self.focus.focus(window, cx);
     }
 
