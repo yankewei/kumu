@@ -35,6 +35,15 @@ impl KumuApp {
         })
         .detach();
         self.control = crate::control::start(tx);
+        if self.control.is_none() {
+            // The window still works; only agents lose pane control, and
+            // nothing else would say so until one of them tried.
+            self.toast_overlay
+                .push(crate::nsh_ui::toast::ToastItem::error(
+                    "control-socket",
+                    "控制通道未启动：Agent 无法读取或操作窗格。详情见 ~/Library/Logs/Kumu/kumu.log。",
+                ));
+        }
     }
 
     fn handle_control_command(

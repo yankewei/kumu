@@ -11,13 +11,14 @@ Read [`features/README.md`](features/README.md) before driving the app, then fol
 
 ## Isolation
 
-Two Kumu instances can run side by side as long as each instance gets its own `HOME` and `KUMU_CONTROL_SOCKET`:
+Two Kumu instances can run side by side because isolation is per `HOME`, not per socket:
 
 - `db_path()` reads `$HOME/.kumu/kumu.db`.
-- `socket_path()` reads `$KUMU_CONTROL_SOCKET` (defaulting to `$HOME/.kumu/control.sock`).
-- When verification runs from inside a Kumu terminal pane, `kumu-verify.sh` unsets `KUMU_APP_PID`, `KUMU_PANE`, `KUMU_TERMINAL`, `KUMU_TTY`, and `KUMU_SESSION_TOKEN` so CLI calls target the isolated instance rather than rejecting its PID as belonging to another Kumu.
+- Each app binds `$HOME/.kumu/run/<pid>.sock` and hands that path to its panes as `KUMU_CONTROL_SOCKET`. There is no shared default address, so two instances never contend.
+- `KUMU_APP_SOCKET` overrides the app's bind path for tests; Kumu itself only reads it, never exports it.
+- When verification runs from inside a Kumu terminal pane, `kumu-verify.sh` unsets `KUMU_APP_PID`, `KUMU_PANE`, `KUMU_TERMINAL`, `KUMU_TTY`, and `KUMU_SESSION_TOKEN` so CLI calls target the isolated instance rather than failing on a stale pane identity.
 
-Never drive the user's live `~/.kumu/control.sock` or `~/.kumu/kumu.db`. Always use the helper script below, which creates a disposable `HOME` under `/tmp/kumu-verify-<run-id>` and writes evidence to a separate directory that survives cleanup.
+Never drive the user's live `~/.kumu/run/*.sock` or `~/.kumu/kumu.db`. Always use the helper script below, which creates a disposable `HOME` under `/tmp/kumu-verify-<run-id>` and writes evidence to a separate directory that survives cleanup.
 
 ## Launch
 
@@ -37,7 +38,7 @@ eval "$(.agents/skills/verify-kumu/scripts/kumu-verify.sh launch)"
 `launch` does:
 1. Creates `/tmp/kumu-verify-$RUN_ID/home` (empty `HOME`, so SQLite migrates from scratch and seeds the first-run project) and `/tmp/kumu-verify-$RUN_ID/project` (a disposable git repo for artifact/pane tests).
 2. Creates an evidence directory at `/tmp/kumu-verify-evidence-$RUN_ID` (outside the disposable instance dir so `cleanup` never deletes proof artifacts).
-3. Starts `./target/debug/kumu` with `HOME=$KUMU_VERIFY_HOME` and `KUMU_CONTROL_SOCKET=$KUMU_VERIFY_SOCKET`, recording its PID in `$KUMU_VERIFY_ROOT/kumu.pid`, stdout in `$KUMU_VERIFY_ROOT/kumu.stdout.log`, and stderr in `$KUMU_VERIFY_ROOT/kumu.stderr.log`.
+3. Starts `./target/debug/kumu` with an empty `HOME=$KUMU_VERIFY_HOME`, records its PID in `$KUMU_VERIFY_ROOT/kumu.pid`, then derives `KUMU_VERIFY_SOCKET=$KUMU_VERIFY_HOME/.kumu/run/<pid>.sock` (stdout/stderr go to `$KUMU_VERIFY_ROOT/kumu.*.log`).
 4. Polls until `$KUMU_VERIFY_SOCKET` accepts a `kumu panes --json` request returning a non-empty JSON array (usable state, not just process alive).
 5. Prints shell `export` lines for `KUMU_VERIFY_RUN_ID`, `KUMU_VERIFY_ROOT`, `KUMU_VERIFY_HOME`, `KUMU_VERIFY_SOCKET`, `KUMU_VERIFY_PROJECT`, `KUMU_VERIFY_EVIDENCE`, `KUMU_VERIFY_PID`, and `KUMU_VERIFY_BIN`.
 
@@ -55,7 +56,7 @@ Run this read-only check first before driving or whenever anything looks off:
 - `$KUMU_VERIFY_PID` is alive and its binary matches `$KUMU_VERIFY_BIN`.
 - `$KUMU_VERIFY_SOCKET` exists as a socket and responds to `kumu panes --json` with valid JSON.
 - `$KUMU_VERIFY_HOME/.kumu/kumu.db` exists and has `PRAGMA user_version` > 0.
-- Refuses to proceed if `KUMU_VERIFY_SOCKET` points at the user's real `~/.kumu/control.sock`.
+- Refuses to proceed if `KUMU_VERIFY_SOCKET` points at the user's real `~/.kumu/run/*.sock`.
 
 ## Drive
 

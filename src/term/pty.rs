@@ -80,9 +80,18 @@ pub fn open(
     } else {
         cmd.env_remove("KUMU_APP_BINARY");
     }
-    // Which Kumu started this pane. Another instance can serve the same socket
-    // path, so a client asks for the app it actually belongs to.
+    // Which Kumu started this pane. The address below already names the
+    // instance; this pid is the cheap consistency check a client makes before
+    // trusting a reply.
     cmd.env(crate::control::PID_ENV, std::process::id().to_string());
+    // Where that instance listens. Only panes receive it, so a command outside
+    // Kumu has no address to fall back to.
+    let socket = crate::control::app_socket_path();
+    if socket.as_os_str().is_empty() {
+        cmd.env_remove(crate::control::SOCKET_ENV);
+    } else {
+        cmd.env(crate::control::SOCKET_ENV, socket);
+    }
     // Agent hooks run without a controlling terminal (Claude/Codex detach
     // them), so they cannot rely on `/dev/tty`. The slave's device path is the
     // channel back to this terminal's VT.

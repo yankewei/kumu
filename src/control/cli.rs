@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::cli_pane::{pane_cli, panes_cli};
 use super::protocol::{MAX_WAIT_TIMEOUT_SECS, PaneTarget, Request, RequestLine};
-use super::{MAX_RESPONSE_BYTES, PID_ENV, REPLY_TIMEOUT, socket_path};
+use super::{MAX_RESPONSE_BYTES, PID_ENV, REPLY_TIMEOUT, pane_socket_path};
 
 /// The command line a pane's agent runs:
 ///
@@ -122,10 +122,16 @@ pub(super) fn flags(args: &[String]) -> Result<(bool, Vec<String>), i32> {
     Ok((json, rest))
 }
 
-/// Send one request and unwrap the reply envelope. Everything the caller gets
-/// back is already checked for `ok` and for belonging to this pane's Kumu.
+/// Send one request to the instance that owns this pane and unwrap the reply
+/// envelope. Everything the caller gets back is already checked for `ok` and
+/// for belonging to this pane's Kumu.
+///
+/// There is no default address: a process that Kumu did not spawn has no
+/// instance to talk to, and guessing one is how a command lands in the wrong
+/// window.
 pub(super) fn call(request: &Request) -> Result<Value, String> {
-    call_at_instance(&socket_path(), request, caller_instance())
+    let path = pane_socket_path()?;
+    call_at_instance(&path, request, caller_instance())
 }
 
 /// The pid of the Kumu this pane belongs to, exported as [`PID_ENV`]. A reply
@@ -141,11 +147,12 @@ pub(super) fn call_at_instance(
     request: &Request,
     instance: Option<u32>,
 ) -> Result<Value, String> {
-    let mut stream = UnixStream::connect(path).map_err(|error| {
-        format!(
-            "cannot reach kumu at {}: {error}\nrun this inside a Kumu pane, with Kumu open",
+    let mut stream = UnixStream::connect(path).map_err(|error| match instance {
+        Some(pid) => format!(
+            "the Kumu that started this pane (pid {pid}) is no longer running: cannot reach {}: {error}\nreopen the pane, or the window",
             path.display()
-        )
+        ),
+        None => format!("cannot reach kumu at {}: {error}", path.display()),
     })?;
     let body = serde_json::to_string(&RequestLine {
         pid: instance,
@@ -179,14 +186,16 @@ pub(super) fn call_at_instance(
     if let Some(expected) = instance
         && reply["pid"].as_u64() != Some(u64::from(expected))
     {
-        // Another Kumu answered: its pane ids mean nothing here, so a read or
-        // a send would act on the wrong window.
+        // The address names one instance, so this is a bug rather than a user
+        // mixing two windows. Refuse anyway: its pane ids mean nothing here.
         let served_by = reply["pid"]
             .as_u64()
             .map_or_else(|| "another process".to_string(), |pid| format!("pid {pid}"));
         return Err(format!(
-            "the control socket at {} belongs to another Kumu ({served_by}); this pane belongs to pid {expected}",
-            path.display()
+            "the socket at {} is served by {served_by}, but {PID_ENV} says pid {expected}.\n\
+             If you pointed {socket} at this instance on purpose, unset {PID_ENV}; otherwise this is a bug — please report it",
+            path.display(),
+            socket = super::SOCKET_ENV,
         ));
     }
     if reply["ok"].as_bool() != Some(true) {

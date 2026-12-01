@@ -1449,6 +1449,32 @@ mod tests {
         assert!(text.contains("hello-from-pty"), "grid was:\n{text}");
     }
 
+    /// The address a pane talks to comes from the app that spawned it, not
+    /// from a global default. A pane that cannot name its instance is exactly
+    /// the bug behind #64.
+    #[test]
+    fn a_pane_is_told_which_control_socket_its_app_serves() {
+        let expected = crate::control::app_socket_path();
+        assert!(
+            !expected.as_os_str().is_empty(),
+            "the test needs HOME so the app has an address"
+        );
+        let (term, _wake) = Term::launch(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf 'SOCK=%s\\n' \"$KUMU_CONTROL_SOCKET\"".into(),
+            ],
+            std::env::temp_dir(),
+            TermColors::default(),
+        );
+        let text = wait_text(&term, "SOCK=");
+        assert!(
+            text.contains(&format!("SOCK={}", expected.display())),
+            "grid was:\n{text}"
+        );
+    }
+
     #[test]
     fn a_resize_is_what_the_process_measures() {
         let (term, _wake) = Term::launch(

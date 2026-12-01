@@ -28,6 +28,7 @@
 
 mod agent;
 mod app;
+mod app_instance;
 mod artifacts;
 mod assets;
 mod control;
@@ -52,6 +53,18 @@ gpui::actions!(kumu, [OpenSettings, InstallCli, Quit]);
 fn main() {
     if let Some(code) = agent::integration::run_cli().or_else(control::run_cli) {
         std::process::exit(code);
+    }
+    // A second launch — from the CLI symlink, `open -n`, or a bundle that
+    // Launch Services does not dedupe — raises the window that is already open
+    // instead of adding another Kumu. See `app_instance` for the policy.
+    if let Some(pid) = app_instance::already_running() {
+        if app_instance::activate(pid) {
+            eprintln!("kumu: Kumu is already running (pid {pid}); brought it to the front");
+            return;
+        }
+        // Its window may be gone while the process stays alive; exiting here
+        // would leave the user with nothing to click.
+        eprintln!("kumu: Kumu is running (pid {pid}) but did not come forward; starting a window");
     }
     // Enrich this process's PATH once when launched from Finder/Dock (launchd)
     // before any threads start, so child processes like `git` (and its LFS

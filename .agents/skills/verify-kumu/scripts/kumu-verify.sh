@@ -19,14 +19,14 @@ cmd_launch() {
   local tmp_base="${TMPDIR:-/tmp}"
   tmp_base="${tmp_base%/}"
   # macOS Unix domain sockets have a 104-byte sun_path limit; fall back to /tmp
-  # when TMPDIR (e.g. /var/folders/...) would make control.sock exceed it.
-  if (( ${#tmp_base} + ${#run_id} + 35 >= 100 )); then
+  # when TMPDIR (e.g. /var/folders/...) would make home/.kumu/run/<pid>.sock
+  # exceed it.
+  if (( ${#tmp_base} + ${#run_id} + 50 >= 100 )); then
     tmp_base="/tmp"
   fi
   local root="$tmp_base/kumu-verify-$run_id"
   local home_dir="$root/home"
   local project_dir="$root/project"
-  local socket_path="$home_dir/.kumu/control.sock"
   local evidence_dir="$tmp_base/kumu-verify-evidence-$run_id"
 
   mkdir -p "$home_dir/.kumu" "$project_dir" "$evidence_dir"
@@ -41,12 +41,15 @@ cmd_launch() {
   git -C "$project_dir" commit -q -m "init"
 
   # Launch Kumu completely isolated from the user's real ~/.kumu and any outer Kumu pane env.
+  # The app binds ~/.kumu/run/<pid>.sock under the isolated HOME; isolate the
+  # binary, not the address, so the run exercises the path users get.
   env -u KUMU_APP_PID -u KUMU_PANE -u KUMU_TERMINAL -u KUMU_TTY -u KUMU_SESSION_TOKEN \
+    -u KUMU_CONTROL_SOCKET -u KUMU_APP_SOCKET \
     HOME="$home_dir" \
-    KUMU_CONTROL_SOCKET="$socket_path" \
     "$bin" >"$root/kumu.stdout.log" 2>"$root/kumu.stderr.log" &
   local pid=$!
   echo "$pid" > "$root/kumu.pid"
+  local socket_path="$home_dir/.kumu/run/$pid.sock"
 
   # Wait until the control socket responds with at least one initialized pane.
   local ready=0
@@ -101,7 +104,7 @@ cmd_doctor() {
   if [[ -z "$real_home" ]]; then
     real_home="$(eval echo "~$(id -un)" 2>/dev/null || true)"
   fi
-  if [[ -n "$real_home" && "$KUMU_VERIFY_SOCKET" == "$real_home/.kumu/control.sock" ]]; then
+  if [[ -n "$real_home" && ( "$KUMU_VERIFY_SOCKET" == "$real_home/.kumu/control.sock" || "$KUMU_VERIFY_SOCKET" == "$real_home"/.kumu/run/*.sock ) ]]; then
     die "refusing to drive real user socket $KUMU_VERIFY_SOCKET"
   fi
 

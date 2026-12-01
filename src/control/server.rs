@@ -1,8 +1,8 @@
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -15,19 +15,16 @@ use serde_json::{Value, json};
 
 use super::protocol::{Command, ControlError, MAX_WAIT_TIMEOUT_SECS, Request, RequestLine};
 use super::{
-    MAX_CONCURRENT_CLIENTS, MAX_HISTORY, MAX_REQUEST_BYTES, MAX_SCROLL_LINES, POLL, REPLY_TIMEOUT,
-    socket_path,
+    MAX_CONCURRENT_CLIENTS, MAX_HISTORY, MAX_REQUEST_BYTES, MAX_SCROLL_LINES,
+    MAX_SOCKET_PATH_BYTES, POLL, REPLY_TIMEOUT, app_socket_path, pid_is_alive, run_dir,
+    socket_owner,
 };
 
 unsafe extern "C" {
     fn geteuid() -> u32;
-    fn flock(fd: i32, operation: i32) -> i32;
     #[cfg(target_os = "macos")]
     fn getpeereid(fd: i32, euid: *mut u32, egid: *mut u32) -> i32;
 }
-
-const LOCK_EX: i32 = 2;
-const LOCK_NB: i32 = 4;
 
 /// Keeps the control socket alive. Dropping it stops the accept loop and
 /// removes the socket, so a closed window leaves nothing for a client to
@@ -35,7 +32,6 @@ const LOCK_NB: i32 = 4;
 pub struct ControlHandle {
     path: PathBuf,
     inode: Option<(u64, u64)>,
-    _lock: std::fs::File,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -57,11 +53,58 @@ impl Drop for ControlHandle {
     }
 }
 
-/// Bind the socket and serve it from a thread of its own. Returns `None` when
-/// another Kumu already owns the path, or when the directory cannot be made
-/// private: a socket other users could open must not exist.
+/// Bind this instance's own socket and serve it from a thread of its own.
+/// Returns `None` when the path cannot be used, or when the directory cannot be
+/// made private: a socket other users could open must not exist.
 pub fn start(commands: UnboundedSender<Command>) -> Option<ControlHandle> {
-    start_at(socket_path(), commands)
+    let path = app_socket_path();
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if !socket_path_fits(path.as_os_str()) {
+        eprintln!(
+            "[control] refusing to bind {}: the path is {} bytes, past the {} macOS allows",
+            path.display(),
+            path.as_os_str().len(),
+            MAX_SOCKET_PATH_BYTES
+        );
+        return None;
+    }
+    if let Some(dir) = run_dir() {
+        sweep_stale(&dir, std::process::id());
+    }
+    start_at(path, commands)
+}
+
+/// `sun_path` keeps the whole path, NUL included, so a longer one binds with a
+/// bare `Invalid argument` that says nothing about the cause.
+fn socket_path_fits(path: &std::ffi::OsStr) -> bool {
+    path.len() < MAX_SOCKET_PATH_BYTES
+}
+
+/// Remove sockets whose instance is gone. A socket left by `kill -9` would
+/// otherwise sit in `~/.kumu/run` forever; the pid in the name decides, and
+/// only a real socket is removed.
+fn sweep_stale(dir: &Path, own_pid: u32) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(pid) = socket_owner(&path) else {
+            continue;
+        };
+        if pid == own_pid || pid_is_alive(pid) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_socket() {
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 pub(super) fn start_at(path: PathBuf, commands: UnboundedSender<Command>) -> Option<ControlHandle> {
@@ -85,23 +128,9 @@ pub(super) fn start_at(path: PathBuf, commands: UnboundedSender<Command>) -> Opt
     }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).ok()?;
 
-    // Serialize socket ownership across concurrent Kumu launches with an
-    // exclusive non-blocking flock on a sibling lockfile.
-    let lock_path = path.with_extension("lock");
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&lock_path)
-        .ok()?;
-    if unsafe { flock(lock_file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
-        eprintln!("[control] {} is served by another Kumu", path.display());
-        return None;
-    }
-
     // A socket file left by a crashed run is dead; never unlink a non-socket.
+    // The path names one pid, so a live server here means a second process
+    // claimed our pid, not a normal second instance.
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
         if !meta.file_type().is_socket() {
             eprintln!(
@@ -111,7 +140,10 @@ pub(super) fn start_at(path: PathBuf, commands: UnboundedSender<Command>) -> Opt
             return None;
         }
         if UnixStream::connect(&path).is_ok() {
-            eprintln!("[control] {} is served by another Kumu", path.display());
+            eprintln!(
+                "[control] {} is already served by another process",
+                path.display()
+            );
             return None;
         }
         let _ = std::fs::remove_file(&path);
@@ -153,7 +185,6 @@ pub(super) fn start_at(path: PathBuf, commands: UnboundedSender<Command>) -> Opt
     Some(ControlHandle {
         path,
         inode,
-        _lock: lock_file,
         stop,
         thread: Some(thread),
     })
@@ -274,10 +305,12 @@ fn serve(stream: UnixStream, commands: &UnboundedSender<Command>) {
     let reply = match read_bounded_line(&stream, MAX_REQUEST_BYTES, deadline) {
         Ok(line) => match serde_json::from_str::<RequestLine>(line.trim()) {
             Ok(line) => match line.pid {
+                // The address names one instance, so a mismatch is a bug, not
+                // a user mixing two windows.
                 Some(pid) if pid != std::process::id() => Err(ControlError::new(
                     "wrongInstance",
                     format!(
-                        "this socket belongs to another Kumu (pid {}); the caller belongs to pid {pid}",
+                        "this socket is served by pid {}; the caller claims pid {pid}. This should not happen with per-instance sockets — please report it",
                         std::process::id()
                     ),
                 )),
@@ -472,4 +505,56 @@ fn exchange_with_timeout<T: Serialize>(
 
 fn unavailable() -> ControlError {
     ControlError::new("unavailable", "kumu is not running")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kumu-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn a_socket_left_by_a_dead_pid_is_swept_and_nothing_else_is() {
+        let dir = temp_dir("sweep");
+
+        // A pid past `pid_t` cannot be running, so this is the leftover case.
+        let dead = dir.join(format!("{}.sock", u32::MAX - 1));
+        drop(UnixListener::bind(&dead).expect("bind dead"));
+
+        let own = dir.join(format!("{}.sock", std::process::id()));
+        let own_listener = UnixListener::bind(&own).expect("bind own");
+
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, "keep").expect("write notes");
+
+        sweep_stale(&dir, std::process::id());
+
+        assert!(!dead.exists(), "a dead instance's socket is removed");
+        assert!(own.exists(), "a live instance keeps its socket");
+        assert!(notes.exists(), "only socket files are swept");
+
+        drop(own_listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_past_the_kernel_limit_is_refused_before_bind() {
+        use std::ffi::OsStr;
+
+        let fits = "a".repeat(MAX_SOCKET_PATH_BYTES - 1);
+        let too_long = "a".repeat(MAX_SOCKET_PATH_BYTES);
+        assert!(socket_path_fits(OsStr::new(&fits)));
+        assert!(!socket_path_fits(OsStr::new(&too_long)));
+    }
 }

@@ -159,14 +159,34 @@ fn status_cli(args: &[String]) -> i32 {
 }
 
 /// Whether this process may see the tools at all. The pane's PTY sets
-/// `KUMU_TERMINAL` next to the control variables, so one variable answers it.
+/// `KUMU_TERMINAL` next to the control variables, but the variable alone only
+/// says a Kumu once started this process — an agent daemon outlives its window
+/// and keeps the value. The pane's own socket has to still be there too, or the
+/// tools would sit in the list and fail on every call.
 ///
-/// This is a capability check, not identity. A shared agent daemon inherits the
-/// variable from the pane that started it, which is reason enough to let the
-/// tools through; which pane a call belongs to is decided per request by
-/// [`resolve_caller`].
+/// This is a capability check, not identity. Which pane a call belongs to is
+/// decided per request by [`resolve_caller`].
 fn in_kumu_terminal() -> bool {
-    std::env::var("KUMU_TERMINAL").as_deref() == Ok("1")
+    if std::env::var("KUMU_TERMINAL").as_deref() != Ok("1") {
+        return false;
+    }
+    // The check runs per message; explain a hidden tool list once.
+    static EXPLAINED: std::sync::Once = std::sync::Once::new();
+    match super::pane_socket_path() {
+        Ok(path) if super::pane_socket_is_live(&path) => true,
+        Ok(_) => {
+            EXPLAINED.call_once(|| {
+                eprintln!(
+                    "[kumu-mcp] the Kumu that started this pane is gone; tools stay hidden until the pane is reopened"
+                );
+            });
+            false
+        }
+        Err(message) => {
+            EXPLAINED.call_once(|| eprintln!("[kumu-mcp] {message}"));
+            false
+        }
+    }
 }
 
 /// Run the stdio NDJSON MCP loop until EOF on stdin.
@@ -363,8 +383,9 @@ fn tool_err(message: impl Into<String>) -> Value {
 /// It is the only caller identity a stateless stdio transport carries.
 const META_SESSION: &str = "ai.opencode/sessionID";
 
-/// The pane a `tools/call` came from, or `None` when the request does not say
-/// clearly enough.
+/// The pane a `tools/call` came from, or `None` when the request carries no
+/// identity at all. A pane list that cannot be read is an error, not `None`:
+/// the caller decides per tool whether it can proceed without an identity.
 ///
 /// A pane's own shell exports `KUMU_PANE` and the CLI trusts it, because that
 /// process is a child of the pane. An agent behind a shared background daemon is
@@ -372,23 +393,27 @@ const META_SESSION: &str = "ai.opencode/sessionID";
 /// from another project would publish into that first project and read that
 /// first window. The request's own session id is authoritative. The inherited
 /// variable is only a hint, and only while it agrees with this process's project.
-fn resolve_caller(meta: Option<&Value>) -> Option<PaneSummary> {
+fn resolve_caller(meta: Option<&Value>) -> Result<Option<PaneSummary>, String> {
     let session = meta
         .and_then(|meta| meta.get(META_SESSION))
         .and_then(Value::as_str)
         .filter(|session| !session.is_empty());
     let env_pane = caller_pane();
     if session.is_none() && env_pane.is_none() {
-        return None;
+        return Ok(None);
     }
     let panes = list_panes()?;
-    let cwd = std::env::current_dir().ok()?;
-    select_caller(session, env_pane, &cwd, &panes)
+    let cwd = std::env::current_dir()
+        .map_err(|error| format!("cannot read this process's working directory: {error}"))?;
+    Ok(select_caller(session, env_pane, &cwd, &panes))
 }
 
-fn list_panes() -> Option<Vec<PaneSummary>> {
-    let value = call(&Request::Panes).ok()?;
-    serde_json::from_value(value.get("panes")?.clone()).ok()
+/// The pane list, with the failure to read it kept intact. A caller that cannot
+/// be resolved is reported as such; it is never guessed at.
+fn list_panes() -> Result<Vec<PaneSummary>, String> {
+    let value = call(&Request::Panes)?;
+    serde_json::from_value(value.get("panes").cloned().unwrap_or_else(|| json!([])))
+        .map_err(|error| format!("kumu returned a pane list this client cannot read: {error}"))
 }
 
 /// [`resolve_caller`] without the process environment: the request's session
@@ -470,7 +495,19 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
         return Err((-32602, "Invalid params: arguments must be an object".into()));
     }
 
-    let caller = resolve_caller(params.get("_meta"));
+    let caller = match resolve_caller(params.get("_meta")) {
+        Ok(caller) => caller,
+        Err(message) => {
+            // A relative target only means something from the caller's pane,
+            // and a split always grows from it. Anything that names its pane
+            // absolutely can go ahead without an identity.
+            if name == "pane_split" || (name.starts_with("pane_") && !target_is_absolute(&args)) {
+                return Ok(tool_err(message));
+            }
+            eprintln!("[kumu-mcp] {message}");
+            None
+        }
+    };
     let result = match name {
         "artifact_publish" => call_artifact_publish(&args, caller.as_ref()),
         "artifact_list" => call_artifact_list(&args, caller.as_ref()),
@@ -486,6 +523,17 @@ fn handle_tools_call(params: &Value) -> Result<Value, (i64, String)> {
         other => return Err((-32602, format!("Unknown tool: {other}"))),
     };
     Ok(result)
+}
+
+/// Whether the request names its pane so that no caller identity is needed:
+/// a pane id or the focused pane. A direction (`right`, `self`) is relative to
+/// the caller, and guessing the focus instead is how a read lands next door.
+fn target_is_absolute(args: &Value) -> bool {
+    let Some(target) = args.get("target").and_then(Value::as_str) else {
+        return false;
+    };
+    let target = target.trim().to_ascii_lowercase();
+    target.is_empty() || target == "focused" || target.parse::<u64>().is_ok()
 }
 
 fn str_arg(args: &Value, key: &str) -> Option<String> {
@@ -832,10 +880,18 @@ fn call_pane_split(args: &Value, caller: Option<&PaneSummary>) -> Value {
         return tool_err("Missing required argument 'agent'.");
     };
     let prompt = str_arg(args, "prompt").filter(|p| !p.trim().is_empty());
+    // A split grows from its caller. Without one, the app would anchor the new
+    // pane on whatever is focused, which is the wrong window as often as not.
+    let Some(caller) = caller else {
+        return tool_err(
+            "cannot tell which pane this request came from, so there is no anchor for the split. \
+             Reopen the agent in the pane that should grow, or use the kumu CLI from that pane.",
+        );
+    };
     match call(&Request::Split {
         direction,
         agent,
-        from: caller.map(|pane| pane.id),
+        from: Some(caller.id),
         prompt,
     }) {
         Ok(value) => {
@@ -1320,6 +1376,15 @@ mod tests {
         )
         .expect("tools/call reply");
         assert_eq!(call["result"]["isError"], true);
+    }
+
+    #[test]
+    fn only_a_relative_target_needs_the_caller() {
+        assert!(target_is_absolute(&json!({"target": "12"})));
+        assert!(target_is_absolute(&json!({"target": "focused"})));
+        assert!(!target_is_absolute(&json!({"target": "right"})));
+        assert!(!target_is_absolute(&json!({"target": "self"})));
+        assert!(!target_is_absolute(&json!({})));
     }
 
     #[test]

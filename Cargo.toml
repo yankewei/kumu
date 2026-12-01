@@ -36,7 +36,13 @@ nsh-testing = { git = "https://github.com/longbridge/nsh", rev = "3e904af", defa
 # real bundle, whose CFBundleIconFile owns the icon); only macOS needs these.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "libc",
+    "NSApplication",
+    "NSImage",
+    "NSRunningApplication",
+] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSError", "NSFileManager", "NSString", "NSURL"] }
 libc = "0.2"
 

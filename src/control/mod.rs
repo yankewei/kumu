@@ -2,10 +2,14 @@
 //!
 //! Everything a pane shows lives in this process, so a program in one pane (an
 //! agent, a script) reaches that state over a Unix socket: one JSON request
-//! line in, one JSON reply line out. The socket is owner-only under `~/.kumu`.
-//! It lists the panes, reads one pane's text, splits a pane into a new agent,
-//! and types into an agent pane — a shell pane never takes input, because text
-//! there would run as a command.
+//! line in, one JSON reply line out. It lists the panes, reads one pane's text,
+//! splits a pane into a new agent, and types into an agent pane — a shell pane
+//! never takes input, because text there would run as a command.
+//!
+//! The address is per instance, not global: a window binds
+//! `~/.kumu/run/<pid>.sock` and hands that path to each pane as
+//! `KUMU_CONTROL_SOCKET`. Two Kumu instances therefore never fight over one
+//! socket, and a pane always talks to the app that started it.
 //!
 //! The module holds both ends: the CLI a pane's agent runs and the server the
 //! home window starts.
@@ -19,7 +23,8 @@ mod mcp;
 mod protocol;
 mod server;
 
-use std::path::PathBuf;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use cli::run_cli;
@@ -49,20 +54,143 @@ pub const MAX_HISTORY: usize = 2_000;
 pub const MAX_SCROLL_LINES: u16 = 500;
 /// The pid of the Kumu a pane's process belongs to. Kumu exports it to every
 /// pane, so a client can tell its own app apart from another instance that
-/// happens to serve the socket.
+/// happens to serve the socket. The address already identifies the instance;
+/// this is a consistency check, not the routing key.
 pub const PID_ENV: &str = "KUMU_APP_PID";
 
-/// Where the socket lives. `KUMU_CONTROL_SOCKET` lets a test or a second
-/// instance pick its own; the default sits beside the database.
-pub fn socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("KUMU_CONTROL_SOCKET").filter(|v| !v.is_empty()) {
-        return PathBuf::from(path);
+/// The address of the instance that owns this pane. The app writes it when it
+/// spawns the pane; the CLI and MCP read it and never derive a path of their
+/// own. Missing means "not inside a Kumu pane", which is an error, not a reason
+/// to guess.
+pub const SOCKET_ENV: &str = "KUMU_CONTROL_SOCKET";
+
+/// Where this app binds its own socket. Input only: Kumu never exports it, so a
+/// build launched from inside a pane cannot inherit another instance's address
+/// (the inherited variable is `KUMU_CONTROL_SOCKET`, which the app ignores).
+/// Tests and isolated runs use it to pick a path that is not under a real HOME.
+const APP_SOCKET_ENV: &str = "KUMU_APP_SOCKET";
+
+/// macOS keeps a socket path in `sun_path`, 104 bytes including the NUL.
+const MAX_SOCKET_PATH_BYTES: usize = 100;
+
+/// `$HOME/.kumu`, or `None` when HOME is unset or relative.
+fn kumu_home() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    let home = PathBuf::from(home);
+    home.is_absolute().then(|| home.join(".kumu"))
+}
+
+/// `$HOME/.kumu/run`: one socket file per live instance.
+pub fn run_dir() -> Option<PathBuf> {
+    kumu_home().map(|home| home.join("run"))
+}
+
+fn instance_socket(run: &Path, pid: u32) -> PathBuf {
+    run.join(format!("{pid}.sock"))
+}
+
+/// Where this process serves its panes.
+pub fn app_socket_path() -> PathBuf {
+    resolve_app_socket(
+        std::env::var_os(APP_SOCKET_ENV)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+        run_dir(),
+        std::process::id(),
+    )
+}
+
+fn resolve_app_socket(override_path: Option<PathBuf>, run: Option<PathBuf>, pid: u32) -> PathBuf {
+    match (override_path, run) {
+        (Some(path), _) => path,
+        (None, Some(run)) => instance_socket(&run, pid),
+        (None, None) => PathBuf::new(),
     }
-    let db = crate::db::db_path();
-    if db.as_os_str().is_empty() {
-        return PathBuf::new();
+}
+
+/// The address the pane's own app wrote into the environment. There is no
+/// fallback: a process outside a Kumu pane has no instance to talk to.
+pub(super) fn pane_socket_path() -> Result<PathBuf, String> {
+    resolve_pane_socket(
+        std::env::var_os(SOCKET_ENV)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+        run_dir(),
+    )
+}
+
+fn resolve_pane_socket(path: Option<PathBuf>, run: Option<PathBuf>) -> Result<PathBuf, String> {
+    match path {
+        Some(path) => Ok(path),
+        None => Err(format!(
+            "this shell was not started by Kumu: the control socket is per instance and only panes receive it.\n\
+             run this inside a Kumu pane, or set {SOCKET_ENV} to a live instance socket under {}",
+            run.map_or_else(|| "~/.kumu/run".into(), |dir| dir.display().to_string())
+        )),
     }
-    db.with_file_name("control.sock")
+}
+
+/// The pid named by an instance socket file, without touching the filesystem.
+pub(super) fn socket_owner(path: &Path) -> Option<u32> {
+    path.file_stem()?.to_str()?.parse().ok()
+}
+
+/// Whether `pid` names a live process. Signal 0 checks existence without
+/// delivering anything; `EPERM` still means the process is there.
+pub(super) fn pid_is_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// A live Kumu: a socket file whose owner process still exists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instance {
+    pub pid: u32,
+    pub socket: PathBuf,
+}
+
+/// Sockets under `~/.kumu/run` whose owner is still running, oldest pid first.
+/// This process appears too once it has bound; callers filter themselves out.
+///
+/// This never connects: a probe would occupy one of the server's client slots
+/// for a whole reply timeout. Liveness of the pid is enough for "another Kumu
+/// may be running"; the CLI gives the authoritative answer by connecting.
+pub fn live_instances() -> Vec<Instance> {
+    let Some(dir) = run_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<Instance> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let socket = entry.path();
+            let pid = socket_owner(&socket)?;
+            let is_socket = entry.file_type().is_ok_and(|kind| kind.is_socket());
+            (is_socket && pid_is_alive(pid)).then_some(Instance { pid, socket })
+        })
+        .collect();
+    found.sort_by_key(|instance| instance.pid);
+    found
+}
+
+/// Whether the path a pane inherited still answers. Cheap enough for the MCP
+/// capability check: no connection, just "the file is there and its app lives".
+///
+/// A path that does not name a pid is a test or isolated-run override; there the
+/// socket file existing is all this can check without connecting.
+pub(super) fn pane_socket_is_live(path: &Path) -> bool {
+    // A socket is not `is_file`; ask the file type instead.
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    meta.file_type().is_socket() && socket_owner(path).is_none_or(pid_is_alive)
 }
 
 #[cfg(test)]
@@ -454,7 +582,9 @@ mod tests {
         // carries the serving pid, so the client can refuse the answer.
         let foreign = call_at_instance(&path, &Request::Panes, Some(std::process::id() + 1))
             .expect_err("another instance is refused");
-        assert!(foreign.contains("another Kumu"), "{foreign}");
+        assert!(foreign.contains("is served by pid"), "{foreign}");
+        assert!(foreign.contains(PID_ENV), "{foreign}");
+        assert!(foreign.contains("please report"), "{foreign}");
 
         drop(handle);
         answering
@@ -566,5 +696,114 @@ mod tests {
         assert_eq!(cli::dispatch_cli("--version", &[]), Some(0));
         assert_eq!(cli::dispatch_cli("-V", &[]), Some(0));
         assert_eq!(cli::dispatch_cli("unknown-arg", &[]), None);
+    }
+
+    #[test]
+    fn the_app_binds_its_pid_and_panes_get_that_address() {
+        let run = PathBuf::from("/home/u/.kumu/run");
+        assert_eq!(
+            resolve_app_socket(None, Some(run.clone()), 9777),
+            run.join("9777.sock")
+        );
+
+        // An explicit path wins for tests and isolated runs.
+        let custom = PathBuf::from("/tmp/kumu-verify.sock");
+        assert_eq!(
+            resolve_app_socket(Some(custom.clone()), Some(run.clone()), 9777),
+            custom
+        );
+        assert!(resolve_app_socket(None, None, 9777).as_os_str().is_empty());
+
+        // A pane reads the address it was given and never derives one.
+        assert_eq!(
+            resolve_pane_socket(Some(custom.clone()), Some(run.clone())).expect("pane address"),
+            custom
+        );
+        let missing = resolve_pane_socket(None, Some(run)).expect_err("no address");
+        assert!(missing.contains(SOCKET_ENV), "{missing}");
+        assert!(missing.contains("Kumu pane"), "{missing}");
+    }
+
+    /// A socket is not a regular file; asking `is_file` would hide every live
+    /// pane from the MCP capability check.
+    #[test]
+    fn a_bound_socket_counts_as_live_and_a_dead_owner_does_not() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kumu-live-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("socket dir");
+
+        let own = dir.join(format!("{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&own).expect("bind");
+        assert!(pane_socket_is_live(&own));
+
+        // The file stays behind after the owner is gone; that is not live.
+        let stale = dir.join(format!("{}.sock", u32::MAX - 1));
+        drop(UnixListener::bind(&stale).expect("bind stale"));
+        assert!(!pane_socket_is_live(&stale));
+
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two windows, two addresses: the whole point of the change. Each server
+    /// answers with its own panes, so a client can never reach across.
+    #[test]
+    fn two_instances_at_two_addresses_keep_their_panes_apart() {
+        use futures::StreamExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kumu-two-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("socket dir");
+        let first = dir.join("11.sock");
+        let second = dir.join("22.sock");
+
+        let (tx_first, rx_first) = futures::channel::mpsc::unbounded();
+        let (tx_second, rx_second) = futures::channel::mpsc::unbounded();
+        let handle_first = start_at(first.clone(), tx_first).expect("bind the first");
+        let handle_second = start_at(second.clone(), tx_second).expect("bind the second");
+
+        let answer = |mut rx: futures::channel::mpsc::UnboundedReceiver<Command>, id: u64| {
+            std::thread::spawn(move || {
+                while let Some(command) = futures::executor::block_on(rx.next()) {
+                    if let Command::Panes { reply } = command {
+                        let _ = reply.send(Ok(vec![summary(id)]));
+                    }
+                }
+            })
+        };
+        let answering_first = answer(rx_first, 11);
+        let answering_second = answer(rx_second, 22);
+
+        let ids = |path: &Path| -> Vec<u64> {
+            let value = call_here(path, &Request::Panes).expect("list");
+            value["panes"]
+                .as_array()
+                .expect("panes")
+                .iter()
+                .map(|pane| pane["id"].as_u64().expect("id"))
+                .collect()
+        };
+        assert_eq!(ids(&first), vec![11]);
+        assert_eq!(ids(&second), vec![22]);
+
+        drop(handle_first);
+        drop(handle_second);
+        answering_first.join().expect("the first side ends");
+        answering_second.join().expect("the second side ends");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
