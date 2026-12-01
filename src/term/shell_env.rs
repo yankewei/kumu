@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -257,6 +257,21 @@ fn default_fallback_dirs(home: Option<&OsStr>) -> Vec<PathBuf> {
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
     dirs
+}
+
+/// `base` with `dir` first, keeping every existing entry after it and dropping
+/// only a duplicate of `dir` itself.
+///
+/// Used to put `~/.kumu/bin` in front of every pane's `PATH`, so an agent can
+/// always run `kumu` no matter which shell profile it started under.
+pub fn prefix_path(base: Option<&OsStr>, dir: &Path) -> Option<OsString> {
+    let mut merged = vec![dir.to_path_buf()];
+    if let Some(base) = base {
+        merged.extend(
+            std::env::split_paths(base).filter(|entry| entry.as_os_str() != dir.as_os_str()),
+        );
+    }
+    std::env::join_paths(merged).ok()
 }
 
 /// Merge `PATH` in priority order: login shell `PATH` → fallback directories →
@@ -674,6 +689,22 @@ mod tests {
         assert_eq!(parse_path_probe(b"no markers here"), None);
         assert_eq!(parse_path_probe(b"kumu-path[/usr/bin"), None);
         assert_eq!(parse_path_probe(b"kumu-path[\n]kumu-path"), None);
+    }
+
+    #[test]
+    fn prefix_path_puts_the_shim_first_without_duplicating_it() {
+        let dir = Path::new("/Users/test/.kumu/bin");
+        let prefixed = prefix_path(Some(OsStr::new("/usr/bin:/Users/test/.kumu/bin:/bin")), dir)
+            .expect("prefixed PATH");
+        let entries: Vec<PathBuf> = std::env::split_paths(&prefixed).collect();
+        assert_eq!(
+            entries,
+            vec![
+                PathBuf::from("/Users/test/.kumu/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ]
+        );
     }
 
     #[test]

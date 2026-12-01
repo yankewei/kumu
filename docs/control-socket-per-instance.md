@@ -173,6 +173,8 @@ macOS 上 `sun_path` 限制导致 socket 无法 bind 时，同一条清理规则
 
 移除项：`control.lock` 文件、`LOCK_EX` / `LOCK_NB`、`[control] ... is served by another Kumu` 的两条产生路径。
 
+> 2026-12 注：`src/control/mcp.rs` 已随 MCP 下线（见 [agent-tools-cli-only.md](agent-tools-cli-only.md)），上表中与它相关的改动仅作历史记录；归因逻辑现在只由 `kumu` CLI 使用。
+
 ## 7. 风险与取舍
 
 ### 7.1 pid 复用

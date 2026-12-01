@@ -13,7 +13,7 @@ use nsh_platform_gpui::{AppOptions, AppView, Root};
 use super::mount::MountRegistry;
 use super::theme::{appearance, nsh_theme};
 use crate::agent::AGENTS;
-use crate::agent::integration::{ComponentOutcome, IntegrationDetail, McpState, Status};
+use crate::agent::integration::{ComponentOutcome, IntegrationDetail, Status};
 use crate::theme::KumuTheme;
 
 pub const ONBOARDING_SAMPLE_TITLE: &str = "Kumu 快速上手指南";
@@ -86,7 +86,7 @@ impl OnboardingStep {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Agents => "自动注册完成/等待通知钩子，并注入 Kumu MCP 工具与配套 Skills。",
+            Self::Agents => "自动注册通知钩子与 CLI 权限，并注入 Kumu Skills。",
             Self::Notifications => {
                 "当 Agent 完成任务、等待权限或需要输入时，在后台发送 macOS 系统通知。"
             }
@@ -171,20 +171,18 @@ pub struct OnboardingAgentRow {
 impl OnboardingAgentRow {
     pub fn is_fully_registered(&self) -> bool {
         let notify_ok = matches!(self.detail.notify, Ok(Status::Registered));
-        let mcp_ok = matches!(
-            self.detail.mcp,
-            McpState::ExtensionPartial | McpState::Supported(Ok(Status::Registered))
+        let permissions_ok = matches!(
+            &self.detail.permissions,
+            None | Some(Ok(Status::Registered))
         );
         let skills_ok = matches!(self.detail.skills, Ok(Status::Registered));
-        notify_ok && mcp_ok && skills_ok
+        notify_ok && permissions_ok && skills_ok && !self.detail.legacy_mcp
     }
 
     pub fn needs_repair(&self) -> bool {
         matches!(self.detail.notify, Ok(Status::NeedsRepair))
-            || matches!(
-                self.detail.mcp,
-                McpState::Supported(Ok(Status::NeedsRepair))
-            )
+            || matches!(&self.detail.permissions, Some(Ok(Status::NeedsRepair)))
+            || self.detail.legacy_mcp
             || matches!(self.detail.skills, Ok(Status::NeedsRepair))
     }
 
@@ -192,7 +190,7 @@ impl OnboardingAgentRow {
     /// row needs another attempt rather than a first-time install.
     pub fn has_error(&self) -> bool {
         self.detail.notify.is_err()
-            || matches!(self.detail.mcp, McpState::Supported(Err(_)))
+            || matches!(&self.detail.permissions, Some(Err(_)))
             || self.detail.skills.is_err()
     }
 }
@@ -231,12 +229,10 @@ impl OnboardingState {
                 installed: false,
                 detail: IntegrationDetail {
                     notify: Ok(Status::Missing),
-                    mcp: if crate::agent::integration::supports_mcp(agent.id) {
-                        McpState::Supported(Ok(Status::Missing))
-                    } else {
-                        McpState::ExtensionPartial
-                    },
+                    permissions: crate::agent::integration::permissions_supported(agent.id)
+                        .then_some(Ok(Status::Missing)),
                     skills: Ok(Status::Missing),
+                    legacy_mcp: false,
                 },
                 last_feedback: None,
             })
@@ -345,14 +341,18 @@ pub fn summarize_outcome(agent: &str, outcome: &ComponentOutcome) -> FeedbackMes
     if let Err(err) = &outcome.notify {
         parts.push(format!("通知失败({err})"));
     }
-    if let Some(Err(err)) = &outcome.mcp {
-        parts.push(format!("MCP 失败({err})"));
+    if let Some(Err(err)) = &outcome.permissions {
+        parts.push(format!("权限失败({err})"));
+    }
+    if let Some(Err(err)) = &outcome.legacy_mcp {
+        parts.push(format!("旧 MCP 清理失败({err})"));
     }
     if let Err(err) = &outcome.skills {
         parts.push(format!("Skills 失败({err})"));
     }
-    let any_ok =
-        outcome.notify.is_ok() || matches!(outcome.mcp, Some(Ok(()))) || outcome.skills.is_ok();
+    let any_ok = outcome.notify.is_ok()
+        || matches!(outcome.permissions, Some(Ok(())))
+        || outcome.skills.is_ok();
     if any_ok {
         FeedbackMessage::warning(format!("部分失败：{}", parts.join("；")))
     } else {
@@ -406,7 +406,7 @@ mod view {
         FeedbackMessage, FeedbackTone, MOUNTS, OnboardingAction, OnboardingAgentRow,
         OnboardingHostEvent, OnboardingState, OnboardingStep,
     };
-    use crate::agent::integration::{McpState, Status};
+    use crate::agent::integration::Status;
     use crate::nsh_ui::assets::icon_svg;
     use crate::nsh_ui::components::{
         ButtonVariant, ControlTone, PillTone, kumu_agent_logo, kumu_button, kumu_icon_button,
@@ -520,14 +520,26 @@ mod view {
         t.into_element()
     }
 
-    fn mcp_status_text(mcp: &McpState) -> AnyElement {
-        match mcp {
-            McpState::Supported(res) => component_status_text("MCP", res),
-            McpState::ExtensionPartial => text("MCP 内置")
+    fn permissions_status_text(permissions: Option<&Result<Status, String>>) -> AnyElement {
+        match permissions {
+            // Only Claude Code has a per-command allowlist Kumu can write.
+            None => text("权限 手动")
                 .text_size(text_xs_size)
-                .text_color(success_color)
+                .text_color(move || active_theme().muted_foreground)
                 .into_element(),
+            Some(result) => component_status_text("权限", result),
         }
+    }
+
+    /// Leftover MCP registrations only ever need cleaning up, so this row is
+    /// shown only when there is something to remove.
+    fn legacy_mcp_status_text(legacy: bool) -> Option<AnyElement> {
+        legacy.then(|| {
+            text("旧 MCP 待清理")
+                .text_size(text_xs_size)
+                .text_color(move || active_theme().destructive)
+                .into_element()
+        })
     }
 
     fn status_sep() -> AnyElement {
@@ -1070,7 +1082,7 @@ mod view {
                     .child(meta_text(if all_done {
                         "各组件已全部就绪；重新检测只读取状态，不会改写 Agent 配置"
                     } else {
-                        "点击接入将写入对应 Agent 的通知钩子、MCP 配置与 Skills 软链"
+                        "点击接入将写入对应 Agent 的通知钩子、CLI 权限与 Skills 软链"
                     })),
             )
             .child(
@@ -1185,12 +1197,26 @@ mod view {
                                                 &row.detail.notify,
                                             ))
                                             .child(status_sep())
-                                            .child(mcp_status_text(&row.detail.mcp))
+                                            .child(permissions_status_text(
+                                                row.detail.permissions.as_ref(),
+                                            ))
                                             .child(status_sep())
                                             .child(component_status_text(
                                                 "Skills",
                                                 &row.detail.skills,
-                                            )),
+                                            ))
+                                            .children(
+                                                legacy_mcp_status_text(row.detail.legacy_mcp).map(
+                                                    |status| {
+                                                        view()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(status_sep())
+                                                            .child(status)
+                                                    },
+                                                ),
+                                            ),
                                     ),
                             ),
                     )
@@ -1665,8 +1691,9 @@ mod tests {
             true,
             IntegrationDetail {
                 notify: Ok(Status::Missing),
-                mcp: McpState::Supported(Ok(Status::Missing)),
+                permissions: None,
                 skills: Ok(Status::Missing),
+                legacy_mcp: false,
             },
         )]);
         assert!(!state.probing);
@@ -1676,16 +1703,18 @@ mod tests {
 
         let partial = ComponentOutcome {
             notify: Ok(()),
-            mcp: Some(Ok(())),
+            permissions: None,
             skills: Err("occupied".into()),
+            legacy_mcp: None,
         };
         state.apply_agent_outcome(
             "codex",
             &partial,
             IntegrationDetail {
                 notify: Ok(Status::Registered),
-                mcp: McpState::Supported(Ok(Status::Registered)),
+                permissions: None,
                 skills: Err("occupied".into()),
+                legacy_mcp: false,
             },
         );
         let codex = state.agents.iter().find(|a| a.id == "codex").unwrap();
@@ -1696,16 +1725,18 @@ mod tests {
 
         let ok = ComponentOutcome {
             notify: Ok(()),
-            mcp: Some(Ok(())),
+            permissions: None,
             skills: Ok(()),
+            legacy_mcp: None,
         };
         state.apply_agent_outcome(
             "codex",
             &ok,
             IntegrationDetail {
                 notify: Ok(Status::Registered),
-                mcp: McpState::Supported(Ok(Status::Registered)),
+                permissions: None,
                 skills: Ok(Status::Registered),
+                legacy_mcp: false,
             },
         );
         let codex = state.agents.iter().find(|a| a.id == "codex").unwrap();
@@ -1730,8 +1761,9 @@ mod tests {
             true,
             IntegrationDetail {
                 notify: Ok(Status::Registered),
-                mcp: McpState::Supported(Ok(Status::Registered)),
+                permissions: None,
                 skills: Ok(Status::NeedsRepair),
+                legacy_mcp: false,
             },
         )]);
         let mut ready = initial.clone();

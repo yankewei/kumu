@@ -1,10 +1,10 @@
 //! Unified agent integration CLI (`kumu integration <install|uninstall|status>`).
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::cli::{print_json, usage_error};
 use crate::agent::integration::{
-    ComponentOutcome, McpState, Status, detailed_status, install_detailed, uninstall_detailed,
+    ComponentOutcome, Status, detailed_status, install_detailed, uninstall_detailed,
 };
 use crate::agent::{AGENTS, id_for, installed};
 
@@ -14,7 +14,7 @@ usage:
   kumu integration uninstall [AGENT]
   kumu integration status [--json]
 
-Manages Kumu agent integrations (notifications/extensions, MCP, and skills).
+Manages Kumu agent integrations (notifications/extensions, CLI permissions, and skills).
 Without AGENT, `install` targets agents detected on this machine, and
 `uninstall` targets agents with any active Kumu registration.";
 
@@ -113,6 +113,9 @@ fn run_install(target: Option<&str>) -> i32 {
             failed = true;
         }
     }
+    // Installing also clears an old MCP registration; once none is left the
+    // wrapper older versions used has nothing to serve.
+    crate::agent::integration::remove_mcp_wrapper_if_unused();
     if failed { 1 } else { 0 }
 }
 
@@ -149,6 +152,9 @@ fn run_uninstall(target: Option<&str>) -> i32 {
             failed = true;
         }
     }
+    // The wrapper older versions registered has nothing left to serve once the
+    // last registration is gone.
+    crate::agent::integration::remove_mcp_wrapper_if_unused();
     if failed { 1 } else { 0 }
 }
 
@@ -168,7 +174,11 @@ fn run_status(json_out: bool) -> i32 {
                     "agent": id,
                     "installed": is_installed,
                     "notify": format_status_json(&detail.notify),
-                    "mcp": format_mcp_json(&detail.mcp),
+                    "permissions": detail
+                        .permissions
+                        .as_ref()
+                        .map_or(Value::Null, |result| Value::String(format_status_json(result))),
+                    "legacyMcp": detail.legacy_mcp,
                     "skills": format_status_json(&detail.skills),
                 })
             })
@@ -178,7 +188,7 @@ fn run_status(json_out: bool) -> i32 {
 
     println!(
         "{:<10} {:<10} {:<12} {:<14} SKILLS",
-        "AGENT", "INSTALLED", "NOTIFY", "MCP"
+        "AGENT", "INSTALLED", "NOTIFY", "PERMISSIONS"
     );
     for (id, is_installed, detail) in &rows {
         println!(
@@ -186,18 +196,31 @@ fn run_status(json_out: bool) -> i32 {
             id,
             if *is_installed { "yes" } else { "no" },
             format_status_text(&detail.notify),
-            format_mcp_text(&detail.mcp),
+            detail
+                .permissions
+                .as_ref()
+                .map_or_else(|| "-".to_string(), format_status_text),
             format_status_text(&detail.skills),
         );
+    }
+    for (id, _, detail) in &rows {
+        if detail.legacy_mcp {
+            println!(
+                "note: {id} still lists Kumu's retired MCP server; run `kumu integration install {id}` or `kumu integration uninstall {id}` to remove it"
+            );
+        }
     }
     0
 }
 
 fn format_outcome(outcome: &ComponentOutcome) -> String {
-    let mut parts = Vec::with_capacity(3);
+    let mut parts = Vec::with_capacity(4);
     parts.push(format_component("notify", &outcome.notify));
-    if let Some(mcp) = &outcome.mcp {
-        parts.push(format_component("mcp", mcp));
+    if let Some(permissions) = &outcome.permissions {
+        parts.push(format_component("permissions", permissions));
+    }
+    if let Some(mcp) = &outcome.legacy_mcp {
+        parts.push(format_component("mcp cleanup", mcp));
     }
     parts.push(format_component("skills", &outcome.skills));
     parts.join(", ")
@@ -227,20 +250,6 @@ fn format_status_text(result: &Result<Status, String>) -> String {
 
 fn format_status_json(result: &Result<Status, String>) -> String {
     format_status_text(result)
-}
-
-fn format_mcp_text(state: &McpState) -> String {
-    match state {
-        McpState::Supported(res) => format_status_text(res),
-        McpState::ExtensionPartial => "ext(partial)".to_string(),
-    }
-}
-
-fn format_mcp_json(state: &McpState) -> String {
-    match state {
-        McpState::Supported(res) => format_status_json(res),
-        McpState::ExtensionPartial => "extension_partial".to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -282,13 +291,14 @@ mod tests {
     fn format_outcome_summarizes_partial_failures() {
         let outcome = ComponentOutcome {
             notify: Ok(()),
-            mcp: Some(Ok(())),
+            permissions: None,
             skills: Err("conflict".into()),
+            legacy_mcp: Some(Ok(())),
         };
         assert!(!outcome.is_ok());
         assert_eq!(
             format_outcome(&outcome),
-            "notify ok, mcp ok, skills failed: conflict"
+            "notify ok, mcp cleanup ok, skills failed: conflict"
         );
     }
 
@@ -296,22 +306,33 @@ mod tests {
     fn detail_detects_any_active_or_broken_component() {
         let empty = IntegrationDetail {
             notify: Ok(Status::Missing),
-            mcp: McpState::ExtensionPartial,
+            permissions: None,
             skills: Ok(Status::Missing),
+            legacy_mcp: false,
         };
         assert!(!empty.has_any_registration());
 
         let skills_only = IntegrationDetail {
             notify: Ok(Status::Missing),
-            mcp: McpState::Supported(Ok(Status::Missing)),
+            permissions: None,
             skills: Ok(Status::Registered),
+            legacy_mcp: false,
         };
         assert!(skills_only.has_any_registration());
 
+        let leftover_mcp = IntegrationDetail {
+            notify: Ok(Status::Missing),
+            permissions: None,
+            skills: Ok(Status::Missing),
+            legacy_mcp: true,
+        };
+        assert!(leftover_mcp.has_any_registration());
+
         let broken_notify = IntegrationDetail {
             notify: Err("invalid json".into()),
-            mcp: McpState::Supported(Ok(Status::Missing)),
+            permissions: None,
             skills: Ok(Status::Missing),
+            legacy_mcp: false,
         };
         assert!(broken_notify.has_any_registration());
     }

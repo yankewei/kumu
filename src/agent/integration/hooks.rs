@@ -553,6 +553,36 @@ fn event_handlers_in(hooks: Option<&Value>, event: &str, nested: bool) -> Vec<Va
 }
 
 pub(super) fn update_hook_file(path: &Path, agent: &str, remove: bool) -> io::Result<()> {
+    edit_config_file(path, |original| {
+        if remove && original.is_none() {
+            return Ok(None);
+        }
+        let updated = edit_hooks(
+            original.unwrap_or({
+                // Cursor rejects a hooks file without a schema version.
+                if agent == "cursor" {
+                    "{\"version\": 1}\n"
+                } else {
+                    "{}\n"
+                }
+            }),
+            agent,
+            remove,
+        )?;
+        Ok((original != Some(updated.as_str())).then_some(updated))
+    })
+}
+
+/// Read `path`, let `edit` rewrite it, and write the result back atomically.
+///
+/// Shared by every agent config Kumu edits, so they all keep the same promises:
+/// a symlink to a dotfiles repository is written through rather than replaced,
+/// the file keeps its mode, and a concurrent edit is reported instead of being
+/// clobbered. `edit` returns `None` when nothing has to change.
+pub(super) fn edit_config_file(
+    path: &Path,
+    edit: impl FnOnce(Option<&str>) -> io::Result<Option<String>>,
+) -> io::Result<()> {
     // Preserve a user's symlink to a dotfiles repository.
     let path = match std::fs::canonicalize(path) {
         Ok(path) => path,
@@ -571,25 +601,10 @@ pub(super) fn update_hook_file(path: &Path, agent: &str, remove: bool) -> io::Re
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    if remove && original.is_none() {
+    let Some(updated) = edit(original.as_deref())? else {
         return Ok(());
-    }
-    let updated = edit_hooks(
-        original.as_deref().unwrap_or({
-            // Cursor rejects a hooks file without a schema version.
-            if agent == "cursor" {
-                "{\"version\": 1}\n"
-            } else {
-                "{}\n"
-            }
-        }),
-        agent,
-        remove,
-    )?;
-    if original.as_deref() == Some(updated.as_str()) {
-        return Ok(());
-    }
-    let parent = path.parent().expect("hook directory");
+    };
+    let parent = path.parent().expect("config directory");
     std::fs::create_dir_all(parent)?;
     let temporary = temporary_path(&path);
     let mut file = std::fs::OpenOptions::new()
@@ -624,7 +639,7 @@ pub(super) fn update_hook_file(path: &Path, agent: &str, remove: bool) -> io::Re
     result
 }
 
-pub(super) fn temporary_path(path: &Path) -> PathBuf {
+pub(crate) fn temporary_path(path: &Path) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

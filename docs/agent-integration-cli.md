@@ -1,6 +1,9 @@
 # Agent Integration CLI：统一接入通知、MCP 与 Skills
 
-> 状态：已实现
+> 状态：已实现（MCP 部分已进入下线流程）
+>
+> 2026-12：工具层改为 **CLI + Skills**，`kumu` 命令成为唯一入口；MCP 的注册与实现已移除，只留一个应答旧客户端的空壳。见 [agent-tools-cli-only.md](agent-tools-cli-only.md)。
+> 本文中「MCP 优先」「MCP 配置」等描述只代表当时的设计。
 
 ## 1. 问题与目标
 
@@ -8,7 +11,7 @@
 
 1. **通知（Hooks / 原生扩展）**：仅在设置页 UI 里逐个开启/关闭；
 2. **MCP**：随设置页通知开启时附带注册，或手动执行 `kumu mcp install [agent|all]`；且在非 Kumu 终端/IDE 中启动 Agent 时，Kumu MCP 仍会暴露全部 11 个工具，白白消耗上下文 token；
-3. **Skills**：应用本体不管理，用户必须额外安装 Node 并手动执行 `npx skills add yankewei/kumu`，Kumu 升级后 Skill 容易与 CLI/MCP 版本漂移，且内容与 MCP 工具存在重复。
+3. **Skills**：应用本体不管理，用户得自己在各 Agent 的 skills 目录里放一份 `SKILL.md`，Kumu 升级后容易与 CLI 版本漂移，且内容与工具描述存在重复。
 
 本方案的目标是把三项能力收口到 **一个极简 CLI 入口 + 一套共享 Rust 托管引擎**：
 
@@ -170,9 +173,9 @@ const SKILLS: [(&str, &str); 2] = [
 - `codex` 使用的 `$HOME/.agents/skills/<skill>` 与 `claude` 使用的 `~/.claude/skills/<skill>` 在发现层可能跨 Agent 可见（这是各 Agent 自身扫描约定所致，在文档中如实说明）；
 - 当两个 Agent 映射到同一物理路径（例如 `pi` 和 `omp` 共用 `PI_CODING_AGENT_DIR`），或卸载 `codex` 时，仅当没有其他仍处于接入状态的 Agent 依赖同一路径时才移除该软链；执行无参 `kumu integration uninstall` 时全部清理。
 
-### 4.3 `npx skills add` 旧副本自动迁移与安全守卫
+### 4.3 手工安装旧副本的自动迁移与安全守卫
 
-复用 `is_under_managed(path, managed_skills_dir)` 保护用户文件，同时平滑迁移早期通过 `npx skills add yankewei/kumu` 安装的副本：
+复用 `is_under_managed(path, managed_skills_dir)` 保护用户文件，同时平滑迁移早期手工放进 skills 目录的同名副本：
 
 - **识别 Kumu 旧副本**：若目标路径已存在且不是 Kumu 托管软链（如真实目录或指向 `~/.agents/skills/` 之外的旧软链），检查 `<target>/SKILL.md`：
   - YAML frontmatter 中 `name:` 严格匹配当前 skill 名（`kumu-panes` 或 `kumu-artifacts`），且正文包含 Kumu 特征标记（`KUMU_APP_BINARY` 或 `kumu pane` / `kumu artifact`）；
@@ -276,7 +279,7 @@ pub struct IntegrationDetail {
 
 | 风险 | 对策 |
 | --- | --- |
-| 老用户已用 `npx skills add yankewei/kumu` 装过同名目录 | 校验 `SKILL.md` frontmatter `name` 与 Kumu 特征后自动迁移为托管软链；非 Kumu 自有文件坚决拒绝覆盖 |
+| 老用户手工装过同名目录（旧版本的引导方式） | 校验 `SKILL.md` frontmatter `name` 与 Kumu 特征后自动迁移为托管软链；非 Kumu 自有文件坚决拒绝覆盖 |
 | 老用户升级后启动 Kumu 被静默安装 Skills | `refresh_installed()` 按组件判断，只刷新本来就已存在的组件，不静默新增 |
 | `codex` 的 `~/.agents/skills` 被其他 Agent 共享读取 | 卸载时做引用检查，有其他接入 Agent 依赖时不误删；文档明确说明跨 Agent 可见 |
 | 外部 IDE/终端启动 Agent 拉起 `kumu-mcp` | 非 Kumu 环境 `initialize.instructions` 省略、`tools/list` 返回 `[]`、`tools/call` 返回 `isError` |
@@ -288,7 +291,7 @@ pub struct IntegrationDetail {
 ## 9. 验证计划
 
 1. **单元测试**：
-   - `skills.rs`：纯函数路径解析（`codex -> ~/.agents/skills`、`agy -> ~/.gemini/config/skills` 等）；安装/幂等/内容过期（`NeedsRepair`）/卸载；`npx skills` 旧副本自动迁移与用户自定义文件安全拒绝；
+   - `skills.rs`：纯函数路径解析（`codex -> ~/.agents/skills`、`agy -> ~/.gemini/config/skills` 等）；安装/幂等/内容过期（`NeedsRepair`）/卸载；手工安装旧副本的自动迁移与用户自定义文件安全拒绝；
    - `integration/mod.rs`：聚合 `status()` 矩阵（三项各种组合，确保无提前返回 bug）；`refresh_installed()` 不静默安装缺失 Skills；
    - `control/mcp.rs`：Kumu 内返回 11 个工具，非 Kumu 环境 `initialize.instructions` 省略、`tools/list` 返回空、`tools/call` 返回 `isError`；
    - `control/cli_integration.rs`：参数解析、退出码、`install` 无参仅处理 `installed == true`（用 `*_BIN` 覆盖隔离本机环境）。

@@ -66,6 +66,17 @@ pub fn open(
     if !is_login_shell(program, args) {
         super::shell_env::apply(&mut cmd);
     }
+    // `kumu` has to resolve in every pane: the skills tell an agent to run it,
+    // and permission allowlists match that exact command string. A login shell
+    // rebuilds PATH from /etc/paths.d through path_helper, which appends the
+    // inherited PATH instead of dropping it, so the entry survives — only its
+    // position is no longer guaranteed first.
+    if let Some(bin) = crate::control::cli_shim::bin_dir()
+        && let Some(base) = super::shell_env::cached_path().or_else(|| std::env::var_os("PATH"))
+        && let Some(path) = super::shell_env::prefix_path(Some(&base), &bin)
+    {
+        cmd.env("PATH", path);
+    }
     cmd.env("KUMU_TERMINAL", "1");
     cmd.env(SESSION_TOKEN_ENV, session_token);
     // Which pane this process runs in. An agent inside it uses the id to ask

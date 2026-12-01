@@ -17,6 +17,7 @@ use super::{MAX_RESPONSE_BYTES, PID_ENV, REPLY_TIMEOUT, pane_socket_path};
 /// kumu pane read right --history 200 --tail 40
 /// kumu pane split right --agent codex --prompt "review the diff"
 /// kumu pane send right "review the diff"
+/// kumu pane send right - <<'EOF'      # multi-line text, no quoting
 /// ```
 ///
 /// `None` means the arguments are not this CLI's, so `main` continues into the
@@ -54,6 +55,7 @@ usage:
   kumu pane scroll up|down [TARGET] [--lines N] [--col C] [--row R] [--json]
   kumu pane split right|down --agent <id> [--prompt TEXT] [--json]
   kumu pane send <TARGET> <TEXT...> [--no-enter] [--json]
+  kumu pane send <TARGET> -|--stdin [--no-enter] [--json]
   kumu pane wait <TARGET> [--timeout SECS] [--next] [--json]
   kumu pane close <TARGET> [--self] [--json]
   kumu artifact <publish|list|path|open|remove> ...   (see kumu artifact --help)
@@ -64,12 +66,60 @@ TARGET is a pane id, left/right/up/down (relative to $KUMU_PANE), or focused
 (the default). --history N reads N scrollback rows; --tail N keeps the last N
 lines of the answer. A split starts an agent in the new pane; its --prompt is
 sent once that agent has drawn its own prompt. In send, -- makes everything
-after it text, so it may start with a dash. wait blocks until the target agent
-enters waiting/completed/failed or exits (--next waits for the next transition).";
+after it text, so it may start with a dash; `<TARGET> -` reads the text from
+stdin, which is how a heredoc sends multi-line prompts without quoting. wait
+blocks until the target agent enters waiting/completed/failed or exits (--next
+waits for the next transition).";
 
 pub(super) fn usage_error(message: &str) -> i32 {
     eprintln!("kumu: {message}\n{USAGE}");
     2
+}
+
+/// A failure reported to the caller: a stable `kind` plus a human message.
+///
+/// `kind` mirrors the app's own error kinds (`notAgent`, `refuseSelf`,
+/// `agentNotInstalled`, `paneGone`, …), so a skill can branch on it instead of
+/// matching English prose.
+#[derive(Debug)]
+pub(super) struct CliError {
+    pub kind: String,
+    pub message: String,
+}
+
+impl CliError {
+    pub(super) fn new(kind: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.kind, self.message)
+    }
+}
+
+/// Sort an error from the app into an exit code.
+///
+/// The split only has to be coarse: an agent reads the first line of stderr
+/// (`kumu: <kind>: <message>`) when it wants detail, and needs the exit code to
+/// tell "this cannot work from here, tell the user" apart from "that call
+/// failed, maybe try another target".
+fn exit_code(kind: &str) -> i32 {
+    match kind {
+        // Not inside a Kumu pane, or the Kumu that started it is gone.
+        "unavailable" => 3,
+        _ => 1,
+    }
+}
+
+/// Report an error from the app and return its exit code.
+pub(super) fn fail(error: CliError) -> i32 {
+    eprintln!("kumu: {}: {}", error.kind, error.message);
+    exit_code(&error.kind)
 }
 
 pub(super) fn runtime_error(message: &str) -> i32 {
@@ -129,8 +179,8 @@ pub(super) fn flags(args: &[String]) -> Result<(bool, Vec<String>), i32> {
 /// There is no default address: a process that Kumu did not spawn has no
 /// instance to talk to, and guessing one is how a command lands in the wrong
 /// window.
-pub(super) fn call(request: &Request) -> Result<Value, String> {
-    let path = pane_socket_path()?;
+pub(super) fn call(request: &Request) -> Result<Value, CliError> {
+    let path = pane_socket_path().map_err(|message| CliError::new("unavailable", message))?;
     call_at_instance(&path, request, caller_instance())
 }
 
@@ -146,24 +196,29 @@ pub(super) fn call_at_instance(
     path: &Path,
     request: &Request,
     instance: Option<u32>,
-) -> Result<Value, String> {
-    let mut stream = UnixStream::connect(path).map_err(|error| match instance {
-        Some(pid) => format!(
-            "the Kumu that started this pane (pid {pid}) is no longer running: cannot reach {}: {error}\nreopen the pane, or the window",
-            path.display()
-        ),
-        None => format!("cannot reach kumu at {}: {error}", path.display()),
+) -> Result<Value, CliError> {
+    let mut stream = UnixStream::connect(path).map_err(|error| {
+        let message = match instance {
+            Some(pid) => format!(
+                "the Kumu that started this pane (pid {pid}) is no longer running: cannot reach {}: {error}\nreopen the pane, or the window",
+                path.display()
+            ),
+            None => format!("cannot reach kumu at {}: {error}", path.display()),
+        };
+        CliError::new("unavailable", message)
     })?;
     let body = serde_json::to_string(&RequestLine {
         pid: instance,
         request: request.clone(),
     })
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| CliError::new("internal", error.to_string()))?;
     let _ = stream.set_write_timeout(Some(REPLY_TIMEOUT));
     stream
         .write_all(format!("{body}\n").as_bytes())
         .and_then(|()| stream.flush())
-        .map_err(|error| format!("cannot send the request: {error}"))?;
+        .map_err(|error| {
+            CliError::new("unavailable", format!("cannot send the request: {error}"))
+        })?;
     // The server gives up on a busy app after REPLY_TIMEOUT (or wait timeout
     // for `pane wait`); wait a little past that so its error reaches the user
     // instead of a silent hang.
@@ -177,12 +232,15 @@ pub(super) fn call_at_instance(
     let mut line = String::new();
     let n = BufReader::new(stream.take(MAX_RESPONSE_BYTES))
         .read_line(&mut line)
-        .map_err(|error| format!("kumu did not answer: {error}"))?;
+        .map_err(|error| CliError::new("timeout", format!("kumu did not answer: {error}")))?;
     if n == 0 {
-        return Err("kumu closed the connection before replying".to_string());
+        return Err(CliError::new(
+            "unavailable",
+            "kumu closed the connection before replying",
+        ));
     }
-    let reply: Value =
-        serde_json::from_str(line.trim()).map_err(|error| format!("bad reply: {error}"))?;
+    let reply: Value = serde_json::from_str(line.trim())
+        .map_err(|error| CliError::new("internal", format!("bad reply: {error}")))?;
     if let Some(expected) = instance
         && reply["pid"].as_u64() != Some(u64::from(expected))
     {
@@ -191,17 +249,20 @@ pub(super) fn call_at_instance(
         let served_by = reply["pid"]
             .as_u64()
             .map_or_else(|| "another process".to_string(), |pid| format!("pid {pid}"));
-        return Err(format!(
-            "the socket at {} is served by {served_by}, but {PID_ENV} says pid {expected}.\n\
-             If you pointed {socket} at this instance on purpose, unset {PID_ENV}; otherwise this is a bug — please report it",
-            path.display(),
-            socket = super::SOCKET_ENV,
+        return Err(CliError::new(
+            "internal",
+            format!(
+                "the socket at {} is served by {served_by}, but {PID_ENV} says pid {expected}.\n\
+                 If you pointed {socket} at this instance on purpose, unset {PID_ENV}; otherwise this is a bug — please report it",
+                path.display(),
+                socket = super::SOCKET_ENV,
+            ),
         ));
     }
     if reply["ok"].as_bool() != Some(true) {
         let kind = reply["error"].as_str().unwrap_or("error");
         let message = reply["message"].as_str().unwrap_or("no detail");
-        return Err(format!("{kind}: {message}"));
+        return Err(CliError::new(kind, message));
     }
     Ok(reply["result"].clone())
 }

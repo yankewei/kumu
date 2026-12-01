@@ -1,22 +1,27 @@
-//! Automatic MCP server registration for supported coding agents.
+//! Cleanup for the MCP registrations older Kumu versions wrote.
 //!
-//! Writes a stable wrapper executable at `~/.kumu/bin/kumu-mcp` that delegates
-//! to `"$KUMU_APP_BINARY" mcp`, falling back to the Kumu binary that last
-//! launched (then the installed app) when invoked outside a Kumu pane,
-//! then registers it non-destructively into each agent's MCP configuration file:
+//! Kumu's tools are the `kumu` CLI plus the `kumu-panes` / `kumu-artifacts`
+//! skills (see `docs/agent-tools-cli-only.md`); nothing is registered any more.
+//! But a config that still starts `~/.kumu/bin/kumu-mcp` makes every agent
+//! session log a failing server, so upgrading removes both the entry and the
+//! wrapper:
+//!
 //! - Claude Code: `~/.claude.json` (`mcpServers.kumu`)
 //! - Cursor CLI:  `~/.cursor/mcp.json` (`mcpServers.kumu`)
 //! - Antigravity: `~/.gemini/antigravity/mcp_config.json` (`mcpServers.kumu`)
 //! - OpenCode:    `~/.config/opencode/opencode.json` (`mcp.kumu`)
 //! - Grok Build:  `~/.grok/mcp.json` (`mcpServers.kumu`)
 //! - Codex:       `~/.codex/config.toml` (`[mcp_servers.kumu]`)
+//!
+//! Only an entry whose command is Kumu's own wrapper is touched. A server the
+//! user wrote themselves under the same name is left exactly where it is.
 
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use jsonc_parser::ParseOptions;
-use jsonc_parser::cst::{CstInputValue, CstRootNode};
+use jsonc_parser::cst::CstRootNode;
 use serde_json::{Value, json};
 
 use super::hooks::temporary_path;
@@ -24,7 +29,7 @@ use super::{Status, non_empty_env_path};
 
 const MCP_SERVER_KEY: &str = "kumu";
 
-/// Agents that support external MCP configuration files managed by Kumu.
+/// Agents whose config used to hold a Kumu MCP registration.
 pub const MCP_AGENTS: [&str; 6] = ["claude", "codex", "cursor", "agy", "opencode", "grok"];
 
 pub fn mcp_agents() -> &'static [&'static str] {
@@ -44,82 +49,15 @@ fn home_dir() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("无法确定用户主目录（HOME 未设置）"))
 }
 
-/// Stable executable wrapper path (`~/.kumu/bin/kumu-mcp`).
+/// Where the retired wrapper lives (`~/.kumu/bin/kumu-mcp`).
 pub fn mcp_wrapper_path() -> io::Result<PathBuf> {
     Ok(home_dir()?.join(".kumu/bin/kumu-mcp"))
 }
 
-/// Where the installed app bundle lives when Kumu is not started from one.
-const INSTALLED_APP_BINARY: &str = "/Applications/Kumu.app/Contents/MacOS/kumu";
-
-/// Ensure `~/.kumu/bin/kumu-mcp` exists, is executable, and falls back to the
-/// current Kumu binary (then the installed app) when invoked outside a Kumu
-/// terminal pane.
-pub fn ensure_mcp_wrapper() -> io::Result<PathBuf> {
-    let wrapper = mcp_wrapper_path()?;
-    let script = wrapper_script(&wrapper_binaries());
-    if std::fs::read_to_string(&wrapper).ok().as_deref() == Some(script.as_str()) {
-        return Ok(wrapper);
-    }
-    if let Some(parent) = wrapper.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = temporary_path(&wrapper);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o755)
-        .open(&tmp)?;
-    let write_res = (|| {
-        file.write_all(script.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, &wrapper)
-    })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    write_res?;
-    Ok(wrapper)
-}
-
-/// Binaries the wrapper tries when `$KUMU_APP_BINARY` is unset or stale: the
-/// binary that wrote this wrapper, then the installed app bundle.
-fn wrapper_binaries() -> Vec<String> {
-    let mut candidates: Vec<String> = std::env::current_exe()
-        .ok()
-        .filter(|path| path.is_absolute())
-        .map(|path| path.to_string_lossy().into_owned())
-        .into_iter()
-        .collect();
-    if !candidates.iter().any(|path| path == INSTALLED_APP_BINARY) {
-        candidates.push(INSTALLED_APP_BINARY.to_string());
-    }
-    candidates
-}
-
-/// The wrapper script. Candidates are tried in order and only an executable
-/// one is used, so a dev build that was deleted (a removed worktree) does not
-/// leave every agent's Kumu MCP server broken.
-fn wrapper_script(candidates: &[String]) -> String {
-    let list = candidates
-        .iter()
-        .map(|path| format!(" '{}'", path.replace('\'', "'\\''")))
-        .collect::<String>();
-    format!(
-        "#!/bin/sh\n\
-         # Managed by Kumu. Runs Kumu's stdio MCP server.\n\
-         if [ -n \"${{KUMU_APP_BINARY:-}}\" ] && [ -x \"$KUMU_APP_BINARY\" ]; then\n\
-           exec \"$KUMU_APP_BINARY\" mcp \"$@\"\n\
-         fi\n\
-         for kumu_bin in{list}; do\n\
-           if [ -x \"$kumu_bin\" ]; then\n\
-             exec \"$kumu_bin\" mcp \"$@\"\n\
-           fi\n\
-         done\n\
-         echo 'kumu-mcp: no runnable Kumu binary; set KUMU_APP_BINARY' >&2\n\
-         exit 127\n"
-    )
+/// Whether a command string is the retired wrapper, by path rather than by
+/// name: a user's own `kumu-mcp` elsewhere is none of Kumu's business.
+fn points_at_wrapper(command: &str, wrapper: &str) -> bool {
+    command == wrapper || command.ends_with("/.kumu/bin/kumu-mcp")
 }
 
 fn config_path(agent: &str) -> io::Result<PathBuf> {
@@ -138,7 +76,7 @@ fn config_path(agent: &str) -> io::Result<PathBuf> {
             .unwrap_or_else(|| home.join(".config"))
             .join("opencode/opencode.json"),
         "grok" => home.join(".grok/mcp.json"),
-        _ => return Err(io::Error::other("不支持该 Agent 的 MCP 自动注册")),
+        _ => return Err(io::Error::other("不支持该 Agent 的 MCP 清理")),
     };
     Ok(path)
 }
@@ -152,8 +90,8 @@ pub fn mcp_status(agent: &str) -> io::Result<Status> {
     let path = config_path(agent)?;
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Status::Missing),
-        Err(err) => return Err(err),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Status::Missing),
+        Err(error) => return Err(error),
     };
     if agent == "codex" {
         return Ok(codex_toml_status(&text, &wrapper_str));
@@ -163,16 +101,6 @@ pub fn mcp_status(agent: &str) -> io::Result<Status> {
         .to_serde_value()
         .ok_or_else(|| io::Error::other("无效的 MCP 配置文件"))?;
     Ok(json_mcp_status(&value, agent, &wrapper_str))
-}
-
-pub fn install_mcp(agent: &str) -> io::Result<()> {
-    if !supports_mcp(agent) {
-        return Ok(());
-    }
-    let wrapper = ensure_mcp_wrapper()?;
-    let wrapper_str = wrapper.to_string_lossy();
-    let path = config_path(agent)?;
-    update_mcp_file(&path, agent, &wrapper_str, false)
 }
 
 pub fn uninstall_mcp(agent: &str) -> io::Result<()> {
@@ -185,47 +113,42 @@ pub fn uninstall_mcp(agent: &str) -> io::Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    update_mcp_file(&path, agent, &wrapper_str, true)
-}
-
-/// Refresh the wrapper script at startup when it already exists so moving or
-/// upgrading Kumu.app keeps all agent MCP registrations working automatically.
-pub fn refresh_mcp_wrapper() {
-    if let Ok(path) = mcp_wrapper_path()
-        && path.exists()
-        && let Err(error) = ensure_mcp_wrapper()
-    {
-        eprintln!("[agent] 刷新 kumu-mcp 包装脚本失败：{error}");
-    }
-}
-
-fn update_mcp_file(path: &Path, agent: &str, wrapper: &str, remove: bool) -> io::Result<()> {
-    let original = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if remove {
-                return Ok(());
-            }
-            if agent == "codex" {
-                String::new()
-            } else {
-                "{}\n".to_string()
-            }
-        }
-        Err(err) => return Err(err),
-    };
-
     let updated = if agent == "codex" {
-        edit_codex_toml(&original, wrapper, remove)
+        let text = std::fs::read_to_string(&path)?;
+        edit_codex_toml(&text, &wrapper_str)
     } else {
-        edit_json_mcp(&original, agent, wrapper, remove)?
+        let text = std::fs::read_to_string(&path)?;
+        edit_json_mcp(&text, agent, &wrapper_str)?
     };
+    write_if_changed(&path, &updated)
+}
 
-    if updated == original && path.exists() {
-        return Ok(());
+/// Delete the retired `kumu-mcp` wrapper once no agent config references it.
+///
+/// A config that cannot be read counts as a reference: leaving a dead script is
+/// less damaging than deleting one that is still pointed at.
+pub fn remove_mcp_wrapper_if_unused() {
+    let still_used = mcp_agents()
+        .iter()
+        .any(|agent| !matches!(mcp_status(agent), Ok(Status::Missing)));
+    if !still_used {
+        remove_mcp_wrapper();
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+}
+
+fn remove_mcp_wrapper() {
+    if let Ok(path) = mcp_wrapper_path() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("[agent] 删除 kumu-mcp 包装脚本失败：{error}"),
+        }
+    }
+}
+
+fn write_if_changed(path: &Path, updated: &str) -> io::Result<()> {
+    if std::fs::read_to_string(path).ok().as_deref() == Some(updated) {
+        return Ok(());
     }
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mode = std::fs::metadata(&target)
@@ -235,22 +158,24 @@ fn update_mcp_file(path: &Path, agent: &str, wrapper: &str, remove: bool) -> io:
             m.permissions().mode() & 0o777
         })
         .unwrap_or(0o600);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let tmp = temporary_path(&target);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(mode)
         .open(&tmp)?;
-    let res = (|| {
+    let result = (|| {
         file.write_all(updated.as_bytes())?;
         file.sync_all()?;
-        drop(file);
         std::fs::rename(&tmp, &target)
     })();
-    if res.is_err() {
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    res
+    result
 }
 
 fn mcp_parent_key(agent: &str) -> &'static str {
@@ -280,144 +205,136 @@ fn mcp_entry_value(agent: &str, wrapper: &str) -> Value {
     }
 }
 
-fn mcp_entry_cst(agent: &str, wrapper: &str) -> CstInputValue {
+fn entry_command(entry: &Value, agent: &str) -> Option<String> {
     match agent {
-        "opencode" => CstInputValue::Object(vec![
-            ("type".into(), CstInputValue::String("local".into())),
-            (
-                "command".into(),
-                CstInputValue::Array(vec![CstInputValue::String(wrapper.into())]),
-            ),
-            ("enabled".into(), CstInputValue::Bool(true)),
-        ]),
-        "claude" => CstInputValue::Object(vec![
-            ("type".into(), CstInputValue::String("stdio".into())),
-            ("command".into(), CstInputValue::String(wrapper.into())),
-            ("args".into(), CstInputValue::Array(Vec::new())),
-        ]),
-        _ => CstInputValue::Object(vec![
-            ("command".into(), CstInputValue::String(wrapper.into())),
-            ("args".into(), CstInputValue::Array(Vec::new())),
-        ]),
+        "opencode" => entry
+            .get("command")
+            .and_then(Value::as_array)
+            .and_then(|command| command.first())
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        _ => entry
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     }
 }
 
+/// Whether the entry is Kumu's: same name *and* pointing at the wrapper. A
+/// same-named server with a different command is someone else's.
+fn is_kumu_entry(entry: &Value, agent: &str, wrapper: &str) -> bool {
+    entry_command(entry, agent).is_some_and(|command| points_at_wrapper(&command, wrapper))
+}
+
 fn json_mcp_status(root: &Value, agent: &str, wrapper: &str) -> Status {
-    let parent = mcp_parent_key(agent);
-    let Some(entry) = root.get(parent).and_then(|obj| obj.get(MCP_SERVER_KEY)) else {
+    let Some(entry) = root
+        .get(mcp_parent_key(agent))
+        .and_then(|servers| servers.get(MCP_SERVER_KEY))
+    else {
         return Status::Missing;
     };
-    let expected = mcp_entry_value(agent, wrapper);
-    if *entry == expected {
+    if !is_kumu_entry(entry, agent, wrapper) {
+        return Status::Missing;
+    }
+    if *entry == mcp_entry_value(agent, wrapper) {
         Status::Registered
     } else {
         Status::NeedsRepair
     }
 }
 
-fn edit_json_mcp(text: &str, agent: &str, wrapper: &str, remove: bool) -> io::Result<String> {
+/// Remove Kumu's `mcpServers.kumu` entry, keeping the file's comments, other
+/// servers and formatting.
+pub(super) fn edit_json_mcp(text: &str, agent: &str, wrapper: &str) -> io::Result<String> {
     let root = CstRootNode::parse(text, &ParseOptions::default()).map_err(io::Error::other)?;
     let object = root
         .object_value()
         .ok_or_else(|| io::Error::other("MCP 配置必须是 JSON 对象，未覆盖原文件"))?;
     let parent_key = mcp_parent_key(agent);
-
-    if remove {
-        let Some(servers) = object.object_value(parent_key) else {
-            return Ok(text.to_string());
-        };
-        let Some(prop) = servers.get(MCP_SERVER_KEY) else {
-            return Ok(text.to_string());
-        };
-        prop.remove();
-        if servers.properties().is_empty()
-            && let Some(parent_prop) = object.get(parent_key)
-        {
-            parent_prop.remove();
-        }
-        return Ok(root.to_string());
+    let Some(servers) = object.object_value(parent_key) else {
+        return Ok(text.to_string());
+    };
+    let Some(prop) = servers.get(MCP_SERVER_KEY) else {
+        return Ok(text.to_string());
+    };
+    let ours = prop
+        .to_serde_value()
+        .is_some_and(|entry| is_kumu_entry(&entry, agent, wrapper));
+    if !ours {
+        return Ok(text.to_string());
     }
-
-    let servers = object
-        .object_value_or_create(parent_key)
-        .ok_or_else(|| io::Error::other(format!("{parent_key} 必须是对象，未覆盖原文件")))?;
-    let expected = mcp_entry_cst(agent, wrapper);
-    if let Some(prop) = servers.get(MCP_SERVER_KEY) {
-        prop.set_value(expected);
-    } else {
-        servers.append(MCP_SERVER_KEY, expected);
+    prop.remove();
+    if servers.properties().is_empty()
+        && let Some(parent_prop) = object.get(parent_key)
+    {
+        parent_prop.remove();
     }
     Ok(root.to_string())
 }
 
 fn codex_toml_status(text: &str, wrapper: &str) -> Status {
+    match codex_toml_section(text, wrapper) {
+        None => Status::Missing,
+        // The section exists but names another command: not Kumu's to remove.
+        Some(false) => Status::Missing,
+        Some(true) => Status::NeedsRepair,
+    }
+}
+
+/// Whether `[mcp_servers.kumu]` is present and points at the wrapper.
+/// `None` means there is no such section at all.
+fn codex_toml_section(text: &str, wrapper: &str) -> Option<bool> {
     let mut in_section = false;
-    let mut found_section = false;
-    let mut command_matches = false;
+    let mut found = false;
+    let mut points_at_kumu = None;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             in_section = trimmed == "[mcp_servers.kumu]";
-            if in_section {
-                found_section = true;
-            }
+            found |= in_section;
             continue;
         }
         if in_section
             && let Some(rest) = trimmed.strip_prefix("command")
-            && let Some(val) = rest.trim_start().strip_prefix('=')
+            && let Some(value) = rest.trim_start().strip_prefix('=')
         {
-            let cleaned = val.trim().trim_matches('"').trim_matches('\'');
-            if cleaned == wrapper {
-                command_matches = true;
-            }
+            let cleaned = value.trim().trim_matches('"').trim_matches('\'');
+            points_at_kumu = Some(points_at_wrapper(cleaned, wrapper));
         }
     }
-    if !found_section {
-        Status::Missing
-    } else if command_matches {
-        Status::Registered
-    } else {
-        Status::NeedsRepair
+    if !found {
+        return None;
     }
+    Some(points_at_kumu.unwrap_or(false))
 }
 
-fn edit_codex_toml(text: &str, wrapper: &str, remove: bool) -> String {
-    // Strip any existing `[mcp_servers.kumu]` section up to the next `[...]` header.
+/// Drop Kumu's `[mcp_servers.kumu]` section, keeping every other table.
+pub(super) fn edit_codex_toml(text: &str, wrapper: &str) -> String {
+    if codex_toml_section(text, wrapper) != Some(true) {
+        return text.to_string();
+    }
     let mut kept: Vec<&str> = Vec::new();
     let mut skipping = false;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if trimmed == "[mcp_servers.kumu]" {
-                skipping = true;
+            skipping = trimmed == "[mcp_servers.kumu]";
+            if skipping {
                 continue;
             }
-            skipping = false;
         }
         if !skipping {
             kept.push(line);
         }
     }
-    while kept.last().is_some_and(|l| l.trim().is_empty()) {
+    while kept.last().is_some_and(|line| line.trim().is_empty()) {
         kept.pop();
     }
-
-    if remove {
-        if kept.is_empty() {
-            return String::new();
-        }
-        let mut out = kept.join("\n");
-        out.push('\n');
-        return out;
+    if kept.is_empty() {
+        return String::new();
     }
-
-    let escaped = wrapper.replace('\\', "\\\\").replace('"', "\\\"");
     let mut out = kept.join("\n");
-    if !out.is_empty() {
-        out.push_str("\n\n");
-    }
-    out.push_str(&format!("[mcp_servers.kumu]\ncommand = \"{escaped}\"\n"));
+    out.push('\n');
     out
 }
 
@@ -425,73 +342,60 @@ fn edit_codex_toml(text: &str, wrapper: &str, remove: bool) -> String {
 mod tests {
     use super::*;
 
+    const WRAPPER: &str = "/Users/me/.kumu/bin/kumu-mcp";
+
     #[test]
-    fn json_mcp_edit_preserves_comments_and_other_servers() {
+    fn json_cleanup_keeps_comments_and_other_servers() {
         let original = r#"{
   // User comment
   "mcpServers": {
+    "kumu": { "type": "stdio", "command": "/Users/me/.kumu/bin/kumu-mcp", "args": [] },
     "other": { "command": "npx", "args": ["-y", "other"] }
   }
 }
 "#;
-        let wrapper = "/Users/me/.kumu/bin/kumu-mcp";
-        let installed = edit_json_mcp(original, "claude", wrapper, false).expect("install");
-        assert!(installed.contains("// User comment"));
-        assert!(installed.contains("\"other\""));
-        assert!(installed.contains(wrapper));
+        let removed = edit_json_mcp(original, "claude", WRAPPER).expect("remove");
+        assert!(removed.contains("// User comment"), "{removed}");
+        assert!(removed.contains("\"other\""), "{removed}");
+        assert!(!removed.contains(WRAPPER), "{removed}");
 
-        let parsed = CstRootNode::parse(&installed, &ParseOptions::default())
+        let parsed = CstRootNode::parse(&removed, &ParseOptions::default())
             .expect("jsonc")
             .to_serde_value()
             .expect("value");
+        assert_eq!(json_mcp_status(&parsed, "claude", WRAPPER), Status::Missing);
+    }
+
+    #[test]
+    fn a_same_named_server_with_another_command_is_left_alone() {
+        let original = r#"{"mcpServers":{"kumu":{"command":"/opt/other/kumu"}}}"#;
         assert_eq!(
-            json_mcp_status(&parsed, "claude", wrapper),
-            Status::Registered
+            edit_json_mcp(original, "claude", WRAPPER).expect("no-op"),
+            original
         );
-
-        let removed = edit_json_mcp(&installed, "claude", wrapper, true).expect("remove");
-        assert!(removed.contains("\"other\""));
-        assert!(!removed.contains(wrapper));
-    }
-
-    #[test]
-    fn codex_toml_edit_round_trips_cleanly() {
-        let original = "# keep me\nmodel = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"other\"\n";
-        let wrapper = "/Users/me/.kumu/bin/kumu-mcp";
-        let installed = edit_codex_toml(original, wrapper, false);
-        assert_eq!(codex_toml_status(&installed, wrapper), Status::Registered);
-        assert!(installed.contains("# keep me"));
-        assert!(installed.contains("[mcp_servers.other]"));
-
-        let removed = edit_codex_toml(&installed, wrapper, true);
-        assert_eq!(codex_toml_status(&removed, wrapper), Status::Missing);
-        assert!(removed.contains("[mcp_servers.other]"));
-        assert!(!removed.contains("[mcp_servers.kumu]"));
-    }
-
-    #[test]
-    fn wrapper_script_tries_each_candidate_and_can_fail_loudly() {
-        let candidates = vec![
-            "/Users/me/.herdr/worktrees/kumu/x/target/debug/kumu".to_string(),
-            INSTALLED_APP_BINARY.to_string(),
-        ];
-        let script = wrapper_script(&candidates);
-        assert!(script.starts_with("#!/bin/sh\n"));
-        assert!(script.contains(
-            "for kumu_bin in '/Users/me/.herdr/worktrees/kumu/x/target/debug/kumu' \
-             '/Applications/Kumu.app/Contents/MacOS/kumu'; do\n"
-        ));
-        assert!(script.contains("if [ -x \"$kumu_bin\" ]; then"));
-        assert!(script.contains("exit 127"));
-        assert!(script.ends_with("\n"));
-    }
-
-    #[test]
-    fn wrapper_script_escapes_single_quotes_in_paths() {
-        let script = wrapper_script(&["/Users/it's kumu/bin/kumu".to_string()]);
-        assert!(
-            script.contains("'/Users/it'\\''s kumu/bin/kumu'"),
-            "{script}"
+        let parsed = CstRootNode::parse(original, &ParseOptions::default())
+            .expect("jsonc")
+            .to_serde_value();
+        assert_eq!(
+            json_mcp_status(&parsed.expect("value"), "claude", WRAPPER),
+            Status::Missing
         );
+    }
+
+    #[test]
+    fn codex_cleanup_keeps_the_rest_of_the_file() {
+        let original = "# keep me\nmodel = \"gpt-5\"\n\n[mcp_servers.kumu]\ncommand = \"/Users/me/.kumu/bin/kumu-mcp\"\n\n[mcp_servers.other]\ncommand = \"other\"\n";
+        assert_eq!(codex_toml_status(original, WRAPPER), Status::NeedsRepair);
+        let removed = edit_codex_toml(original, WRAPPER);
+        assert!(removed.contains("# keep me"), "{removed}");
+        assert!(removed.contains("[mcp_servers.other]"), "{removed}");
+        assert!(!removed.contains("[mcp_servers.kumu]"), "{removed}");
+        assert_eq!(codex_toml_status(&removed, WRAPPER), Status::Missing);
+    }
+
+    #[test]
+    fn codex_cleanup_ignores_a_same_named_section_from_another_tool() {
+        let original = "[mcp_servers.kumu]\ncommand = \"/opt/other/kumu\"\n";
+        assert_eq!(edit_codex_toml(original, WRAPPER), original);
     }
 }

@@ -27,7 +27,7 @@
   <a href="#为什么用-kumu">核心功能</a> ·
   <a href="#支持的编码-agent">支持的 Agent</a> ·
   <a href="#常用快捷键">快捷键</a> ·
-  <a href="#进阶cli-与-mcp">CLI & MCP</a> ·
+  <a href="#进阶cli-与-skills">CLI & Skills</a> ·
   <a href="#faq">FAQ</a>
 </p>
 
@@ -50,7 +50,7 @@
 
 ### 2. 一键接入本机 Agent
 首次打开 Kumu 会自动弹出 **4 步新手引导**（随时可通过 `⌘K` →「打开新手引导」重开），带你完成：
-- 自动检测并一键接入本机已安装的编码 Agent（**通知 + MCP + Skills 一次配齐**）；
+- 自动检测并一键接入本机已安装的编码 Agent（**通知 + 权限 + Skills 一次配齐**）；
 - 开启并测试 macOS 后台通知权限；
 - 选择项目目录、打开第一个 Agent 窗格并预览 Artifacts 阅读页。
 
@@ -94,7 +94,7 @@ kumu integration install
 <tr>
 <td width="40%" valign="middle">
 <h3>让 Agent 之间互相协作</h3>
-接入内置 MCP 与 Skills 后，一个 Agent 可以读取相邻窗格的输出、在旁边拆分新 Agent 派发任务、阻塞等待结果，甚至做多 Agent 代码审查。
+接入内置 CLI 与 Skills 后，一个 Agent 可以读取相邻窗格的输出、在旁边拆分新 Agent 派发任务、阻塞等待结果，甚至做多 Agent 代码审查。
 </td>
 <td width="60%">
 <img src="docs/assets/pane-cli.png" alt="Agent 跨窗格读取、拆分与协作" width="100%">
@@ -105,7 +105,7 @@ kumu integration install
 ### 更多开箱即用的能力
 
 - **Artifacts 可视化阅读**：Agent 生成的方案、报告或 HTML 原型自动归档到右侧 **Artifacts** 抽屉，Markdown 原生排版、HTML 内嵌 WebView 直接交互，不再在终端里滚动几千行文本。
-- **内置 MCP + Skills，外部零污染**：内置标准 MCP Server 与 `kumu-panes` / `kumu-artifacts` Skills，随 Kumu 版本自动同步；在外部终端或 IDE 中静默不暴露工具，不浪费上下文 token。
+- **内置 CLI + Skills，零上下文负担**：`kumu` 命令随 App 一起安装，`kumu-panes` / `kumu-artifacts` Skills 随 Kumu 版本自动同步；不常驻工具 schema，在外部终端或 IDE 中也不占用上下文。
 - **Git 历史与行级 Diff 审查**：右上角一键查看分支总览、提交历史与工作区改动；在 diff 任意行点 `+` 写审查意见，连同文件名、行号与代码上下文一键发给指定 Agent 窗格。
 - **Git Worktree 管理**：在仓库右键按分支一键创建或导入 worktree，让多个 Agent 在隔离目录并行开发；完成后支持一键安全清理。
 - **原生性能与本地隐私**：Rust + GPUI + `libghostty` 原生构建，无 Electron 内存开销；所有数据仅存在本机 `~/.kumu/kumu.db`，不上传代码、不收集遥测。
@@ -114,7 +114,7 @@ kumu integration install
 
 ## 支持的编码 Agent
 
-| Agent | 通知与状态 | 会话自动恢复 | MCP 工具 | 内嵌 Skills |
+| Agent | 通知与状态 | 会话自动恢复 | CLI 工具 | 内嵌 Skills |
 | --- | :---: | --- | :---: | :---: |
 | **Claude Code** | ✅ | `claude --resume <id>` | ✅ | ✅ |
 | **Codex** | ✅（需在 `/hooks` 信任） | `codex resume <id>` | ✅ | ✅ |
@@ -149,16 +149,16 @@ kumu integration install
 
 ---
 
-## 进阶：CLI 与 MCP
+## 进阶：CLI 与 Skills
 
-在 Kumu 窗格中，环境变量 `$KUMU_APP_BINARY` 指向 Kumu 本体，`$KUMU_PANE` 指向当前窗格 ID。
+在 Kumu 窗格中，`kumu` 一定在 `PATH` 上（指向 `~/.kumu/bin/kumu`），`$KUMU_PANE` 指向当前窗格 ID，`$KUMU_APP_BINARY` 指向 Kumu 本体（作为兜底）。
 
 ### 统一接入管理
 
 ```sh
-kumu integration install          # 为本机已安装的 Agent 一键配置通知 + MCP + Skills
+kumu integration install          # 为本机已安装的 Agent 一键配置通知 + 权限 + Skills
 kumu integration install claude   # 指定单个 Agent（支持 claude-code / agy / antigravity 等别名）
-kumu integration status           # 查看各 Agent 的通知、MCP、Skills 接入状态（支持 --json）
+kumu integration status           # 查看各 Agent 的通知、权限、Skills 接入状态（支持 --json）
 kumu integration uninstall        # 卸载全部已接入项
 ```
 
@@ -167,12 +167,14 @@ kumu integration uninstall        # 卸载全部已接入项
 
 ```sh
 # 跨窗格控制
-"$KUMU_APP_BINARY" panes                                          # 列出所有窗格
-"$KUMU_APP_BINARY" pane read right --history 200 --tail 60        # 读取右侧窗格内容
-"$KUMU_APP_BINARY" pane scroll up right                           # 滚动全屏 TUI（如 OpenCode / Claude）
-"$KUMU_APP_BINARY" pane split right --agent codex --prompt "review 当前改动"
-"$KUMU_APP_BINARY" pane wait right --timeout 300                  # 等待目标 Agent 完成或等待输入
-"$KUMU_APP_BINARY" pane send right "把单测也补上"                  # 仅允许发给 Agent 窗格
+kumu panes                                             # 列出所有窗格
+kumu pane read right --history 200 --tail 60           # 读取右侧窗格内容
+kumu pane scroll up right                              # 滚动全屏 TUI（如 OpenCode / Claude）
+kumu pane split right --agent codex --prompt "review 当前改动"
+kumu pane wait right --timeout 100                     # 等待目标 Agent 完成或等待输入
+kumu pane send right - <<'EOF'                         # 仅允许发给 Agent 窗格
+把单测也补上
+EOF
 "$KUMU_APP_BINARY" pane close right
 
 # 发布与管理 Artifacts
@@ -243,7 +245,7 @@ macOS 系统通知要求从打包后的 `Kumu.app` 启动（`cargo run` 裸二�
 
 ## 相关文档
 
-- [Agent 统一接入 CLI（Hooks + MCP + Skills）](docs/agent-integration-cli.md)
+- [Agent 统一接入 CLI（Hooks + Skills）](docs/agent-integration-cli.md)
 - [Agent 通知接入原理](docs/agent-notifications.md)
 - [Artifacts 可视化产物设计](docs/artifact-rendering.md)
 - [桌面端新手引导设计](docs/onboarding-guide.md)

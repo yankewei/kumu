@@ -74,8 +74,12 @@ fn main() {
     // ~/Library/Logs/Kumu/kumu.log so users can attach them to a report.
     logging::init();
     // Keep registered native extensions (OpenCode, Pi, OMP) and Claude hooks
-    // aligned with this build before any agent pane starts.
+    // aligned with this build before any agent pane starts, and make sure the
+    // `kumu` shim the pane's PATH points at exists.
     agent::integration::refresh_installed();
+    if let Err(error) = control::cli_shim::ensure() {
+        eprintln!("[kumu] 写入命令行 shim 失败：{error}");
+    }
     // Capture the login shell's environment before any pane starts: an agent
     // pane runs its binary directly and would otherwise miss what `~/.zshrc`
     // exports (PATH, API keys) when Kumu was opened from Finder.

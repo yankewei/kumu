@@ -131,9 +131,9 @@ kumu artifact remove <ID> [--force]  # 移入废纸篓；非 TTY 时必须带 --
 ### 3.4 Agent 接入方式
 
 - 统一 CLI 对 Kumu 支持的全部 Agent 通用（`src/agent/registry.rs` 中的 8 个：Claude Code、Codex、OpenCode、Antigravity、Cursor、Pi、Oh My Pi、Grok Build），不分别写插件；
-- 新增 skill `skills/kumu-artifacts/SKILL.md`，通过既有的 `npx skills add yankewei/kumu` 安装；
+- skill `skills/kumu-artifacts/SKILL.md` 编译期内嵌进 Kumu，由 `kumu integration install` 托管软链到各 Agent 的 skills 目录；
 - skill 说明何时发布（方案、设计稿、架构图、报告、可交互原型）、如何选 Markdown/HTML、如何避免把大段 HTML 打到终端、`--open` 的使用时机；
-- P2 可再加一个薄 MCP server 包装同一套 CLI，供偏好 MCP 的客户端使用，不影响主链路。
+- 早期曾用 MCP server 包装同一套能力，现已下线（`kumu` CLI + Skills 是唯一入口）；旧注册由升级流程清理。
 
 ## 4. 存储格式
 

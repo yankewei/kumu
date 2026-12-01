@@ -501,7 +501,7 @@ pub(super) fn artifact_from_path(target: &str) -> Option<(PathBuf, String)> {
 
 /// Resolve the directory a publish should write into.
 ///
-/// An explicit project (CLI `--project` or the MCP `project` argument) wins;
+/// An explicit project (CLI `--project`) wins;
 /// otherwise the calling pane's project is authoritative, so a pane running in
 /// a nested directory never walks up into an enclosing repository. With
 /// neither, the nearest ancestor containing `.kumu` or `.git` is used, and the
@@ -571,10 +571,12 @@ pub(super) fn resolve_root_from_env(project: Option<&Path>) -> Result<PathBuf, S
 pub(super) fn notify_app(request: Request, required: bool) -> Result<ArtifactNotifyResult, String> {
     match call(&request) {
         Ok(value) => serde_json::from_value(value).map_err(|error| error.to_string()),
-        Err(error) if !required && error.contains("cannot reach kumu") => {
+        // Publishing outside a running Kumu still writes the files; only the
+        // "show it now" half is skipped.
+        Err(error) if !required && error.kind == "unavailable" => {
             Ok(ArtifactNotifyResult::default())
         }
-        Err(error) => Err(error),
+        Err(error) => Err(format!("{}: {}", error.kind, error.message)),
     }
 }
 
@@ -597,7 +599,7 @@ pub(super) fn artifact_json(artifact: &Artifact) -> serde_json::Value {
 mod tests {
     use super::*;
 
-    /// `--project` / the MCP `project` argument is an explicit override; the
+    /// `--project` is an explicit override; the
     /// calling pane only supplies the project when no explicit one was given.
     #[test]
     fn explicit_project_wins_over_the_calling_pane() {

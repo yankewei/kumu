@@ -19,6 +19,7 @@ mod cli_artifact;
 pub mod cli_install;
 mod cli_integration;
 mod cli_pane;
+pub mod cli_shim;
 mod mcp;
 mod protocol;
 mod server;
@@ -59,8 +60,8 @@ pub const MAX_SCROLL_LINES: u16 = 500;
 pub const PID_ENV: &str = "KUMU_APP_PID";
 
 /// The address of the instance that owns this pane. The app writes it when it
-/// spawns the pane; the CLI and MCP read it and never derive a path of their
-/// own. Missing means "not inside a Kumu pane", which is an error, not a reason
+/// spawns the pane; the CLI reads it and never derives a path of its own.
+/// Missing means "not inside a Kumu pane", which is an error, not a reason
 /// to guess.
 pub const SOCKET_ENV: &str = "KUMU_CONTROL_SOCKET";
 
@@ -180,19 +181,6 @@ pub fn live_instances() -> Vec<Instance> {
     found
 }
 
-/// Whether the path a pane inherited still answers. Cheap enough for the MCP
-/// capability check: no connection, just "the file is there and its app lives".
-///
-/// A path that does not name a pid is a test or isolated-run override; there the
-/// socket file existing is all this can check without connecting.
-pub(super) fn pane_socket_is_live(path: &Path) -> bool {
-    // A socket is not `is_file`; ask the file type instead.
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    meta.file_type().is_socket() && socket_owner(path).is_none_or(pid_is_alive)
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
@@ -201,14 +189,14 @@ mod tests {
 
     use serde_json::Value;
 
-    use super::cli::{call_at_instance, last_lines};
+    use super::cli::{CliError, call_at_instance, last_lines};
     use super::cli_pane::{ScrollCliArgs, ScrollParse, parse_pane_scroll};
     use super::server::start_at;
     use super::*;
 
     /// The test's socket is served by this process, so that is the instance a
     /// client should expect.
-    fn call_here(path: &Path, request: &Request) -> Result<Value, String> {
+    fn call_here(path: &Path, request: &Request) -> Result<Value, CliError> {
         call_at_instance(path, request, Some(std::process::id()))
     }
 
@@ -527,7 +515,7 @@ mod tests {
             },
         )
         .expect_err("out-of-range scroll lines rejected");
-        assert!(bad_scroll.contains("between 1 and"), "{bad_scroll}");
+        assert!(bad_scroll.message.contains("between 1 and"), "{bad_scroll}");
 
         let split = call_here(
             &path,
@@ -582,9 +570,9 @@ mod tests {
         // carries the serving pid, so the client can refuse the answer.
         let foreign = call_at_instance(&path, &Request::Panes, Some(std::process::id() + 1))
             .expect_err("another instance is refused");
-        assert!(foreign.contains("is served by pid"), "{foreign}");
-        assert!(foreign.contains(PID_ENV), "{foreign}");
-        assert!(foreign.contains("please report"), "{foreign}");
+        assert!(foreign.message.contains("is served by pid"), "{foreign}");
+        assert!(foreign.message.contains(PID_ENV), "{foreign}");
+        assert!(foreign.message.contains("please report"), "{foreign}");
 
         drop(handle);
         answering
@@ -722,35 +710,6 @@ mod tests {
         let missing = resolve_pane_socket(None, Some(run)).expect_err("no address");
         assert!(missing.contains(SOCKET_ENV), "{missing}");
         assert!(missing.contains("Kumu pane"), "{missing}");
-    }
-
-    /// A socket is not a regular file; asking `is_file` would hide every live
-    /// pane from the MCP capability check.
-    #[test]
-    fn a_bound_socket_counts_as_live_and_a_dead_owner_does_not() {
-        use std::os::unix::net::UnixListener;
-
-        let dir = std::env::temp_dir().join(format!(
-            "kumu-live-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("socket dir");
-
-        let own = dir.join(format!("{}.sock", std::process::id()));
-        let listener = UnixListener::bind(&own).expect("bind");
-        assert!(pane_socket_is_live(&own));
-
-        // The file stays behind after the owner is gone; that is not live.
-        let stale = dir.join(format!("{}.sock", u32::MAX - 1));
-        drop(UnixListener::bind(&stale).expect("bind stale"));
-        assert!(!pane_socket_is_live(&stale));
-
-        drop(listener);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Two windows, two addresses: the whole point of the change. Each server

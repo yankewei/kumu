@@ -215,7 +215,7 @@ where
                         entry.display()
                     )));
                 }
-                // Migrate legacy `npx skills add yankewei/kumu` directory copy.
+                // Migrate a skill directory an older version was installed by hand.
                 if meta.is_dir() {
                     std::fs::remove_dir_all(&entry)?;
                 } else {
@@ -294,9 +294,10 @@ fn write_managed_skills(managed: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Detect whether `path` is a legacy Kumu skill copy (e.g. installed earlier
-/// via `npx skills add yankewei/kumu`) so installation can safely migrate it to
-/// a managed symlink without ever touching unrelated user files.
+/// Detect whether `path` is a legacy Kumu skill copy (dropped into the skills
+/// directory by hand, which is how early versions asked users to install it) so
+/// installation can migrate it to a managed symlink without ever touching
+/// unrelated user files.
 pub(super) fn is_kumu_legacy_skill_copy(path: &Path, skill_name: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(path.join("SKILL.md")) else {
         return false;
@@ -425,7 +426,7 @@ mod tests {
         let home = temp_home("legacy");
         let claude_skills = home.join(".claude/skills");
 
-        // Legacy `npx skills add yankewei/kumu` copy is recognized and migrated.
+        // A hand-installed copy is recognized and migrated to the managed link.
         let legacy_dir = claude_skills.join("kumu-panes");
         std::fs::create_dir_all(&legacy_dir).unwrap();
         std::fs::write(

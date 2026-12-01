@@ -121,7 +121,10 @@ fn submit_by_default() -> bool {
     true
 }
 
-pub(super) const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 300;
+/// How long `pane wait` blocks by default. Kept under the Bash tool timeout
+/// most agents run with (120s), so a wait that is still running when the agent
+/// gives up is the agent's choice (`--timeout`), not a surprise.
+pub(super) const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 110;
 pub(super) const MAX_WAIT_TIMEOUT_SECS: u64 = 3600;
 
 fn default_wait_timeout() -> u64 {
