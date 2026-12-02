@@ -1,8 +1,9 @@
-//! Artifacts drawer: every artifact published under `<project>/.kumu`, grouped
-//! by the agent session that published it. Opening one mounts a reading sheet.
+//! Artifacts drawer: every artifact published from the open project, grouped
+//! by the agent conversation that published it. Opening one mounts a reading
+//! sheet.
 //!
-//! The CLI owns writes. This panel only scans the directory and keeps a small
-//! in-memory snapshot for the NSH list; it never writes artifact content.
+//! The CLI owns writes. This panel only scans `~/.kumu/artifacts` and keeps a
+//! small in-memory snapshot for the NSH list; it never writes artifact content.
 
 mod mermaid;
 mod sheet;
@@ -26,7 +27,7 @@ use nsh_platform_gpui::{AppOptions, AppView, Root};
 
 use self::sheet::ArtifactSheet;
 use super::{ActiveSheet, PaneTarget, Plugin, PluginHost, PluginProject};
-use crate::artifacts::{self, Artifact, ArtifactKind, session_key};
+use crate::artifacts::{self, Artifact, ArtifactKind};
 use crate::nsh_ui::mount::MountRegistry;
 use crate::nsh_ui::theme::{appearance, nsh_theme};
 use crate::theme::KumuTheme;
@@ -70,7 +71,7 @@ pub(super) struct ArtifactGroup {
     pub(super) meta: String,
     pub(super) current: bool,
     pub(super) ended: bool,
-    /// Current session, other live sessions, ended sessions, unattached.
+    /// Current session, other live sessions, ended sessions.
     pub(super) rank: u8,
     pub(super) rows: Vec<ArtifactRow>,
 }
@@ -298,9 +299,10 @@ impl ArtifactsPanel {
         self.loading = true;
         let generation = self.generation;
         let root = project.path.clone();
+        let store = artifacts::store_root();
         cx.spawn(async move |this, cx| {
             let scanned = cx
-                .background_spawn(async move { artifacts::scan(&root) })
+                .background_spawn(async move { artifacts::scan(&store, &root) })
                 .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.loading = false;
@@ -332,19 +334,30 @@ impl ArtifactsPanel {
         let panes = self
             .project
             .as_ref()
-            .map(|project| self.host.panes(project.id, cx))
+            .map(|project| self.host.all_project_panes(project.id, cx))
             .unwrap_or_default();
-        let current_key = panes
-            .iter()
-            .find(|pane| pane.focused)
-            .map(pane_key)
-            .or_else(|| panes.first().map(pane_key));
-        let live_keys: HashSet<String> = panes.iter().map(pane_key).collect();
+        let session_titles: HashMap<(String, String), String> = self
+            .project
+            .as_ref()
+            .map(|project| {
+                self.host
+                    .project_sessions(project.id, cx)
+                    .into_iter()
+                    .filter(|record| !record.title.trim().is_empty())
+                    .map(|record| ((record.agent, record.agent_session_id), record.title))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Only the focused pane names the current session. A focused shell
+        // pane must not borrow another pane's conversation.
+        let current_key = panes.iter().find(|pane| pane.focused).and_then(pane_key);
+        let live_keys: HashSet<String> = panes.iter().filter_map(pane_key).collect();
         let groups = group_artifacts(
             &self.artifacts,
             &panes,
             current_key.as_deref(),
             &live_keys,
+            &session_titles,
             self.filter,
             &self.query,
         );
@@ -359,9 +372,6 @@ impl ArtifactsPanel {
     }
 
     fn open(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.project.clone() else {
-            return;
-        };
         let Some(artifact) = self
             .artifacts
             .iter()
@@ -372,15 +382,12 @@ impl ArtifactsPanel {
         };
         let close_host = self.host.clone();
         let on_close: Rc<CloseFn> = Rc::new(move |window, cx| close_host.close_sheet(window, cx));
-        let sheet = reading_sheet(project.path, artifact, on_close, window, cx);
+        let sheet = reading_sheet(artifact, on_close, window, cx);
         self.host.open_sheet(sheet, window, cx);
     }
 
     fn remove(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(project) = self.project.as_ref() else {
-            return;
-        };
-        match artifacts::move_to_trash(&project.path, id) {
+        match artifacts::move_to_trash(&artifacts::store_root(), id) {
             Ok(_) => {
                 self.artifacts.retain(|artifact| artifact.id() != id);
                 self.error = None;
@@ -405,13 +412,12 @@ impl Render for ArtifactsPanel {
 /// Build the full-window reading sheet for `artifact`. Shared by the drawer
 /// and by `kumu artifact open` control requests, which have no panel mounted.
 pub fn reading_sheet(
-    project_root: PathBuf,
     artifact: Artifact,
     on_close: std::rc::Rc<CloseFn>,
     window: &mut Window,
     cx: &mut App,
 ) -> ActiveSheet {
-    let view = cx.new(|cx| ArtifactSheet::new(artifact, project_root, on_close, cx));
+    let view = cx.new(|cx| ArtifactSheet::new(artifact, on_close, cx));
     view.update(cx, |sheet, cx| sheet.ensure_nsh_mounted(window, cx));
     let dismiss = {
         let weak = view.downgrade();
@@ -441,12 +447,13 @@ pub fn inline_markdown_sheet(
     ActiveSheet::new(view.into(), dismiss)
 }
 
-fn pane_key(pane: &PaneTarget) -> String {
-    session_key(
-        Some(pane.pane),
-        pane.agent.as_deref(),
-        pane.agent_session_id.as_deref(),
-    )
+fn pane_key(pane: &PaneTarget) -> Option<String> {
+    let agent = pane.agent.as_deref().filter(|agent| !agent.is_empty())?;
+    let session = pane
+        .agent_session_id
+        .as_deref()
+        .filter(|session| !session.is_empty())?;
+    Some(artifacts::session_key(agent, session))
 }
 
 /// Group, filter, and order artifacts for the drawer. Pure so the ordering
@@ -456,6 +463,7 @@ pub(super) fn group_artifacts(
     panes: &[PaneTarget],
     current_key: Option<&str>,
     live_keys: &HashSet<String>,
+    session_titles: &HashMap<(String, String), String>,
     filter: ArtifactFilter,
     query: &str,
 ) -> Vec<ArtifactGroup> {
@@ -463,78 +471,61 @@ pub(super) fn group_artifacts(
     let mut by_key: HashMap<String, ArtifactGroup> = HashMap::new();
     for artifact in artifacts {
         let meta = &artifact.meta;
-        if filter == ArtifactFilter::CurrentSession {
-            let Some(current_key) = current_key else {
-                continue;
-            };
-            if meta.session.key != current_key {
-                continue;
-            }
+        let key = artifact.session_key();
+        if filter == ArtifactFilter::CurrentSession && current_key != Some(key.as_str()) {
+            continue;
         }
         if !query.is_empty() {
             let haystack = format!(
-                "{} {} {}",
+                "{} {} {} {}",
                 meta.title.to_lowercase(),
                 meta.id,
-                meta.kind.as_str()
+                meta.kind.as_str(),
+                meta.agent.to_lowercase()
             );
             if !haystack.contains(&query) {
                 continue;
             }
         }
-        let key = meta.session.key.clone();
         let live = live_keys.contains(&key);
         let current = current_key == Some(key.as_str());
-        let unattached = meta.session.is_unattached();
-        let rank = if unattached {
-            3
-        } else if current {
+        let rank = if current {
             0
         } else if live {
             1
         } else {
             2
         };
-        let pane = panes.iter().find(|pane| pane_key(pane) == key);
-        let title = if unattached {
-            "未关联".to_string()
-        } else {
-            meta.session
-                .title
-                .clone()
-                .filter(|title| !title.trim().is_empty())
-                .or_else(|| pane.map(|pane| pane.title.clone()))
-                .or_else(|| meta.session.agent.as_deref().map(agent_name))
-                .unwrap_or_else(|| "Agent 会话".to_string())
-        };
-        let mut parts = Vec::new();
-        if unattached {
-            parts.push("不在 Kumu 窗格内发布".to_string());
-        } else {
-            if let Some(agent) = meta.session.agent.as_deref() {
-                parts.push(agent_name(agent));
-            }
-            if let Some(tab) = meta
-                .session
-                .tab_name
-                .as_deref()
-                .filter(|tab| !tab.is_empty())
-            {
-                parts.push(tab.to_string());
-            }
-            if let Some(pane) = meta.session.pane {
-                parts.push(format!("窗格 {pane}"));
-            }
-            if !live {
-                parts.push("已结束".to_string());
-            }
+        let pane = panes
+            .iter()
+            .find(|pane| pane_key(pane).as_deref() == Some(key.as_str()));
+        let title = pane
+            .map(|pane| pane.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .or_else(|| {
+                session_titles
+                    .get(&(meta.agent.clone(), meta.session_id.clone()))
+                    .cloned()
+            })
+            .unwrap_or_else(|| {
+                // Two ended conversations of the same agent would otherwise
+                // share one header; the session prefix keeps them apart.
+                format!(
+                    "{} · {}",
+                    agent_name(&meta.agent),
+                    short_session_id(&meta.session_id)
+                )
+            });
+        let mut parts = vec![agent_name(&meta.agent)];
+        if !live {
+            parts.push("已结束".to_string());
         }
         let group = by_key.entry(key.clone()).or_insert_with(|| ArtifactGroup {
             key,
             title,
             meta: parts.join(" · "),
             current,
-            ended: !live && !unattached,
+            ended: !live,
             rank,
             rows: Vec::new(),
         });
@@ -583,6 +574,11 @@ fn agent_name(id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
+/// The part of a session id worth showing next to an ended conversation.
+fn short_session_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
 pub(super) fn entry_size(artifact: &Artifact) -> u64 {
     std::fs::metadata(artifact.entry_path())
         .map(|meta| meta.len())
@@ -620,8 +616,8 @@ pub(super) fn open_external(path: &Path) {
     let _ = std::process::Command::new("open").arg(path).spawn();
 }
 
-/// The sheet needs the same project root to resolve relative links.
-pub(super) fn project_relative(root: &Path, candidate: &Path) -> Option<PathBuf> {
+/// The sheet resolves every local link inside the artifact's own directory.
+pub(super) fn artifact_relative(root: &Path, candidate: &Path) -> Option<PathBuf> {
     let root = std::fs::canonicalize(root).ok()?;
     let candidate = std::fs::canonicalize(candidate).ok()?;
     candidate.starts_with(&root).then_some(candidate)

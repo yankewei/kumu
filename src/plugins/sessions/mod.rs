@@ -1,7 +1,7 @@
 //! Sessions drawer: per-project index of live and resumable agent conversations.
 //!
 //! Combines durable rows from SQLite (`agent_sessions`) with live pane state
-//! from `PluginHost` and published artifact counts under `<project>/.kumu`.
+//! from `PluginHost` and published artifact counts from the user-level store.
 
 mod view;
 
@@ -396,10 +396,11 @@ impl SessionsPanel {
         self.loading_artifacts = true;
         let generation = self.artifact_gen;
         let path = project.path;
+        let store = artifacts::store_root();
         cx.spawn(async move |this, cx| {
             let list = cx
                 .background_executor()
-                .spawn(async move { artifacts::scan(&path) })
+                .spawn(async move { artifacts::scan(&store, &path) })
                 .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.loading_artifacts = false;
@@ -583,16 +584,19 @@ pub(super) fn build_session_groups(
     query: &str,
     now: DateTime<Utc>,
 ) -> (Vec<SessionGroup>, usize) {
-    let mut artifacts_by_session: HashMap<&str, Vec<PathBuf>> = HashMap::new();
+    let mut artifacts_by_session: HashMap<(&str, &str), Vec<PathBuf>> = HashMap::new();
     for artifact in artifacts {
-        if let Some(sid) = artifact.meta.session.agent_session_id.as_deref()
-            && !sid.is_empty()
-        {
-            artifacts_by_session
-                .entry(sid)
-                .or_default()
-                .push(artifact.entry_path());
+        let (agent, session) = (
+            artifact.meta.agent.as_str(),
+            artifact.meta.session_id.as_str(),
+        );
+        if agent.is_empty() || session.is_empty() {
+            continue;
         }
+        artifacts_by_session
+            .entry((agent, session))
+            .or_default()
+            .push(artifact.entry_path());
     }
 
     // Map `(agent, session_id)` -> live PaneTarget (preferring the focused one).
@@ -639,7 +643,7 @@ pub(super) fn build_session_groups(
         };
 
         let artifact_paths = artifacts_by_session
-            .get(rec.agent_session_id.as_str())
+            .get(&(rec.agent.as_str(), rec.agent_session_id.as_str()))
             .cloned()
             .unwrap_or_default();
         let (time_label, is_today) = if live_pane.is_some() {

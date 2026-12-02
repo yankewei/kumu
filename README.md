@@ -232,7 +232,7 @@ macOS 系统通知要求从打包后的 `Kumu.app` 启动（`cargo run` 裸二�
 <details>
 <summary><strong>我的代码和数据会被上传吗？</strong></summary>
 
-不会。项目、布局和设置全部保存在本机 `~/.kumu/kumu.db`，Artifacts 保存在项目本地 `.kumu/artifacts/`（默认被 `.gitignore` 忽略）。除检查更新外，Kumu 不主动联网，也不收集任何遥测数据。
+不会。项目、布局和设置全部保存在本机 `~/.kumu/kumu.db`，Artifacts 保存在 `~/.kumu/artifacts/`（不写入你的项目目录）。除检查更新外，Kumu 不主动联网，也不收集任何遥测数据。
 </details>
 
 <details>

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { notify, notifyStatus, notifyTitle } from "./notify.js";
+import { notify, notifySession, notifyStatus, notifyTitle } from "./notify.js";
 
 function registerKumuTools(pi) {
   if (typeof pi?.registerTool !== "function") return;
@@ -94,6 +94,14 @@ function hostName(ctx) {
 function reportSessionName(ctx) {
   const host = hostName(ctx);
   if (!host) return;
+  // Kumu needs the conversation id to bind artifacts to this session, and the
+  // session manager is also what pi's own bash tool exposes as PI_SESSION_ID.
+  try {
+    const session = ctx?.sessionManager?.getSessionId?.();
+    if (session) notifySession(host, session);
+  } catch {
+    // Ignore host session manager differences.
+  }
   try {
     const name = ctx?.sessionManager?.getSessionName?.();
     if (name) notifyTitle(host, name);

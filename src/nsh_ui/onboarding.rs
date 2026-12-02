@@ -23,7 +23,7 @@ pub const ONBOARDING_SAMPLE_MARKDOWN: &str = "\
 
 这是 Kumu 的 **Artifacts 阅读页**（本示例直接在内存中渲染，未向你的项目目录写入任何文件）。
 
-当你在 Kumu 窗格里让编码 Agent（如 Claude Code、Codex、OpenCode、Antigravity）产出**方案、设计稿、报告或可交互 HTML 原型**时，Agent 会自动将其发布到项目的 `.kumu/artifacts` 并在右侧 **Artifacts** 抽屉中按会话分组展示。
+当你在 Kumu 窗格里让编码 Agent（如 Claude Code、Codex、OpenCode、Antigravity）产出**方案、设计稿、报告或可交互 HTML 原型**时，Agent 会自动将其发布到 Kumu 的本地 artifacts 存储（`~/.kumu/artifacts`，不写项目目录）并在右侧 **Artifacts** 抽屉中按 Agent 对话分组展示。
 
 ## 高频快捷键
 

@@ -170,7 +170,7 @@ pub struct PaneSummary {
     pub focused: bool,
     /// In the project the window is showing.
     pub selected: bool,
-    /// The project root, where `.kumu/artifacts` lives.
+    /// The project root the drawer scopes to and `artifact open` switches to.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project_path: String,
     /// The agent-side conversation id, when the agent reported one.

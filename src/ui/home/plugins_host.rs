@@ -167,10 +167,7 @@ impl KumuApp {
                     }
                 });
                 let state = agent_entry.and_then(|entry| entry.state);
-                let agent_session_id = match self.launches.get(&pane) {
-                    Some(PaneLaunch::Agent { session, .. }) => session.clone(),
-                    _ => None,
-                };
+                let agent_session_id = self.pane_conversation(pane).map(|(_, session)| session);
                 let title = agent_entry
                     .map(AgentEntry::display_title)
                     .filter(|label| !label.is_empty())
@@ -217,10 +214,7 @@ impl KumuApp {
                     }
                 });
                 let state = agent_entry.and_then(|entry| entry.state);
-                let agent_session_id = match self.launches.get(&pane) {
-                    Some(PaneLaunch::Agent { session, .. }) => session.clone(),
-                    _ => None,
-                };
+                let agent_session_id = self.pane_conversation(pane).map(|(_, session)| session);
                 let title = agent_entry
                     .map(AgentEntry::display_title)
                     .filter(|label| !label.is_empty())

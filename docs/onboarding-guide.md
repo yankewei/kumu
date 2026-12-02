@@ -68,7 +68,7 @@ Kumu 具备多窗格终端、编码 Agent 接入（通知 / MCP / Skills）、�
 - **打开 Agent 窗格**：列出本机已安装的 Agent 单选（带官方 Logo）；点击 **「在当前项目打开 Agent 窗格」** 时先 `ensure_project_layout` 确保目标项目存在布局，再拆分/启动该 Agent 窗格，并将成功或失败结果以带语义色的 `FeedbackMessage` 回显到卡片内（创建后按钮切换为「再打开一个 Agent 窗格」避免误触重复拆屏）。未安装任何 Agent 时提示可直接进入下一步。
 
 ### 第 4 步：体验 Artifacts 可视化阅读（零磁盘副作用）
-- **设计取舍**：不向用户项目写入 `.kumu/artifacts`（避免修改 `.kumu/.gitignore`、避免在抽屉出现「未关联」分组、也不要求必须先选中项目）。
+- **设计取舍**：引导全程零磁盘副作用——不在用户项目里创建任何文件，也不要求先选中项目。
 - **核心动作**：
   - **「预览示例 Artifact」**：写入 `onboarding_done = "1"` 并关闭引导（不与 `active_sheet` 叠层，不抢终端焦点），直接用内置 Markdown 文本《Kumu 快速上手指南》（含 `⌘K` / `⌘D` / `⌘,` 快捷键与推荐提示词）打开 `ArtifactSheet` 阅读页；
   - 底部主按钮：**「完成引导」**（写入 `onboarding_done = "1"` 并关闭弹窗，焦点归还活动终端）。

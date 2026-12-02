@@ -69,9 +69,10 @@ Always invoke the built binary with `HOME="$KUMU_VERIFY_HOME"` and `KUMU_CONTROL
 # Read the focused pane's terminal screen + scrollback
 .agents/skills/verify-kumu/scripts/kumu-verify.sh cli pane read focused --history 200 --json
 
-# Publish / list / inspect / open / remove an artifact in the disposable project
-.agents/skills/verify-kumu/scripts/kumu-verify.sh cli artifact publish "$FILE" --title "Verify" --project "$KUMU_VERIFY_PROJECT" --json
-.agents/skills/verify-kumu/scripts/kumu-verify.sh cli artifact list --project "$KUMU_VERIFY_PROJECT" --json
+# Publish needs an agent pane; the `cli` wrapper unsets KUMU_PANE on purpose.
+env -u KUMU_APP_PID HOME="$KUMU_VERIFY_HOME" KUMU_CONTROL_SOCKET="$KUMU_VERIFY_SOCKET" \
+  KUMU_PANE=<agent-pane-id> "$KUMU_VERIFY_BIN" artifact publish "$FILE" --title "Verify" --json
+.agents/skills/verify-kumu/scripts/kumu-verify.sh cli artifact list --json
 
 # Inspect integration status (isolated HOME)
 .agents/skills/verify-kumu/scripts/kumu-verify.sh cli integration status --json
@@ -92,7 +93,7 @@ Store all proof artifacts under `$KUMU_VERIFY_EVIDENCE` (default `/tmp/kumu-veri
 
 - **Exercise the real user path**: drive through `kumu` CLI / control socket / UI, never by mutating SQLite rows directly to simulate an action.
 - **Capture action + resulting state**: save both the command/JSON output of the action and a second read-only view (e.g. `kumu panes --json`, `kumu artifact list --json`, `sqlite3 -readonly`, or `screencapture` PNG).
-- **Verify side effects**: check files on disk (e.g. `$KUMU_VERIFY_PROJECT/.kumu/artifacts/<id>/`) and SQLite rows alongside CLI/UI output.
+- **Verify side effects**: check files on disk (e.g. `$KUMU_VERIFY_HOME/.kumu/artifacts/<agent>/<session>/<id>/`, and the project directory staying untouched) and SQLite rows alongside CLI/UI output.
 - **No silent skips**: if a journey requires a precondition (e.g. an installed agent CLI like `codex` for `pane split --agent`), report the unmet precondition instead of weakening the check.
 
 ## Cleanup

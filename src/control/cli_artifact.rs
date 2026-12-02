@@ -1,8 +1,9 @@
 //! `kumu artifact ...`: the CLI an agent calls to publish and open artifacts.
 //!
-//! The command writes the project-local `.kumu/artifacts` layout itself, then
-//! tells a running Kumu over the control socket. When no Kumu is running the
-//! files still land on disk and the UI picks them up when the project opens.
+//! An artifact belongs to the agent session that published it, so a publish
+//! must run inside a Kumu agent pane: the pane supplies the agent, the agent's
+//! conversation id, and the project the drawer scopes to. Files go to
+//! `~/.kumu/artifacts`, never into the project tree.
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,25 +12,25 @@ use serde_json::json;
 
 use super::cli::{call, caller_pane, print_json, runtime_error, usage_error};
 use super::protocol::{ArtifactNotifyResult, PaneSummary, Request};
-use crate::artifacts::{self, Artifact, ArtifactKind, PublishInput, PublishOptions, SessionInfo};
+use crate::artifacts::{self, Artifact, ArtifactKind, Origin, PublishInput, PublishOptions};
 
 const USAGE: &str = "\
 usage:
   kumu artifact publish <FILE|-> [--title T] [--kind auto|markdown|html|text]
       [--entry FILE] [--replace ID] [--open] [--no-notify]
-      [--project DIR] [--agent ID] [--session ID] [--tag T]...
-      [--follow-symlinks] [--json]
-  kumu artifact list [--json] [--limit N] [--session KEY] [--project DIR]
-  kumu artifact path <ID> [--project DIR]
-  kumu artifact open <ID|PATH> [--project DIR] [--json]
-  kumu artifact remove <ID> [--project DIR] [--force]
+      [--tag T]... [--follow-symlinks] [--json]
+  kumu artifact list [--json] [--limit N] [--session ID]
+  kumu artifact path <ID>
+  kumu artifact open <ID|PATH> [--json]
+  kumu artifact remove <ID> [--force]
 
 publish copies a Markdown/HTML/text file (or a directory with --entry) into
-<project>/.kumu/artifacts/<id>/ and records the publishing pane, agent and
-conversation. A running Kumu refreshes its Artifacts drawer; --open also opens
-the reading sheet. `publish -` reads the document from stdin. `--replace`
-updates an existing artifact in place. `remove` moves it to the Trash; a
-non-interactive caller must pass --force.";
+~/.kumu/artifacts/<agent>/<session>/<id>/ and records the agent, the agent's
+conversation id, and the project it published from. It only works inside a Kumu
+agent pane, because only the pane knows the session. `publish -` reads the
+document from stdin. `--replace` updates an artifact of the same session in
+place. `remove` moves it to the Trash; a non-interactive caller must pass
+--force.";
 
 pub(super) fn artifact_cli(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
@@ -53,9 +54,6 @@ fn publish(args: &[String]) -> i32 {
     let mut replace = None;
     let mut open_after = false;
     let mut notify = true;
-    let mut project = None;
-    let mut agent = None;
-    let mut session = None;
     let mut tags = Vec::new();
     let mut follow_symlinks = false;
     let mut json = false;
@@ -85,18 +83,6 @@ fn publish(args: &[String]) -> i32 {
             },
             "--open" => open_after = true,
             "--no-notify" => notify = false,
-            "--project" => match iter.next() {
-                Some(value) => project = Some(PathBuf::from(value)),
-                None => return usage_error("--project needs a directory"),
-            },
-            "--agent" => match iter.next() {
-                Some(value) => agent = Some(value.clone()),
-                None => return usage_error("--agent needs an id"),
-            },
-            "--session" => match iter.next() {
-                Some(value) => session = Some(value.clone()),
-                None => return usage_error("--session needs an id"),
-            },
             "--tag" => match iter.next() {
                 Some(value) => tags.push(value.clone()),
                 None => return usage_error("--tag needs a value"),
@@ -118,53 +104,9 @@ fn publish(args: &[String]) -> i32 {
         return usage_error("name the file to publish, or - for stdin");
     };
 
-    let pane = caller_pane().and_then(control_pane);
-    let pane_project = pane
-        .as_ref()
-        .map(|pane| pane.project_path.as_str())
-        .filter(|path| !path.is_empty());
-    let project_root = match publish_project_root(project, pane_project) {
-        Ok((root, true)) => {
-            eprintln!("kumu: 建议在项目根目录发布，或用 --project 指定");
-            root
-        }
-        Ok((root, false)) => root,
+    let origin = match publishing_origin() {
+        Ok(origin) => origin,
         Err(error) => return runtime_error(&error),
-    };
-
-    let session = match pane.filter(|pane| pane_belongs_to(pane, &project_root)) {
-        // A pane already running an agent keeps its pane fallback until the
-        // agent reports a conversation id. A plain shell pane publishes as
-        // unattached: the user ran the CLI by hand, not from an agent.
-        Some(pane) if pane.agent.is_some() => {
-            let PaneSummary {
-                id,
-                agent,
-                agent_session_id,
-                title,
-                tab_name,
-                cwd,
-                ..
-            } = pane;
-            SessionInfo::new(
-                Some(id),
-                agent,
-                agent_session_id,
-                Some(title),
-                (!tab_name.is_empty()).then_some(tab_name),
-                (!cwd.is_empty()).then_some(cwd),
-            )
-        }
-        _ => SessionInfo::new(
-            None,
-            agent,
-            session,
-            None,
-            None,
-            std::env::current_dir()
-                .ok()
-                .map(|cwd| cwd.to_string_lossy().into_owned()),
-        ),
     };
 
     let input = if source == "-" {
@@ -186,13 +128,13 @@ fn publish(args: &[String]) -> i32 {
     };
 
     let published = match artifacts::publish(PublishOptions {
-        project_root: project_root.clone(),
+        store: artifacts::store_root(),
+        origin,
         input,
         title,
         kind,
         entry,
         replace,
-        session,
         tags,
         follow_symlinks,
     }) {
@@ -201,10 +143,13 @@ fn publish(args: &[String]) -> i32 {
     };
 
     if notify {
+        // `--replace` keeps the artifact's original project, which can differ
+        // from this pane's when the project moved; notify about the former.
+        let project_path = published.meta.project_path.clone();
         let _ = notify_app(
             Request::ArtifactPublished {
                 from: caller_pane(),
-                project_path: project_root.to_string_lossy().into_owned(),
+                project_path,
                 artifact: published.id().to_string(),
             },
             false,
@@ -214,7 +159,7 @@ fn publish(args: &[String]) -> i32 {
         && let Err(error) = notify_app(
             Request::ArtifactOpen {
                 from: caller_pane(),
-                project_path: project_root.to_string_lossy().into_owned(),
+                project_path: published.meta.project_path.clone(),
                 artifact: published.id().to_string(),
             },
             true,
@@ -236,11 +181,41 @@ fn publish(args: &[String]) -> i32 {
     0
 }
 
+/// The agent session a publish belongs to, taken from the calling pane.
+///
+/// Succeeding is all-or-nothing: without a live Kumu pane there is no agent and
+/// no conversation id, and an artifact with neither cannot be grouped.
+fn publishing_origin() -> Result<Origin, String> {
+    let pane = caller_pane().and_then(control_pane).ok_or_else(|| {
+        "publish must run inside a Kumu agent pane: Kumu is not running, \
+             or KUMU_PANE is missing from this shell"
+            .to_string()
+    })?;
+    let agent = pane
+        .agent
+        .clone()
+        .filter(|agent| !agent.trim().is_empty())
+        .ok_or_else(|| {
+            "publish must run inside an agent pane; a plain shell has no session".to_string()
+        })?;
+    let session_id = pane
+        .agent_session_id
+        .clone()
+        .filter(|session| !session.trim().is_empty())
+        .ok_or_else(|| {
+            "the agent has not reported its conversation id yet; retry after the conversation starts"
+                .to_string()
+        })?;
+    if pane.project_path.trim().is_empty() {
+        return Err("this pane is not attached to a project".to_string());
+    }
+    Ok(Origin::new(agent, session_id, pane.project_path))
+}
+
 fn list(args: &[String]) -> i32 {
     let mut json = false;
     let mut limit = None;
     let mut session = None;
-    let mut project = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -251,11 +226,7 @@ fn list(args: &[String]) -> i32 {
             },
             "--session" => match iter.next() {
                 Some(value) => session = Some(value.clone()),
-                None => return usage_error("--session needs a key"),
-            },
-            "--project" => match iter.next() {
-                Some(value) => project = Some(PathBuf::from(value)),
-                None => return usage_error("--project needs a directory"),
+                None => return usage_error("--session needs an id"),
             },
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -264,13 +235,14 @@ fn list(args: &[String]) -> i32 {
             other => return usage_error(&format!("unknown option {other}")),
         }
     }
-    let root = match resolve_root_from_env(project.as_deref()) {
-        Ok(root) => root,
-        Err(error) => return runtime_error(&error),
+    let store = artifacts::store_root();
+    let pane = caller_pane().and_then(control_pane);
+    let mut found = match pane.as_ref().map(|pane| pane.project_path.as_str()) {
+        Some(path) if !path.is_empty() => artifacts::scan(&store, Path::new(path)),
+        _ => artifacts::scan_all(&store),
     };
-    let mut found = artifacts::scan(&root);
     if let Some(session) = session {
-        found.retain(|artifact| artifact.meta.session.key == session);
+        found.retain(|artifact| artifact.meta.session_id == session);
     }
     if let Some(limit) = limit {
         found.truncate(limit);
@@ -280,83 +252,40 @@ fn list(args: &[String]) -> i32 {
         return print_json(&rows);
     }
     if found.is_empty() {
-        println!(
-            "no artifacts in {}",
-            artifacts::artifacts_dir(&root).display()
-        );
+        println!("no artifacts in {}", store.display());
         return 0;
     }
     for artifact in found {
-        let session = artifact
-            .meta
-            .session
-            .title
-            .as_deref()
-            .filter(|title| !title.is_empty())
-            .map(|title| format!(" · {title}"))
-            .unwrap_or_default();
         println!(
-            "{}  {:<8}  {}{}",
+            "{}  {:<8}  {:<8}  {}",
             artifact.id(),
             artifact.meta.kind.as_str(),
-            artifact.meta.title,
-            session
+            artifact.meta.agent,
+            artifact.meta.title
         );
     }
     0
 }
 
 fn path(args: &[String]) -> i32 {
-    let mut project = None;
-    let mut id = None;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--project" => match iter.next() {
-                Some(value) => project = Some(PathBuf::from(value)),
-                None => return usage_error("--project needs a directory"),
-            },
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                return 0;
-            }
-            other if other.starts_with('-') => {
-                return usage_error(&format!("unknown option {other}"));
-            }
-            other if id.is_none() => id = Some(other.to_string()),
-            _ => return usage_error("path takes one artifact id"),
-        }
-    }
-    let Some(id) = id else {
-        return usage_error("name the artifact id");
+    let id = match single_id(args, "path") {
+        Ok(id) => id,
+        Err(code) => return code,
     };
-    let root = match resolve_root_from_env(project.as_deref()) {
-        Ok(root) => root,
-        Err(error) => return runtime_error(&error),
-    };
-    match artifacts::find(&root, &id) {
+    match artifacts::find(&artifacts::store_root(), &id) {
         Some(artifact) => {
             println!("{}", artifact.entry_path().display());
             0
         }
-        None => runtime_error(&format!(
-            "artifact {id} does not exist in {}",
-            root.display()
-        )),
+        None => runtime_error(&format!("artifact {id} does not exist")),
     }
 }
 
 fn open(args: &[String]) -> i32 {
-    let mut project = None;
     let mut json = false;
     let mut target = None;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
+    for arg in args {
         match arg.as_str() {
-            "--project" => match iter.next() {
-                Some(value) => project = Some(PathBuf::from(value)),
-                None => return usage_error("--project needs a directory"),
-            },
             "--json" => json = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -372,28 +301,17 @@ fn open(args: &[String]) -> i32 {
     let Some(target) = target else {
         return usage_error("name the artifact to open");
     };
-    let (root, id) = match artifact_from_path(&target) {
-        Some((path_root, path_id)) if project.is_none() => (path_root, path_id),
-        _ => {
-            let root = match resolve_root_from_env(project.as_deref()) {
-                Ok(root) => root,
-                Err(error) => return runtime_error(&error),
-            };
-            match artifacts::find(&root, &target) {
-                Some(artifact) => (root, artifact.id().to_string()),
-                None => {
-                    return runtime_error(&format!(
-                        "artifact {target} does not exist in {}",
-                        root.display()
-                    ));
-                }
-            }
-        }
+    let store = artifacts::store_root();
+    let found = artifacts::artifact_at(&store, Path::new(&target))
+        .or_else(|| artifacts::find(&store, &target));
+    let Some(artifact) = found else {
+        return runtime_error(&format!("artifact {target} does not exist"));
     };
+    let id = artifact.id().to_string();
     match notify_app(
         Request::ArtifactOpen {
             from: caller_pane(),
-            project_path: root.to_string_lossy().into_owned(),
+            project_path: artifact.meta.project_path,
             artifact: id.clone(),
         },
         true,
@@ -411,16 +329,10 @@ fn open(args: &[String]) -> i32 {
 }
 
 fn remove(args: &[String]) -> i32 {
-    let mut project = None;
     let mut force = false;
     let mut id = None;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
+    for arg in args {
         match arg.as_str() {
-            "--project" => match iter.next() {
-                Some(value) => project = Some(PathBuf::from(value)),
-                None => return usage_error("--project needs a directory"),
-            },
             "--force" | "-f" => force = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -436,15 +348,9 @@ fn remove(args: &[String]) -> i32 {
     let Some(id) = id else {
         return usage_error("name the artifact id");
     };
-    let root = match resolve_root_from_env(project.as_deref()) {
-        Ok(root) => root,
-        Err(error) => return runtime_error(&error),
-    };
-    let Some(artifact) = artifacts::find(&root, &id) else {
-        return runtime_error(&format!(
-            "artifact {id} does not exist in {}",
-            root.display()
-        ));
+    let store = artifacts::store_root();
+    let Some(artifact) = artifacts::find(&store, &id) else {
+        return runtime_error(&format!("artifact {id} does not exist"));
     };
     if !force {
         if !std::io::stdin().is_terminal() {
@@ -464,7 +370,7 @@ fn remove(args: &[String]) -> i32 {
             return 1;
         }
     }
-    match artifacts::move_to_trash(&root, &id) {
+    match artifacts::move_to_trash(&store, &id) {
         Ok(path) => {
             println!("moved to Trash: {}", path.display());
             0
@@ -473,86 +379,22 @@ fn remove(args: &[String]) -> i32 {
     }
 }
 
-pub(super) fn artifact_from_path(target: &str) -> Option<(PathBuf, String)> {
-    let path = std::fs::canonicalize(target).ok()?;
-    let start = if path.is_dir() {
-        path.as_path()
-    } else {
-        path.parent()?
-    };
-    for dir in start.ancestors() {
-        if !dir.join(artifacts::META_FILE).is_file() {
-            continue;
-        }
-        let id = dir.file_name()?.to_str()?.to_string();
-        let artifacts_dir = dir.parent()?;
-        if artifacts_dir.file_name()?.to_str()? != artifacts::ARTIFACTS_DIR {
-            continue;
-        }
-        let kumu_dir = artifacts_dir.parent()?;
-        if kumu_dir.file_name()?.to_str()? != artifacts::KUMU_DIR {
-            continue;
-        }
-        let root = kumu_dir.parent()?.to_path_buf();
-        return Some((root, id));
-    }
-    None
-}
-
-/// Resolve the directory a publish should write into.
-///
-/// An explicit project (CLI `--project`) wins;
-/// otherwise the calling pane's project is authoritative, so a pane running in
-/// a nested directory never walks up into an enclosing repository. With
-/// neither, the nearest ancestor containing `.kumu` or `.git` is used, and the
-/// `true` flag says resolution fell back to the working directory so the CLI
-/// can suggest `--project`.
-pub(super) fn publish_project_root(
-    project: Option<PathBuf>,
-    pane_project: Option<&str>,
-) -> Result<(PathBuf, bool), String> {
-    let explicit = project.or_else(|| pane_project.map(PathBuf::from));
-    match explicit {
-        Some(root) => artifacts::resolve_project_root(&root, Some(&root))
-            .map(|root| (root, false))
-            .map_err(|error| error.to_string()),
-        None => {
-            let cwd = std::env::current_dir()
-                .map_err(|error| format!("cannot read the working directory: {error}"))?;
-            artifacts::resolve_project_root_with_fallback(&cwd, None)
-                .map_err(|error| error.to_string())
+fn single_id(args: &[String], command: &str) -> Result<String, i32> {
+    let mut id = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Err(0);
+            }
+            other if other.starts_with('-') => {
+                return Err(usage_error(&format!("unknown option {other}")));
+            }
+            other if id.is_none() => id = Some(other.to_string()),
+            _ => return Err(usage_error(&format!("{command} takes one artifact id"))),
         }
     }
-}
-
-/// Whether a calling pane belongs to the project being written. A pane in a
-/// different project must not tag the artifact with its agent session.
-pub(super) fn pane_belongs_to(pane: &PaneSummary, root: &Path) -> bool {
-    if pane.project_path.is_empty() {
-        return false;
-    }
-    let path = Path::new(&pane.project_path);
-    artifacts::resolve_project_root(path, Some(path)).is_ok_and(|pane_root| pane_root == root)
-}
-
-/// The project root a command works in, given the pane that issued it.
-///
-/// `pane` is the caller the transport already resolved. It is `None` when the
-/// caller is unknown, or when the pane was ruled out as an inherited value.
-pub(super) fn resolve_root(
-    project: Option<&Path>,
-    pane: Option<&PaneSummary>,
-) -> Result<PathBuf, String> {
-    if let Some(pane) = pane
-        && project.is_none()
-        && !pane.project_path.is_empty()
-    {
-        let root = Path::new(&pane.project_path);
-        return artifacts::resolve_project_root(root, Some(root))
-            .map_err(|error| error.to_string());
-    }
-    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    artifacts::resolve_project_root(&cwd, project).map_err(|error| error.to_string())
+    id.ok_or_else(|| usage_error("name the artifact id"))
 }
 
 pub(super) fn control_pane(pane: u64) -> Option<PaneSummary> {
@@ -561,18 +403,11 @@ pub(super) fn control_pane(pane: u64) -> Option<PaneSummary> {
     panes.into_iter().find(|candidate| candidate.id == pane)
 }
 
-/// [`resolve_root`] for the CLI. A CLI process is a child of the pane's own
-/// shell, where the PTY set `KUMU_PANE`, so the variable names this window.
-pub(super) fn resolve_root_from_env(project: Option<&Path>) -> Result<PathBuf, String> {
-    let pane = caller_pane().and_then(control_pane);
-    resolve_root(project, pane.as_ref())
-}
-
 pub(super) fn notify_app(request: Request, required: bool) -> Result<ArtifactNotifyResult, String> {
     match call(&request) {
         Ok(value) => serde_json::from_value(value).map_err(|error| error.to_string()),
-        // Publishing outside a running Kumu still writes the files; only the
-        // "show it now" half is skipped.
+        // The snapshot is on disk either way; only "refresh now" is lost when
+        // Kumu stopped between the pane query and this call.
         Err(error) if !required && error.kind == "unavailable" => {
             Ok(ArtifactNotifyResult::default())
         }
@@ -591,40 +426,8 @@ pub(super) fn artifact_json(artifact: &Artifact) -> serde_json::Value {
         "updatedAt": artifact.meta.updated_at,
         "source": artifact.meta.source,
         "tags": artifact.meta.tags,
-        "session": artifact.meta.session,
+        "agent": artifact.meta.agent,
+        "sessionId": artifact.meta.session_id,
+        "projectPath": artifact.meta.project_path,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `--project` is an explicit override; the
-    /// calling pane only supplies the project when no explicit one was given.
-    #[test]
-    fn explicit_project_wins_over_the_calling_pane() {
-        let dir = std::env::temp_dir().join(format!(
-            "kumu-artifact-root-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let pane = dir.join("pane");
-        let asked = dir.join("asked");
-        std::fs::create_dir_all(&pane).unwrap();
-        std::fs::create_dir_all(&asked).unwrap();
-        let pane_str = pane.to_str().unwrap();
-
-        let (root, fell_back) = publish_project_root(Some(asked.clone()), Some(pane_str)).unwrap();
-        assert_eq!(root, asked.canonicalize().unwrap());
-        assert!(!fell_back, "an explicit project never falls back");
-
-        let (root, fell_back) = publish_project_root(None, Some(pane_str)).unwrap();
-        assert_eq!(root, pane.canonicalize().unwrap());
-        assert!(!fell_back, "a pane project is authoritative");
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }
