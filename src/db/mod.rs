@@ -613,4 +613,93 @@ mod tests {
         store.delete_project(proj).unwrap();
         assert!(store.project_agent_sessions(proj).unwrap().is_empty());
     }
+
+    #[test]
+    fn dismissing_hides_a_session_until_it_runs_again() {
+        let store = store();
+        let proj = store.insert_project("kumu", "/repo/kumu").unwrap();
+        store
+            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "会话")
+            .unwrap();
+        store
+            .set_agent_session_pinned(proj, "claude", "s1", true)
+            .unwrap();
+
+        store.dismiss_agent_session(proj, "claude", "s1").unwrap();
+        assert!(store.project_agent_sessions(proj).unwrap().is_empty());
+        assert!(store.recent_agent_sessions(10).unwrap().is_empty());
+
+        // Running the conversation again brings it back, unpinned.
+        store
+            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "")
+            .unwrap();
+        let rows = store.project_agent_sessions(proj).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].pinned);
+    }
+
+    #[test]
+    fn importing_a_scanned_session_never_overwrites_a_local_row() {
+        let store = store();
+        let proj = store.insert_project("kumu", "/repo/kumu").unwrap();
+        store
+            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "本机标题")
+            .unwrap();
+        store
+            .rename_agent_session(proj, "claude", "s1", "用户命名")
+            .unwrap();
+        store
+            .set_agent_session_pinned(proj, "claude", "s1", true)
+            .unwrap();
+
+        // A scan that sees the same conversation inserts nothing.
+        let inserted = store
+            .import_agent_session(
+                proj,
+                "claude",
+                "s1",
+                "/repo/kumu",
+                "扫描标题",
+                "2020-01-01 00:00:00",
+            )
+            .unwrap();
+        assert_eq!(inserted, 0);
+        let rows = store.project_agent_sessions(proj).unwrap();
+        assert_eq!(rows[0].title, "用户命名");
+        assert!(rows[0].pinned);
+
+        // A conversation only the scan knows is added with its own time.
+        let inserted = store
+            .import_agent_session(
+                proj,
+                "codex",
+                "s2",
+                "/repo/kumu",
+                "扫描找到的会话",
+                "2026-11-28 09:00:00",
+            )
+            .unwrap();
+        assert_eq!(inserted, 1);
+        let rows = store.project_agent_sessions(proj).unwrap();
+        let imported = rows
+            .iter()
+            .find(|row| row.agent_session_id == "s2")
+            .unwrap();
+        assert_eq!(imported.title, "扫描找到的会话");
+        assert_eq!(imported.last_active_at, "2026-11-28 09:00:00");
+    }
+
+    #[test]
+    fn a_dismissed_session_stays_hidden_when_a_scan_runs_again() {
+        let store = store();
+        let proj = store.insert_project("kumu", "/repo/kumu").unwrap();
+        store
+            .import_agent_session(proj, "claude", "s1", "/repo/kumu", "扫描会话", "")
+            .unwrap();
+        store.dismiss_agent_session(proj, "claude", "s1").unwrap();
+        store
+            .import_agent_session(proj, "claude", "s1", "/repo/kumu", "扫描会话", "")
+            .unwrap();
+        assert!(store.project_agent_sessions(proj).unwrap().is_empty());
+    }
 }

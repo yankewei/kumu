@@ -444,6 +444,9 @@ impl KumuApp {
                 terminal.set_chrome(active, shown, can_zoom, zoomed, cx);
             });
         }
+        // Every split, close, tab change and focus change lands here, and the
+        // sessions drawer's online rows are exactly this set of panes.
+        self.sync_open_plugin_live(cx);
     }
 
     /// Open another shell in `project_id`, or in the selected project, or in

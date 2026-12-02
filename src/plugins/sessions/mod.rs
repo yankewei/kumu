@@ -1,7 +1,9 @@
 //! Sessions drawer: per-project index of live and resumable agent conversations.
 //!
 //! Combines durable rows from SQLite (`agent_sessions`) with live pane state
-//! from `PluginHost` and published artifact counts from the user-level store.
+//! from `PluginHost` and published artifact counts under `<project>/.kumu`.
+//! The same drawer also lists conversations from the repository's other
+//! worktrees, which stay offline unless one of their panes is running.
 
 mod view;
 
@@ -34,7 +36,13 @@ pub const ID: &str = "sessions";
 const TITLE: &str = "会话";
 const ICON: &str = "icons/history.svg";
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+/// Only advances relative-time labels and catches edits made outside Kumu.
+/// Pane/session changes arrive through `Plugin::sync_live` instead.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Most sibling worktrees the drawer lists, and how many of their sessions.
+const MAX_SIBLING_WORKSPACES: usize = 6;
+const MAX_SIBLING_ROWS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SessionFilter {
@@ -50,9 +58,17 @@ pub(super) struct InstalledAgentOption {
     pub(super) name: String,
 }
 
+impl SessionRow {
+    /// Only a conversation that is not running can be hidden from the list;
+    /// hiding a live one would just make the row reappear from its pane.
+    pub(super) fn can_dismiss(&self) -> bool {
+        !self.online && !self.session_id.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SessionRow {
-    /// Unique UI identity (`"<agent>:<session_id>"` or `"live-pane:<pane>"`).
+    /// Unique UI identity: `"<project>:<agent>:<session>"` or `"live-pane:<pane>"`.
     pub(super) key: String,
     pub(super) project_id: i64,
     pub(super) agent: String,
@@ -60,25 +76,45 @@ pub(super) struct SessionRow {
     pub(super) agent_logo: Option<&'static str>,
     /// Empty only for transient live panes that have not reported a session id yet.
     pub(super) session_id: String,
+    /// The artifact key (`agent-session:<id>`); empty when there is no session.
+    pub(super) session_key: String,
     pub(super) cwd: String,
     pub(super) subdir: Option<String>,
     pub(super) title: String,
     pub(super) pinned: bool,
     pub(super) online: bool,
     pub(super) focused: bool,
+    /// A status change the user has not looked at yet.
+    pub(super) unseen: bool,
     pub(super) pane: Option<u64>,
     pub(super) tab_name: Option<String>,
     pub(super) state: Option<AgentState>,
     pub(super) artifact_count: usize,
     pub(super) artifact_paths: Vec<PathBuf>,
+    /// Unix seconds of the last activity; orders rows that share a state.
+    pub(super) activity: i64,
     pub(super) time_label: String,
     pub(super) resume_cmd: String,
+    /// The worktree this row belongs to when it is not the current one.
+    pub(super) workspace: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SessionGroup {
-    pub(super) title: &'static str,
+    /// Stable identity for folding and tests.
+    pub(super) key: String,
+    pub(super) title: String,
+    pub(super) collapsible: bool,
+    /// Sibling worktrees open by default only when the current one is empty.
+    pub(super) default_expanded: bool,
     pub(super) rows: Vec<SessionRow>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SessionCounts {
+    pub(super) all: usize,
+    pub(super) pinned: usize,
+    pub(super) with_artifacts: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -87,6 +123,7 @@ pub(super) struct SessionsSnapshot {
     pub(super) loaded: bool,
     pub(super) filter: SessionFilter,
     pub(super) groups: Vec<SessionGroup>,
+    pub(super) counts: SessionCounts,
     pub(super) total: usize,
     pub(super) installed_agents: Vec<InstalledAgentOption>,
 }
@@ -102,8 +139,9 @@ pub(super) enum SessionsAction {
     Remove(String),
     Handoff { key: String, target_agent: String },
     NewAgentPane(String),
-    OpenArtifacts,
+    OpenArtifacts { key: String },
     CopyText(String),
+    ClosePanel,
 }
 
 pub(super) struct SessionsMount {
@@ -128,9 +166,12 @@ pub struct SessionsPanel {
     artifacts: Vec<Artifact>,
     artifact_gen: u64,
     loading_artifacts: bool,
+    artifacts_dirty: bool,
     query: String,
     filter: SessionFilter,
     last_rows: HashMap<String, SessionRow>,
+    last_snapshot: Option<SessionsSnapshot>,
+    installed_agents: Vec<InstalledAgentOption>,
     host: PluginHost,
     app_view: Entity<AppView>,
     events_tx: UnboundedSender<SessionsSnapshot>,
@@ -205,6 +246,8 @@ impl Plugin for SessionsPanel {
                     SessionsAction::Reload => {
                         panel.scan_artifacts(cx);
                         panel.push_snapshot(cx);
+                        deferred_open =
+                            Some((panel.host.clone(), SessionOpenRequest::RescanSessions));
                     }
                     SessionsAction::SetQuery(query) => {
                         panel.query = query;
@@ -264,7 +307,7 @@ impl Plugin for SessionsPanel {
                     }
                     SessionsAction::Remove(key) => {
                         if let Some(row) = panel.last_rows.get(&key)
-                            && !row.session_id.is_empty()
+                            && row.can_dismiss()
                         {
                             deferred_mutation = Some((
                                 panel.host.clone(),
@@ -279,12 +322,21 @@ impl Plugin for SessionsPanel {
                     SessionsAction::Handoff { key, target_agent } => {
                         if let Some(row) = panel.last_rows.get(&key) {
                             let prompt = build_handoff_prompt(row);
+                            // A conversation from another worktree hands off
+                            // into this one, so the new agent starts here.
+                            let (project_id, cwd) = match &panel.project {
+                                Some(current) if current.id != row.project_id => {
+                                    (current.id, String::new())
+                                }
+                                Some(_) => (row.project_id, row.cwd.clone()),
+                                None => return,
+                            };
                             deferred_open = Some((
                                 panel.host.clone(),
                                 SessionOpenRequest::Handoff {
-                                    project_id: row.project_id,
+                                    project_id,
                                     target_agent,
-                                    cwd: row.cwd.clone(),
+                                    cwd,
                                     context_prompt: prompt,
                                 },
                             ));
@@ -301,12 +353,22 @@ impl Plugin for SessionsPanel {
                             ));
                         }
                     }
-                    SessionsAction::OpenArtifacts => {
-                        deferred_open =
-                            Some((panel.host.clone(), SessionOpenRequest::OpenArtifactsPanel));
+                    SessionsAction::OpenArtifacts { key } => {
+                        if let Some(row) = panel.last_rows.get(&key) {
+                            deferred_open = Some((
+                                panel.host.clone(),
+                                SessionOpenRequest::OpenArtifactsPanel {
+                                    session_key: row.session_key.clone(),
+                                    session_title: row.title.clone(),
+                                },
+                            ));
+                        }
                     }
                     SessionsAction::CopyText(text) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                    SessionsAction::ClosePanel => {
+                        deferred_open = Some((panel.host.clone(), SessionOpenRequest::ClosePanel));
                     }
                 });
 
@@ -319,21 +381,34 @@ impl Plugin for SessionsPanel {
                     let _ = this.update(cx, |panel, cx| panel.push_snapshot(cx));
                 }
                 if let Some((host, req)) = deferred_open {
+                    // Closing the drawer (or handing the panel to Artifacts)
+                    // drops it; recomputing its rows first would be wasted.
+                    let stays_open = !matches!(
+                        req,
+                        SessionOpenRequest::ClosePanel
+                            | SessionOpenRequest::OpenArtifactsPanel { .. }
+                    );
                     let _ = cx.update(|window, app| host.open_session(req, window, app));
-                    let _ = this.update(cx, |panel, cx| panel.push_snapshot(cx));
+                    if stays_open {
+                        let _ = this.update(cx, |panel, cx| panel.push_snapshot(cx));
+                    }
                 }
             }
         });
 
+        let installed_agents = installed_agents();
         let mut panel = Self {
             mount_id,
             project,
             artifacts: Vec::new(),
             artifact_gen: 0,
             loading_artifacts: false,
+            artifacts_dirty: false,
             query: String::new(),
             filter: SessionFilter::All,
             last_rows: HashMap::new(),
+            last_snapshot: None,
+            installed_agents,
             host,
             app_view,
             events_tx,
@@ -356,19 +431,33 @@ impl Plugin for SessionsPanel {
 
     fn set_project(&mut self, project: Option<PluginProject>, cx: &mut Context<Self>) {
         if self.project == project {
-            self.push_snapshot(cx);
             return;
         }
         self.project = project;
         self.artifact_gen += 1;
         self.artifacts.clear();
+        self.last_snapshot = None;
         self.scan_artifacts(cx);
         self.push_snapshot(cx);
         cx.notify();
     }
+
+    /// Live pane state changed (focus, agent status, title, unseen marker).
+    /// Recompute the rows; the artifact directory is not rescanned here.
+    fn sync_live(&mut self, cx: &mut Context<Self>) {
+        self.push_snapshot(cx);
+    }
 }
 
 impl SessionsPanel {
+    /// An artifact was published or removed: the per-conversation counts are
+    /// stale until the directory is rescanned, which `sync_live` deliberately
+    /// does not do.
+    pub fn artifacts_changed(&mut self, cx: &mut Context<Self>) {
+        self.scan_artifacts(cx);
+        self.push_snapshot(cx);
+    }
+
     fn watch(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
@@ -387,6 +476,9 @@ impl SessionsPanel {
 
     fn scan_artifacts(&mut self, cx: &mut Context<Self>) {
         if self.loading_artifacts {
+            // A publish can land during the scan; remember it so the finished
+            // scan does not leave counts one publish behind.
+            self.artifacts_dirty = true;
             return;
         }
         let Some(project) = self.project.clone() else {
@@ -408,41 +500,69 @@ impl SessionsPanel {
                     panel.artifacts = list;
                     panel.push_snapshot(cx);
                 }
+                if panel.artifacts_dirty {
+                    panel.artifacts_dirty = false;
+                    panel.scan_artifacts(cx);
+                }
             });
         })
         .detach();
     }
 
     fn push_snapshot(&mut self, cx: &App) {
-        let installed_agents: Vec<InstalledAgentOption> = AGENTS
-            .iter()
-            .filter(|def| installed(def.id))
-            .map(|def| InstalledAgentOption {
-                id: def.id.to_owned(),
-                name: def.name.to_owned(),
-            })
-            .collect();
-
-        let Some(project) = &self.project else {
+        let Some(project) = self.project.clone() else {
             self.last_rows.clear();
-            let _ = self.events_tx.unbounded_send(SessionsSnapshot {
+            let snapshot = SessionsSnapshot {
                 project_id: None,
                 loaded: true,
                 filter: self.filter,
                 groups: Vec::new(),
+                counts: SessionCounts::default(),
                 total: 0,
-                installed_agents,
-            });
+                installed_agents: self.installed_agents.clone(),
+            };
+            if self.last_snapshot.as_ref() != Some(&snapshot) {
+                self.last_snapshot = Some(snapshot.clone());
+                let _ = self.events_tx.unbounded_send(snapshot);
+            }
             return;
         };
 
-        let records = self.host.project_sessions(project.id, cx);
-        let panes = self.host.all_project_panes(project.id, cx);
-        let (groups, total) = build_session_groups(
-            project.id,
-            &project.path,
-            &records,
-            &panes,
+        let current_records = self.host.project_sessions(project.id, cx);
+        let current_panes = self.host.all_project_panes(project.id, cx);
+        let peers = self.host.sibling_projects(project.id, cx);
+        let mut peer_data: Vec<(PluginProject, Vec<AgentSessionRecord>, Vec<PaneTarget>)> = peers
+            .into_iter()
+            .map(|peer| {
+                let records = self.host.project_sessions(peer.id, cx);
+                let panes = self.host.all_project_panes(peer.id, cx);
+                (peer, records, panes)
+            })
+            .collect();
+        peer_data.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        peer_data.truncate(MAX_SIBLING_WORKSPACES);
+
+        let current = WorkspaceSessions {
+            project_id: project.id,
+            project_name: &project.name,
+            project_root: &project.path,
+            records: &current_records,
+            panes: &current_panes,
+        };
+        let siblings: Vec<WorkspaceSessions<'_>> = peer_data
+            .iter()
+            .map(|(peer, records, panes)| WorkspaceSessions {
+                project_id: peer.id,
+                project_name: &peer.name,
+                project_root: &peer.path,
+                records,
+                panes,
+            })
+            .collect();
+
+        let (groups, counts) = build_session_groups(
+            &current,
+            &siblings,
             &self.artifacts,
             self.filter,
             &self.query,
@@ -456,14 +576,19 @@ impl SessionsPanel {
             }
         }
 
-        let _ = self.events_tx.unbounded_send(SessionsSnapshot {
+        let snapshot = SessionsSnapshot {
             project_id: Some(project.id),
             loaded: true,
             filter: self.filter,
             groups,
-            total,
-            installed_agents,
-        });
+            counts,
+            total: counts.all,
+            installed_agents: self.installed_agents.clone(),
+        };
+        if self.last_snapshot.as_ref() != Some(&snapshot) {
+            self.last_snapshot = Some(snapshot.clone());
+            let _ = self.events_tx.unbounded_send(snapshot);
+        }
     }
 }
 
@@ -471,6 +596,17 @@ impl Render for SessionsPanel {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().size_full().child(self.app_view.clone())
     }
+}
+
+fn installed_agents() -> Vec<InstalledAgentOption> {
+    AGENTS
+        .iter()
+        .filter(|def| installed(def.id))
+        .map(|def| InstalledAgentOption {
+            id: def.id.to_owned(),
+            name: def.name.to_owned(),
+        })
+        .collect()
 }
 
 fn agent_meta(agent_id: &str) -> (&'static str, Option<&'static str>) {
@@ -571,21 +707,184 @@ fn build_handoff_prompt(row: &SessionRow) -> String {
     }
 }
 
+/// One worktree's durable rows and live panes.
+pub(super) struct WorkspaceSessions<'a> {
+    pub(super) project_id: i64,
+    pub(super) project_name: &'a str,
+    pub(super) project_root: &'a Path,
+    pub(super) records: &'a [AgentSessionRecord],
+    pub(super) panes: &'a [PaneTarget],
+}
+
 /// Merge durable `agent_sessions` records with live project panes and published
 /// artifacts into ordered UI groups. Pure for deterministic unit testing.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_session_groups(
-    project_id: i64,
-    project_root: &Path,
-    records: &[AgentSessionRecord],
-    panes: &[PaneTarget],
+    current: &WorkspaceSessions<'_>,
+    siblings: &[WorkspaceSessions<'_>],
     artifacts: &[Artifact],
     filter: SessionFilter,
     query: &str,
     now: DateTime<Utc>,
-) -> (Vec<SessionGroup>, usize) {
+) -> (Vec<SessionGroup>, SessionCounts) {
+    let rows = rows_for_workspace(current, Some(artifacts), now);
+
+    let mut counts = SessionCounts::default();
+    let mut pinned = Vec::new();
+    let mut open = Vec::new();
+    let mut today = Vec::new();
+    let mut earlier = Vec::new();
+    let mut current_total = 0usize;
+    let q = query.trim().to_lowercase();
+
+    for (row, is_today) in rows {
+        current_total += 1;
+        if !matches_query(&row, &q) {
+            continue;
+        }
+        if row.pinned {
+            counts.pinned += 1;
+        }
+        if row.artifact_count > 0 {
+            counts.with_artifacts += 1;
+        }
+        counts.all += 1;
+        if !matches_filter(&row, filter) {
+            continue;
+        }
+        if row.pinned {
+            pinned.push(row);
+        } else if row.online {
+            open.push(row);
+        } else if is_today {
+            today.push(row);
+        } else {
+            earlier.push(row);
+        }
+    }
+
+    pinned.sort_by_key(|row| {
+        (
+            std::cmp::Reverse(row.online),
+            std::cmp::Reverse(row.activity),
+        )
+    });
+    open.sort_by_key(row_urgency);
+    today.sort_by_key(|row| std::cmp::Reverse(row.activity));
+    earlier.sort_by_key(|row| std::cmp::Reverse(row.activity));
+    let mut groups = Vec::new();
+    push_group(&mut groups, "pinned", "已置顶", false, false, pinned);
+    push_group(&mut groups, "open", "当前打开", false, false, open);
+    push_group(&mut groups, "today", "今天", false, false, today);
+    push_group(&mut groups, "earlier", "更早", false, false, earlier);
+
+    // Sibling worktrees: one collapsible group, offline rows kept in the
+    // repository's own order (pinned first, then most recently active).
+    let mut sibling_rows = Vec::new();
+    for workspace in siblings {
+        for (mut row, _) in rows_for_workspace(workspace, None, now) {
+            if !matches_query(&row, &q) {
+                continue;
+            }
+            if row.pinned {
+                counts.pinned += 1;
+            }
+            counts.all += 1;
+            if !matches_filter(&row, filter) {
+                continue;
+            }
+            row.workspace = Some(workspace.project_name.to_string());
+            sibling_rows.push(row);
+        }
+    }
+    // Order across worktrees before cutting rows: a stale session from an
+    // alphabetically earlier worktree must not push out a just-active one.
+    sibling_rows.sort_by_key(|row| {
+        (
+            std::cmp::Reverse(row.online),
+            std::cmp::Reverse(row.pinned),
+            std::cmp::Reverse(row.activity),
+        )
+    });
+    sibling_rows.truncate(MAX_SIBLING_ROWS);
+    if !sibling_rows.is_empty() {
+        groups.push(SessionGroup {
+            key: "siblings".to_string(),
+            title: "同仓库其它工作区".to_string(),
+            collapsible: true,
+            default_expanded: current_total == 0,
+            rows: sibling_rows,
+        });
+    }
+
+    (groups, counts)
+}
+
+fn push_group(
+    groups: &mut Vec<SessionGroup>,
+    key: &str,
+    title: &str,
+    collapsible: bool,
+    default_expanded: bool,
+    rows: Vec<SessionRow>,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    groups.push(SessionGroup {
+        key: key.to_string(),
+        title: title.to_string(),
+        collapsible,
+        default_expanded,
+        rows,
+    });
+}
+
+fn matches_filter(row: &SessionRow, filter: SessionFilter) -> bool {
+    match filter {
+        SessionFilter::All => true,
+        SessionFilter::Pinned => row.pinned,
+        SessionFilter::WithArtifacts => row.artifact_count > 0,
+    }
+}
+
+fn matches_query(row: &SessionRow, query: &str) -> bool {
+    query.is_empty()
+        || row.title.to_lowercase().contains(query)
+        || row.agent_name.to_lowercase().contains(query)
+        || row.agent.to_lowercase().contains(query)
+        || row.session_id.to_lowercase().contains(query)
+        || row
+            .workspace
+            .as_deref()
+            .is_some_and(|workspace| workspace.to_lowercase().contains(query))
+        || row
+            .subdir
+            .as_deref()
+            .is_some_and(|subdir| subdir.to_lowercase().contains(query))
+}
+
+/// Waiting agents need attention first, then failures, running turns, finished
+/// turns, and finally idle ones.
+fn row_urgency(row: &SessionRow) -> (u8, bool, std::cmp::Reverse<i64>) {
+    let rank = match row.state {
+        Some(AgentState::Waiting) => 0,
+        Some(AgentState::Failed) => 1,
+        Some(AgentState::Running) => 2,
+        Some(AgentState::Completed) => 3,
+        None => 4,
+    };
+    (rank, !row.unseen, std::cmp::Reverse(row.activity))
+}
+
+fn rows_for_workspace(
+    workspace: &WorkspaceSessions<'_>,
+    artifacts: Option<&[Artifact]>,
+    now: DateTime<Utc>,
+) -> Vec<(SessionRow, bool)> {
+    // Artifacts are stored per `(agent, session)`; a session id alone is not
+    // an identity any more.
     let mut artifacts_by_session: HashMap<(&str, &str), Vec<PathBuf>> = HashMap::new();
-    for artifact in artifacts {
+    for artifact in artifacts.unwrap_or_default() {
         let (agent, session) = (
             artifact.meta.agent.as_str(),
             artifact.meta.session_id.as_str(),
@@ -601,7 +900,7 @@ pub(super) fn build_session_groups(
 
     // Map `(agent, session_id)` -> live PaneTarget (preferring the focused one).
     let mut live_by_session: HashMap<(&str, &str), &PaneTarget> = HashMap::new();
-    for pane in panes {
+    for pane in workspace.panes {
         if let (Some(agent), Some(sid)) = (pane.agent.as_deref(), pane.agent_session_id.as_deref())
         {
             let entry = live_by_session.entry((agent, sid)).or_insert(pane);
@@ -614,7 +913,7 @@ pub(super) fn build_session_groups(
     let mut all_rows: Vec<(SessionRow, bool)> = Vec::new();
     let mut covered_panes: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
-    for rec in records {
+    for rec in workspace.records {
         let live_pane = live_by_session
             .get(&(rec.agent.as_str(), rec.agent_session_id.as_str()))
             .copied();
@@ -646,38 +945,48 @@ pub(super) fn build_session_groups(
             .get(&(rec.agent.as_str(), rec.agent_session_id.as_str()))
             .cloned()
             .unwrap_or_default();
-        let (time_label, is_today) = if live_pane.is_some() {
-            ("在线".to_string(), true)
-        } else {
-            format_relative_time(&rec.last_active_at, now)
-        };
+        let (time_label, is_today) = format_relative_time(&rec.last_active_at, now);
+        let activity = parse_sqlite_utc(&rec.last_active_at)
+            .map(|at| at.timestamp())
+            .unwrap_or(0);
 
         let row = SessionRow {
-            key: format!("{}:{}", rec.agent, rec.agent_session_id),
-            project_id,
+            key: format!(
+                "{}:{}:{}",
+                workspace.project_id, rec.agent, rec.agent_session_id
+            ),
+            project_id: workspace.project_id,
             agent: rec.agent.clone(),
             agent_name,
             agent_logo: logo,
             session_id: rec.agent_session_id.clone(),
+            // The artifacts drawer groups by this key. It comes from the
+            // artifacts module so a change there (e.g. binding a session to
+            // its agent as well) is a compile error here, not a silent
+            // "no artifacts" filter.
+            session_key: crate::artifacts::session_key(&rec.agent, &rec.agent_session_id),
             cwd: rec.cwd.clone(),
-            subdir: relative_subdir(&rec.cwd, project_root),
+            subdir: relative_subdir(&rec.cwd, workspace.project_root),
             title,
             pinned: rec.pinned,
             online: live_pane.is_some(),
             focused: live_pane.is_some_and(|lp| lp.focused),
+            unseen: live_pane.is_some_and(|lp| lp.unseen),
             pane: live_pane.map(|lp| lp.pane),
             tab_name: live_pane.map(|lp| lp.tab_name.clone()),
             state: live_pane.and_then(|lp| lp.state),
             artifact_count: artifact_paths.len(),
             artifact_paths,
+            activity,
             time_label,
             resume_cmd: format_resume_command(&rec.agent, &rec.agent_session_id),
+            workspace: None,
         };
         all_rows.push((row, is_today));
     }
 
     // Also include live agent panes that have not reported a resumable session id yet.
-    for pane in panes {
+    for pane in workspace.panes {
         let Some(agent_id) = pane.agent.as_deref() else {
             continue;
         };
@@ -692,93 +1001,31 @@ pub(super) fn build_session_groups(
         };
         let row = SessionRow {
             key: format!("live-pane:{}", pane.pane),
-            project_id,
+            project_id: workspace.project_id,
             agent: agent_id.to_string(),
             agent_name,
             agent_logo: logo,
             session_id: String::new(),
-            cwd: project_root.to_string_lossy().into_owned(),
+            session_key: String::new(),
+            cwd: workspace.project_root.to_string_lossy().into_owned(),
             subdir: None,
             title: pane.title.clone(),
             pinned: false,
             online: true,
             focused: pane.focused,
+            unseen: pane.unseen,
             pane: Some(pane.pane),
             tab_name: Some(pane.tab_name.clone()),
             state: pane.state,
             artifact_count: 0,
             artifact_paths: Vec::new(),
-            time_label: "在线".to_string(),
+            activity: 0,
+            time_label: String::new(),
             resume_cmd: String::new(),
+            workspace: None,
         };
         all_rows.push((row, true));
     }
 
-    let total = all_rows.len();
-    let q = query.trim().to_lowercase();
-
-    let mut pinned = Vec::new();
-    let mut open = Vec::new();
-    let mut today = Vec::new();
-    let mut earlier = Vec::new();
-
-    for (row, is_today) in all_rows {
-        if filter == SessionFilter::Pinned && !row.pinned {
-            continue;
-        }
-        if filter == SessionFilter::WithArtifacts && row.artifact_count == 0 {
-            continue;
-        }
-        if !q.is_empty() {
-            let matches = row.title.to_lowercase().contains(&q)
-                || row.agent_name.to_lowercase().contains(&q)
-                || row.agent.to_lowercase().contains(&q)
-                || row.session_id.to_lowercase().contains(&q)
-                || row
-                    .subdir
-                    .as_deref()
-                    .is_some_and(|s| s.to_lowercase().contains(&q));
-            if !matches {
-                continue;
-            }
-        }
-
-        if row.pinned {
-            pinned.push(row);
-        } else if row.online {
-            open.push(row);
-        } else if is_today {
-            today.push(row);
-        } else {
-            earlier.push(row);
-        }
-    }
-
-    let mut groups = Vec::new();
-    if !pinned.is_empty() {
-        groups.push(SessionGroup {
-            title: "已置顶",
-            rows: pinned,
-        });
-    }
-    if !open.is_empty() {
-        groups.push(SessionGroup {
-            title: "当前打开",
-            rows: open,
-        });
-    }
-    if !today.is_empty() {
-        groups.push(SessionGroup {
-            title: "今天",
-            rows: today,
-        });
-    }
-    if !earlier.is_empty() {
-        groups.push(SessionGroup {
-            title: "更早",
-            rows: earlier,
-        });
-    }
-
-    (groups, total)
+    all_rows
 }

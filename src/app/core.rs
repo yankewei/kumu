@@ -675,6 +675,41 @@ impl WorkspaceCore {
             .delete_agent_session(project_id, agent, session_id);
     }
 
+    /// Hide a session from the drawer without forgetting it.
+    pub fn dismiss_agent_session(&self, project_id: i64, agent: &str, session_id: &str) {
+        let _ = self
+            .store
+            .dismiss_agent_session(project_id, agent, session_id);
+    }
+
+    /// Import conversations found on disk by `history_scan`. Existing rows are
+    /// left exactly as they are, so a scan never overwrites a rename, a pin, or
+    /// a dismissal. Returns how many new rows appeared.
+    pub fn import_agent_sessions(
+        &self,
+        project_id: i64,
+        found: &[crate::agent::history_scan::DiscoveredSession],
+    ) -> usize {
+        if !self.persistent {
+            return 0;
+        }
+        let mut imported = 0;
+        for session in found {
+            let inserted = self.store.import_agent_session(
+                project_id,
+                session.agent,
+                &session.session_id,
+                &session.cwd,
+                &session.title,
+                &session.last_active_at,
+            );
+            if inserted.is_ok_and(|rows| rows > 0) {
+                imported += 1;
+            }
+        }
+        imported
+    }
+
     pub fn project_agent_sessions(&self, project_id: i64) -> Vec<AgentSessionRecord> {
         self.store
             .project_agent_sessions(project_id)

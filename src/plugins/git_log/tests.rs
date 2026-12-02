@@ -259,6 +259,7 @@ fn a_review_comment_reaches_the_chosen_pane_with_its_location(cx: &mut TestAppCo
                     agent_session_id: Some("session-codex".to_string()),
                     state: None,
                     focused: true,
+                    unseen: false,
                 },
                 PaneTarget {
                     pane: 8,
@@ -269,6 +270,7 @@ fn a_review_comment_reaches_the_chosen_pane_with_its_location(cx: &mut TestAppCo
                     agent_session_id: None,
                     state: None,
                     focused: false,
+                    unseen: false,
                 },
             ]
         },

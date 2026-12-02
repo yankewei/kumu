@@ -12,7 +12,7 @@ const STORE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Schema version stored in `PRAGMA user_version`. Bump it with a new
 /// `migrate_vN` step; opening an older database applies the steps it is
 /// missing exactly once.
-pub(super) const SCHEMA_VERSION: i64 = 10;
+pub(super) const SCHEMA_VERSION: i64 = 11;
 
 impl Store {
     pub(super) fn init(&mut self) -> Result<(), OpenError> {
@@ -61,6 +61,9 @@ impl Store {
         if version < 10 {
             Self::migrate_v10_conn(&transaction)?;
         }
+        if version < 11 {
+            Self::migrate_v11_conn(&transaction)?;
+        }
         if version < SCHEMA_VERSION {
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -107,6 +110,7 @@ impl Store {
                 title TEXT NOT NULL DEFAULT '',
                 title_manual INTEGER NOT NULL DEFAULT 0,
                 pinned INTEGER NOT NULL DEFAULT 0,
+                dismissed INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 last_active_at TEXT NOT NULL DEFAULT (datetime('now')),
                 UNIQUE(project_id, agent, agent_session_id)
@@ -322,6 +326,18 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS agent_sessions_project_order
                 ON agent_sessions(project_id, pinned DESC, last_active_at DESC);",
+        )?;
+        Ok(())
+    }
+
+    /// Soft hiding: a session the user removed from the drawer is kept (so a
+    /// later run of the same conversation can bring the row back) but is no
+    /// longer listed.
+    fn migrate_v11_conn(conn: &Connection) -> Result<()> {
+        conn.execute(
+            "ALTER TABLE agent_sessions
+             ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0",
+            [],
         )?;
         Ok(())
     }

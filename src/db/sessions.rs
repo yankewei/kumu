@@ -67,7 +67,8 @@ impl Store {
                      WHEN excluded.title != '' THEN excluded.title
                      ELSE agent_sessions.title
                  END,
-                 last_active_at = datetime('now')",
+                 last_active_at = datetime('now'),
+                 dismissed = 0",
             params![project_id, agent, session_id, cwd, title],
         )?;
         Ok(())
@@ -169,8 +170,29 @@ impl Store {
         Ok(())
     }
 
-    /// Remove a session entry from Kumu's index (leaves the CLI's own on-disk
-    /// conversation files untouched).
+    /// Hide a session from the drawer without forgetting it. The CLI's own
+    /// on-disk conversation files are untouched, and running the conversation
+    /// again brings the row back (`upsert_agent_session` clears `dismissed`).
+    pub fn dismiss_agent_session(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agent_sessions
+             SET dismissed = 1, pinned = 0
+             WHERE project_id = ?1
+               AND agent = ?2
+               AND agent_session_id = ?3",
+            params![project_id, agent, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Forget a session entry outright. Used when the conversation itself is
+    /// gone (a resume that failed), so a scan cannot bring it back; a user's
+    /// "remove from list" is [`Self::dismiss_agent_session`] instead.
     pub fn delete_agent_session(
         &self,
         project_id: i64,
@@ -187,6 +209,36 @@ impl Store {
         Ok(())
     }
 
+    /// Import a conversation discovered on disk. Existing rows are left alone:
+    /// a scanned session must never overwrite a user's title, pin, dismissal,
+    /// or a newer activity time.
+    pub fn import_agent_session(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+        cwd: &str,
+        title: &str,
+        last_active_at: &str,
+    ) -> Result<usize> {
+        let title = title.trim();
+        let cwd = cwd.trim();
+        let last_active_at = last_active_at.trim();
+        self.conn.execute(
+            "INSERT INTO agent_sessions (
+                 project_id, agent, agent_session_id, cwd, title,
+                 created_at, last_active_at
+             )
+             VALUES (
+                 ?1, ?2, ?3, ?4, ?5,
+                 CASE WHEN ?6 != '' THEN ?6 ELSE datetime('now') END,
+                 CASE WHEN ?6 != '' THEN ?6 ELSE datetime('now') END
+             )
+             ON CONFLICT(project_id, agent, agent_session_id) DO NOTHING",
+            params![project_id, agent, session_id, cwd, title, last_active_at],
+        )
+    }
+
     /// All recorded sessions belonging to `project_id`, pinned first and then
     /// most recently active first.
     pub fn project_agent_sessions(&self, project_id: i64) -> Result<Vec<AgentSessionRecord>> {
@@ -195,6 +247,7 @@ impl Store {
                     title_manual, pinned, created_at, last_active_at
              FROM agent_sessions
              WHERE project_id = ?1
+               AND dismissed = 0
              ORDER BY pinned DESC, last_active_at DESC, id DESC",
         )?;
         let rows = stmt.query_map([project_id], map_row)?;
@@ -207,6 +260,7 @@ impl Store {
             "SELECT id, project_id, agent, agent_session_id, cwd, title,
                     title_manual, pinned, created_at, last_active_at
              FROM agent_sessions
+             WHERE dismissed = 0
              ORDER BY pinned DESC, last_active_at DESC, id DESC
              LIMIT ?1",
         )?;

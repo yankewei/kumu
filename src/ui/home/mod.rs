@@ -21,6 +21,7 @@ mod terminal;
 mod workspace;
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use crate::agent::launch::{PaneLaunch, can_resume, normalize_cwd_override, session_launch};
 use crate::agent::status::clean_osc_title;
@@ -94,6 +95,9 @@ pub struct KumuApp {
     /// Current git branch checked out in each root project directory; absent
     /// for non-git folders or before the first background probe completes.
     project_branches: HashMap<i64, String>,
+    /// Throttles the on-disk conversation scan per project (the sessions drawer
+    /// only asks for it once per `HISTORY_SCAN_TTL`).
+    history_scanned_at: HashMap<i64, Instant>,
     /// Whether the sidebar's agent section is collapsed to its summary line.
     agents_collapsed: bool,
     /// A persistence failure the workspace reported, shown above the panes
@@ -342,6 +346,7 @@ impl KumuApp {
                     });
                 }
                 this.sync_pane_agent_status(pane, cx);
+                this.sync_open_plugin_live(cx);
                 this.persist_workspace(cx);
                 cx.notify();
             }
@@ -436,6 +441,7 @@ impl KumuApp {
                     );
                 }
                 this.sync_pane_agent_status(pane, cx);
+                this.sync_open_plugin_live(cx);
                 cx.notify();
             }
             WorkspaceEvent::AgentStatus {
@@ -644,6 +650,7 @@ impl KumuApp {
             plugin_width,
             panel_anim_gen: 0,
             hovered_plugin_tooltip: None,
+            history_scanned_at: HashMap::new(),
             native_registry,
             shell_nsh,
             toast_overlay,

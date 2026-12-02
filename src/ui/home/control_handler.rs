@@ -14,10 +14,10 @@ use crate::term::KeyInput;
 /// How long a control split waits for the new agent to draw its prompt before
 /// the text is sent anyway. An agent TUI that needs longer than this is still
 /// started; only the prompt is reported as late.
-const PROMPT_READY_TIMEOUT: Duration = Duration::from_secs(12);
+pub(super) const PROMPT_READY_TIMEOUT: Duration = Duration::from_secs(12);
 /// How long the new agent's first frame is left alone after it appears, so the
 /// paste does not race the TUI finishing its startup.
-const PROMPT_SETTLE: Duration = Duration::from_millis(400);
+pub(super) const PROMPT_SETTLE: Duration = Duration::from_millis(400);
 
 impl KumuApp {
     /// Serve the local control socket a program inside a pane uses to read its
@@ -335,6 +335,17 @@ impl KumuApp {
             }
         } else {
             self.artifact_unread.insert(project);
+        }
+        // The sessions drawer shows a per-conversation artifact count, which
+        // only a rescan can refresh. Deferred so the panel's host queries do
+        // not read this app while this handler holds it.
+        let sessions = self.plugin_views.get(crate::plugins::sessions::ID).cloned();
+        if let Some(view) = sessions
+            && let Ok(panel) = view.downcast::<crate::plugins::sessions::SessionsPanel>()
+        {
+            (**cx).defer(move |cx| {
+                panel.update(cx, |panel, cx| panel.artifacts_changed(cx));
+            });
         }
         cx.notify();
         Ok(ArtifactNotifyResult::default())

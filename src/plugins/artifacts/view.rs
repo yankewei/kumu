@@ -3,7 +3,7 @@
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
 use nsh_base::{input, theme as active_theme};
-use nsh_core::element::{AccessibilityRole, SignalEquals, computed, scroll, signal_with};
+use nsh_core::element::{AccessibilityRole, computed, scroll, signal};
 use nsh_core::prelude::*;
 
 use super::{
@@ -13,7 +13,7 @@ use crate::artifacts::ArtifactKind;
 use crate::nsh_ui::assets::icon_svg;
 use crate::nsh_ui::components::{
     ButtonVariant, ControlTone, kumu_button, kumu_icon_button, kumu_segmented_tab,
-    kumu_segmented_tabs, meta_text, section_title,
+    kumu_segmented_tabs, meta_text,
 };
 use crate::nsh_ui::theme::{text_sm_size, text_xs_size};
 
@@ -375,7 +375,7 @@ pub(super) fn ArtifactsRoot(props: ArtifactsRootProps) -> impl IntoElement {
         Some(mount) => (mount.initial, Some(mount.events_rx), Some(mount.actions_tx)),
         None => (ArtifactsSnapshot::default(), None, None),
     };
-    let state = signal_with(initial, SignalEquals::Never);
+    let state = signal(initial);
     let query_draft = signal(String::new());
     let pending_remove = signal(Option::<String>::None);
 
@@ -398,34 +398,13 @@ pub(super) fn ArtifactsRoot(props: ArtifactsRootProps) -> impl IntoElement {
     }
 
     let toolbar = {
-        let tx_reload = actions_tx.clone();
         let tx_all = actions_tx.clone();
         let tx_current = actions_tx.clone();
         let tx_query = actions_tx.clone();
         let tx_clear = actions_tx.clone();
-        let top = view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .pt_2()
-            .pb_1()
-            .child(
-                section_title("Artifacts")
-                    .flex_1()
-                    .min_w_0()
-                    .app_class("truncate"),
-            )
-            .child(meta_text(move || format!("{}", state.get().total)).flex_shrink_0())
-            .child(icon_action(
-                "刷新",
-                "icons/loader-circle.svg",
-                move || {
-                    send(&tx_reload, ArtifactsAction::Reload);
-                },
-            ));
         let filter = kumu_segmented_tabs("产物筛选")
             .mx_2()
+            .mt_2()
             .mb_1p5()
             .child(
                 kumu_segmented_tab("全部", move || state.get().filter == ArtifactFilter::All)
@@ -507,13 +486,48 @@ pub(super) fn ArtifactsRoot(props: ArtifactsRootProps) -> impl IntoElement {
                 .into_element(),
             None => view().into_element(),
         });
+        let tx_focus_banner = actions_tx.clone();
+        let focus_banner = dynamic(move || {
+            let Some(focus) = state.get().session_focus else {
+                return view().into_element();
+            };
+            let tx_clear_focus = tx_focus_banner.clone();
+            view()
+                .mx_2()
+                .mb_1p5()
+                .px_2()
+                .py_1()
+                .rounded(move || active_theme().radius)
+                .bg(move || active_theme().primary.opacity(0.10))
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    text(if focus.title.is_empty() {
+                        "来自会话".to_string()
+                    } else {
+                        format!("来自会话：{}", focus.title)
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .app_class("truncate")
+                    .text_size(text_xs_size)
+                    .text_color(move || active_theme().foreground),
+                )
+                .child(
+                    kumu_button("显示全部", ButtonVariant::Ghost).on_press(move || {
+                        send(&tx_clear_focus, ArtifactsAction::ClearSessionFocus);
+                    }),
+                )
+                .into_element()
+        });
         view()
             .flex_col()
             .flex_shrink_0()
             .border_b_1()
             .border_b_color(move || active_theme().sidebar_border)
-            .child(top)
             .child(filter)
+            .child(focus_banner)
             .child(search)
             .child(error_banner)
     };

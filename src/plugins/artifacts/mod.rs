@@ -76,7 +76,15 @@ pub(super) struct ArtifactGroup {
     pub(super) rows: Vec<ArtifactRow>,
 }
 
-#[derive(Clone, Debug, Default)]
+/// A conversation the drawer was opened for, from the sessions list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SessionFocus {
+    /// The artifact key (`agent-session:<id>`).
+    pub(super) key: String,
+    pub(super) title: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ArtifactsSnapshot {
     pub(super) project_id: Option<i64>,
     pub(super) loaded: bool,
@@ -84,11 +92,11 @@ pub(super) struct ArtifactsSnapshot {
     pub(super) filter: ArtifactFilter,
     pub(super) groups: Vec<ArtifactGroup>,
     pub(super) total: usize,
+    pub(super) session_focus: Option<SessionFocus>,
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum ArtifactsAction {
-    Reload,
     SetQuery(String),
     SetFilter(ArtifactFilter),
     Open(String),
@@ -97,6 +105,7 @@ pub(super) enum ArtifactsAction {
     CopyText(String),
     Remove(String),
     OpenExternal(PathBuf),
+    ClearSessionFocus,
 }
 
 pub(super) struct ArtifactsMount {
@@ -121,6 +130,7 @@ pub struct ArtifactsPanel {
     artifacts: Vec<Artifact>,
     query: String,
     filter: ArtifactFilter,
+    session_focus: Option<SessionFocus>,
     loaded: bool,
     error: Option<String>,
     loading: bool,
@@ -194,12 +204,16 @@ impl Plugin for ArtifactsPanel {
         let actions_task = cx.spawn_in(window, async move |this, cx| {
             while let Some(action) = actions_rx.next().await {
                 let result = this.update_in(cx, |panel, window, cx| match action {
-                    ArtifactsAction::Reload => panel.reload(cx),
                     ArtifactsAction::SetQuery(query) => {
                         panel.query = query;
                         panel.push_snapshot(cx);
                     }
                     ArtifactsAction::SetFilter(filter) => {
+                        // Showing everything also drops the conversation the
+                        // drawer was opened for, so the banner cannot linger.
+                        if filter == ArtifactFilter::All {
+                            panel.session_focus = None;
+                        }
                         panel.filter = filter;
                         panel.push_snapshot(cx);
                     }
@@ -215,6 +229,9 @@ impl Plugin for ArtifactsPanel {
                     }
                     ArtifactsAction::Remove(id) => panel.remove(&id, cx),
                     ArtifactsAction::OpenExternal(path) => open_external(&path),
+                    ArtifactsAction::ClearSessionFocus => {
+                        panel.focus_session(None, None, cx);
+                    }
                 });
                 if result.is_err() {
                     break;
@@ -228,6 +245,7 @@ impl Plugin for ArtifactsPanel {
             artifacts: Vec::new(),
             query: String::new(),
             filter: ArtifactFilter::All,
+            session_focus: None,
             loaded: false,
             error: None,
             loading: false,
@@ -251,6 +269,7 @@ impl Plugin for ArtifactsPanel {
         self.project = project;
         self.generation += 1;
         self.artifacts.clear();
+        self.session_focus = None;
         self.loaded = false;
         self.error = None;
         if self.loading {
@@ -267,6 +286,28 @@ impl ArtifactsPanel {
     /// Rescan after a publish notification from the control channel.
     pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
         self.reload(cx);
+    }
+
+    /// Show only one conversation's artifacts, as the sessions list asks when
+    /// its `N 产物` chip is pressed. `key` is the artifact key
+    /// (`agent-session:<id>`).
+    pub fn focus_session(
+        &mut self,
+        key: Option<String>,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_focus = key.filter(|key| !key.is_empty()).map(|key| SessionFocus {
+            key,
+            title: title.unwrap_or_default(),
+        });
+        self.filter = if self.session_focus.is_some() {
+            ArtifactFilter::CurrentSession
+        } else {
+            ArtifactFilter::All
+        };
+        self.push_snapshot(cx);
+        cx.notify();
     }
 
     fn watch(cx: &mut Context<Self>) {
@@ -348,9 +389,14 @@ impl ArtifactsPanel {
                     .collect()
             })
             .unwrap_or_default();
-        // Only the focused pane names the current session. A focused shell
+        // An explicit conversation from the sessions drawer wins; otherwise
+        // only the focused pane names the current session. A focused shell
         // pane must not borrow another pane's conversation.
-        let current_key = panes.iter().find(|pane| pane.focused).and_then(pane_key);
+        let current_key = self
+            .session_focus
+            .as_ref()
+            .map(|focus| focus.key.clone())
+            .or_else(|| panes.iter().find(|pane| pane.focused).and_then(pane_key));
         let live_keys: HashSet<String> = panes.iter().filter_map(pane_key).collect();
         let groups = group_artifacts(
             &self.artifacts,
@@ -368,6 +414,7 @@ impl ArtifactsPanel {
             filter: self.filter,
             groups,
             total: self.artifacts.len(),
+            session_focus: self.session_focus.clone(),
         }
     }
 

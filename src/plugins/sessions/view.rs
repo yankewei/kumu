@@ -1,11 +1,16 @@
 //! Pure Rust NSH view for the per-project Sessions drawer.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
 use nsh_base::{input, theme as active_theme};
 use nsh_core::ContextMenuEvent;
-use nsh_core::element::desktop::{MenuItem, popup_menu_at};
-use nsh_core::element::{AccessibilityRole, SignalEquals, computed, scroll, signal_with};
+use nsh_core::element::ElementRef;
+use nsh_core::element::desktop::{MenuItem, popup_menu, popup_menu_at};
+use nsh_core::element::{AccessibilityRole, computed, scroll, signal};
 use nsh_core::prelude::*;
 
 use super::{
@@ -16,11 +21,12 @@ use crate::agent::AgentState;
 use crate::nsh_ui::assets::icon_svg;
 use crate::nsh_ui::components::{
     ButtonVariant, ControlTone, kumu_agent_logo, kumu_button, kumu_icon_button, kumu_input,
-    kumu_segmented_tab, kumu_segmented_tabs, meta_text, section_title,
+    kumu_segmented_tab, kumu_segmented_tabs, meta_text,
 };
-use crate::nsh_ui::theme::{
-    TOKEN_LINK, TOKEN_SUCCESS, TOKEN_WARNING, kumu_color, text_sm_size, text_xs_size,
-};
+use crate::nsh_ui::theme::{link_color, success_color, text_sm_size, text_xs_size, warning_color};
+
+/// Width of the trailing slot that swaps the time for row actions.
+const TRAILING_SLOT: f32 = 56.0;
 
 #[derive(Clone, Debug, PartialEq, Props)]
 pub(super) struct SessionsRootProps {
@@ -33,24 +39,22 @@ fn send(tx: &Option<UnboundedSender<SessionsAction>>, action: SessionsAction) {
     }
 }
 
-fn link_color() -> AdaptiveColor {
-    kumu_color(TOKEN_LINK, |t| t.primary)
-}
-
-fn warning_color() -> AdaptiveColor {
-    kumu_color(TOKEN_WARNING, |t| t.destructive)
-}
-
-fn success_color() -> AdaptiveColor {
-    kumu_color(TOKEN_SUCCESS, |t| t.primary)
-}
-
 fn state_dot_color(state: Option<AgentState>) -> AdaptiveColor {
     match state {
         Some(AgentState::Waiting) => warning_color(),
         Some(AgentState::Failed) => active_theme().destructive,
         Some(AgentState::Running) => link_color(),
-        Some(AgentState::Completed) | None => success_color(),
+        Some(AgentState::Completed) => success_color(),
+        None => active_theme().muted_foreground,
+    }
+}
+
+fn state_text_color(state: Option<AgentState>) -> AdaptiveColor {
+    match state {
+        Some(AgentState::Waiting) => warning_color(),
+        Some(AgentState::Failed) => active_theme().destructive,
+        Some(AgentState::Running) => link_color(),
+        _ => active_theme().muted_foreground,
     }
 }
 
@@ -70,19 +74,74 @@ fn icon_action(
     kumu_icon_button(label, icon_el, ControlTone::Default, on_press)
 }
 
+/// What Escape unwinds first, so the keyboard never has two meanings for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EscapeStep {
+    CancelRename,
+    CancelRemove,
+    ClearQuery,
+    ClosePanel,
+}
+
+pub(super) fn escape_step(renaming: bool, pending_remove: bool, query: &str) -> EscapeStep {
+    if renaming {
+        EscapeStep::CancelRename
+    } else if pending_remove {
+        EscapeStep::CancelRemove
+    } else if !query.trim().is_empty() {
+        EscapeStep::ClearQuery
+    } else {
+        EscapeStep::ClosePanel
+    }
+}
+
+fn group_is_open(group: &SessionGroup, folded: &HashMap<String, bool>) -> bool {
+    if !group.collapsible {
+        return true;
+    }
+    folded
+        .get(&group.key)
+        .copied()
+        .unwrap_or(group.default_expanded)
+}
+
+/// Every row key currently on screen, in visual order, skipping folded groups.
+pub(super) fn visible_row_keys(
+    snapshot: &SessionsSnapshot,
+    folded: &HashMap<String, bool>,
+) -> Vec<String> {
+    snapshot
+        .groups
+        .iter()
+        .filter(|group| group_is_open(group, folded))
+        .flat_map(|group| group.rows.iter().map(|row| row.key.clone()))
+        .collect()
+}
+
 fn confirm_remove_row(
     key: String,
     title: String,
     agent_name: String,
     tx: Option<UnboundedSender<SessionsAction>>,
     pending_remove: Signal<Option<String>>,
+    row_ref: ElementRef,
 ) -> AnyElement {
     let detail = format!("「{title}」· 不删除 {agent_name} 本地历史");
     let row_label = format!("从列表移除会话，{title}");
     let confirm_label = format!("确认移除会话，{title}");
+    let focused_once = stored(false);
+    let confirm_ref = element_ref();
     view()
+        .element_ref(&row_ref)
         .role(AccessibilityRole::Alert)
         .label(row_label)
+        // Enter is the focused remove button's own press; Escape cancels from
+        // anywhere inside the row.
+        .on_key_down(move |ev: &nsh_core::KeyEvent| {
+            if ev.key == "Escape" {
+                pending_remove.set(None);
+            }
+        })
         .flex_row()
         .items_stretch()
         .w_full()
@@ -90,13 +149,7 @@ fn confirm_remove_row(
         .flex_shrink_0()
         .rounded(move || active_theme().radius)
         .overflow_hidden()
-        .bg(move || active_theme().destructive.opacity(0.12))
-        .child(
-            view()
-                .w(px(2.0))
-                .flex_shrink_0()
-                .bg(move || active_theme().destructive),
-        )
+        .bg(move || active_theme().destructive.opacity(0.10))
         .child(
             view()
                 .flex_1()
@@ -127,6 +180,15 @@ fn confirm_remove_row(
                 .child(
                     kumu_button("移除", ButtonVariant::Danger)
                         .accessibility_label(confirm_label)
+                        .element_ref(&confirm_ref)
+                        .on_layout(
+                            move |_: &nsh_core::geometry::Bounds<nsh_core::geometry::Points>| {
+                                if !focused_once.get() {
+                                    focused_once.replace(true);
+                                    confirm_ref.focus();
+                                }
+                            },
+                        )
                         .on_press(move || {
                             pending_remove.set(None);
                             send(&tx, SessionsAction::Remove(key.clone()));
@@ -138,16 +200,17 @@ fn confirm_remove_row(
 
 fn rename_row(
     key: String,
-    initial_title: String,
     tx: Option<UnboundedSender<SessionsAction>>,
     renaming: Signal<Option<(String, String)>>,
+    draft: Signal<String>,
+    row_ref: ElementRef,
 ) -> AnyElement {
-    let draft = signal(initial_title);
     let tx_submit = tx.clone();
     let tx_save = tx;
     let key_submit = key.clone();
     let key_save = key;
     view()
+        .element_ref(&row_ref)
         .flex_row()
         .items_center()
         .w_full()
@@ -202,6 +265,7 @@ fn session_context_menu(
     installed_agents: &[InstalledAgentOption],
     tx: Option<UnboundedSender<SessionsAction>>,
     renaming: Signal<Option<(String, String)>>,
+    rename_draft: Signal<String>,
     pending_remove: Signal<Option<String>>,
 ) -> Vec<MenuItem> {
     let mut items = Vec::new();
@@ -242,6 +306,16 @@ fn session_context_menu(
                 },
             );
         }));
+    }
+
+    if row.artifact_count > 0 {
+        let tx_art = tx.clone();
+        let k = key.clone();
+        items.push(
+            MenuItem::new(format!("查看关联产物（{}）", row.artifact_count)).on_select(move || {
+                send(&tx_art, SessionsAction::OpenArtifacts { key: k.clone() });
+            }),
+        );
     }
 
     if !installed_agents.is_empty() {
@@ -286,6 +360,7 @@ fn session_context_menu(
             let current_title = row.title.clone();
             items.push(MenuItem::new("重命名会话…").on_select(move || {
                 pending_remove.set(None);
+                rename_draft.set(current_title.clone());
                 renaming.set(Some((k.clone(), current_title.clone())));
             }));
         }
@@ -296,33 +371,77 @@ fn session_context_menu(
                 send(&tx_copy, SessionsAction::CopyText(cmd.clone()));
             }));
         }
-        if !row.online {
+        if row.can_dismiss() {
             items.push(MenuItem::separator());
             let k = key;
-            items.push(MenuItem::new("从列表移除").on_select(move || {
-                renaming.set(None);
-                pending_remove.set(Some(k.clone()));
-            }));
+            items.push(
+                MenuItem::new("从列表移除")
+                    .destructive(true)
+                    .on_select(move || {
+                        renaming.set(None);
+                        pending_remove.set(Some(k.clone()));
+                    }),
+            );
         }
     }
+
+    let tx_scan = tx;
+    items.push(MenuItem::separator());
+    items.push(MenuItem::new("重新扫描会话列表").on_select(move || {
+        send(&tx_scan, SessionsAction::Reload);
+    }));
 
     items
 }
 
+fn status_line(row: &SessionRow) -> AnyElement {
+    let state = row.state;
+    if row.online {
+        let state_label = match (&row.tab_name, state) {
+            (Some(tab), Some(st)) => format!("{} · {}", st.label(), tab),
+            (None, Some(st)) => st.label().to_string(),
+            (Some(tab), None) => tab.clone(),
+            (None, None) => "已打开".to_string(),
+        };
+        return text(format!("· {state_label}"))
+            .flex_shrink_0()
+            .text_size(text_xs_size)
+            .text_color(move || state_text_color(state))
+            .into_element();
+    }
+    if row.time_label.is_empty() {
+        return view().into_element();
+    }
+    meta_text(format!("· {}", row.time_label))
+        .flex_shrink_0()
+        .into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn row_element(
     row: SessionRow,
     installed_agents: Vec<InstalledAgentOption>,
     tx: Option<UnboundedSender<SessionsAction>>,
     renaming: Signal<Option<(String, String)>>,
+    rename_draft: Signal<String>,
     pending_remove: Signal<Option<String>>,
+    focused_row: Signal<Option<String>>,
     is_renaming: bool,
     is_confirming: bool,
+    row_ref: ElementRef,
 ) -> AnyElement {
     if is_confirming {
-        return confirm_remove_row(row.key, row.title, row.agent_name, tx, pending_remove);
+        return confirm_remove_row(
+            row.key,
+            row.title,
+            row.agent_name,
+            tx,
+            pending_remove,
+            row_ref,
+        );
     }
     if is_renaming {
-        return rename_row(row.key, row.title, tx, renaming);
+        return rename_row(row.key, tx, renaming, rename_draft, row_ref);
     }
 
     let key = row.key.clone();
@@ -330,9 +449,10 @@ fn row_element(
     let online = row.online;
     let focused = row.focused;
     let pinned = row.pinned;
+    let unseen = row.unseen;
     let state = row.state;
 
-    // Left badge: 20x20 agent logo + optional live status dot.
+    // Left spine: a 20x20 agent logo with a ringed live status dot.
     let mut logo_box = view()
         .relative()
         .flex_shrink_0()
@@ -343,99 +463,59 @@ fn row_element(
                 .absolute()
                 .right(px(-2.0))
                 .bottom(px(-2.0))
-                .w(px(7.0))
-                .h(px(7.0))
-                .rounded(px(3.5))
+                .size(px(8.0))
+                .rounded(px(4.0))
+                .border(px(1.5))
+                .border_color(move || active_theme().sidebar)
                 .bg(move || state_dot_color(state)),
         );
     }
 
-    // Trailing actions bar.
-    let mut trailing = Vec::new();
-    if !online && resumable {
-        let tx_split = tx.clone();
-        let k = key.clone();
-        trailing.push(
-            icon_action("向右分屏恢复", "split-right.svg", false, move || {
-                send(
-                    &tx_split,
-                    SessionsAction::ActivateRow {
-                        key: k.clone(),
-                        new_tab: false,
-                    },
-                );
-            })
-            .into_element(),
-        );
+    // Middle spine: title + metadata.
+    let mut title_line = view().flex_row().items_center().gap_1().min_w_0();
+    if pinned {
+        title_line = title_line
+            .child(icon_svg("icons/pin.svg", 11.0).text_color(move || active_theme().primary));
     }
-    if resumable {
-        let tx_pin = tx.clone();
-        let k = key.clone();
-        trailing.push(
-            icon_action(
-                if pinned {
-                    "取消置顶"
+    title_line = title_line
+        .child(
+            text(row.title.clone())
+                .flex_1()
+                .min_w_0()
+                .app_class("truncate")
+                .text_size(text_xs_size)
+                .font_weight(if online || pinned {
+                    FontWeight::MEDIUM
                 } else {
-                    "置顶会话"
-                },
-                "icons/pin.svg",
-                pinned,
-                move || send(&tx_pin, SessionsAction::TogglePin(k.clone())),
-            )
-            .into_element(),
-        );
-        let k_ren = key.clone();
-        let title_ren = row.title.clone();
-        trailing.push(
-            icon_action("重命名", "icons/pencil.svg", false, move || {
-                pending_remove.set(None);
-                renaming.set(Some((k_ren.clone(), title_ren.clone())));
-            })
-            .into_element(),
-        );
-        if !online {
-            let k_del = key.clone();
-            trailing.push(
-                icon_action("从列表移除", "icons/trash.svg", false, move || {
-                    renaming.set(None);
-                    pending_remove.set(Some(k_del.clone()));
+                    FontWeight::NORMAL
                 })
-                .into_element(),
-            );
-        }
-    }
+                .text_color(move || active_theme().foreground),
+        )
+        .child(when(
+            move || unseen,
+            || {
+                view()
+                    .flex_shrink_0()
+                    .size(px(6.0))
+                    .rounded(px(3.0))
+                    .bg(link_color)
+            },
+        ));
 
-    // Secondary metadata line: agent name · live tab/state · ./subdir · artifacts
     let mut sub_line = view()
         .flex_row()
         .items_center()
         .gap_1p5()
         .min_w_0()
-        .child(meta_text(row.agent_name.clone()).flex_shrink_0());
+        .child(meta_text(row.agent_name.clone()).flex_shrink_0())
+        .child(status_line(&row));
 
-    if online {
-        let state_label = match (&row.tab_name, state) {
-            (Some(tab), Some(st)) => format!("{} · {}", st.label(), tab),
-            (None, Some(st)) => st.label().to_string(),
-            (Some(tab), None) => tab.clone(),
-            (None, None) => "已打开".to_string(),
-        };
+    if let Some(workspace) = &row.workspace {
         sub_line = sub_line.child(
-            text(format!("· {state_label}"))
-                .flex_shrink_0()
-                .text_size(text_xs_size)
-                .text_color(move || {
-                    if state == Some(AgentState::Waiting) {
-                        warning_color()
-                    } else if state == Some(AgentState::Running) {
-                        link_color()
-                    } else {
-                        active_theme().muted_foreground
-                    }
-                }),
+            meta_text(format!("· {workspace}"))
+                .min_w_0()
+                .app_class("truncate"),
         );
-    } else if !row.time_label.is_empty() {
-        sub_line = sub_line.child(meta_text(format!("· {}", row.time_label)).flex_shrink_0());
     }
 
     if let Some(subdir) = &row.subdir {
@@ -456,16 +536,24 @@ fn row_element(
 
     if row.artifact_count > 0 {
         let tx_art = tx.clone();
+        let artifact_key = key.clone();
         sub_line = sub_line.child(
             view()
-                .role(AccessibilityRole::Button)
+                .role(AccessibilityRole::Link)
                 .label("查看关联 Artifacts")
                 .flex_shrink_0()
                 .px_1()
                 .rounded(move || active_theme().radius)
                 .bg(move || active_theme().primary.opacity(0.14))
                 .app_class("cursor-pointer")
-                .on_press(move || send(&tx_art, SessionsAction::OpenArtifacts))
+                .on_press(move || {
+                    send(
+                        &tx_art,
+                        SessionsAction::OpenArtifacts {
+                            key: artifact_key.clone(),
+                        },
+                    )
+                })
                 .child(
                     text(format!("{} 产物", row.artifact_count))
                         .text_size(text_xs_size)
@@ -475,45 +563,92 @@ fn row_element(
         );
     }
 
-    // Primary title line.
-    let mut title_line = view().flex_row().items_center().gap_1().min_w_0();
-    if pinned {
-        title_line = title_line
-            .child(icon_svg("icons/pin.svg", 11.0).text_color(move || active_theme().primary));
-    }
-    title_line = title_line.child(
-        text(row.title.clone())
-            .flex_1()
-            .min_w_0()
-            .app_class("truncate")
-            .text_size(text_xs_size)
-            .font_weight(if online || pinned {
-                FontWeight::MEDIUM
+    // Right spine: the time at rest, two actions while hovered or focused.
+    let time_label = row.time_label.clone();
+    let mut actions = view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .app_class("hidden group-hover:flex group-focus-within:flex");
+
+    if resumable {
+        let tx_pin = tx.clone();
+        let k = key.clone();
+        actions = actions.child(icon_action(
+            if pinned {
+                "取消置顶"
             } else {
-                FontWeight::NORMAL
-            })
-            .text_color(move || active_theme().foreground),
-    );
+                "置顶会话"
+            },
+            "icons/pin.svg",
+            pinned,
+            move || send(&tx_pin, SessionsAction::TogglePin(k.clone())),
+        ));
+    }
+
+    let ctx_row = row.clone();
+    let tx_more = tx.clone();
+    let agents_more = installed_agents.clone();
+    actions = actions.child(kumu_icon_button(
+        "更多操作",
+        icon_svg("icons/ellipsis.svg", 14.0).text_color(move || active_theme().muted_foreground),
+        ControlTone::Default,
+        move || {
+            let items = session_context_menu(
+                &ctx_row,
+                &agents_more,
+                tx_more.clone(),
+                renaming,
+                rename_draft,
+                pending_remove,
+            );
+            if !items.is_empty() {
+                drop(popup_menu(items));
+            }
+        },
+    ));
+
+    let trailing = view()
+        .w(px(TRAILING_SLOT))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap_1()
+        .child(
+            text(time_label)
+                .flex_shrink_0()
+                .tabular_nums()
+                .text_size(text_xs_size)
+                .text_color(move || active_theme().muted_foreground)
+                .app_class("group-hover:hidden group-focus-within:hidden"),
+        )
+        .child(actions);
 
     let tx_press = tx.clone();
-    let key_press = key;
-    let ctx_row = row.clone();
+    let key_press = key.clone();
+    let ctx_row_client = row.clone();
     let tx_ctx = tx;
+    let agents_ctx = installed_agents;
 
     let mut outer = view()
         .flex_row()
         .w_full()
         .min_h(px(46.0))
-        .px_2()
-        .py_1p5()
+        .pl_1p5()
+        .pr_1()
         .gap_2()
         .items_center()
+        .rounded(move || active_theme().radius)
+        .app_class("group")
         .on_context_menu(move |ev: &ContextMenuEvent| {
             let items = session_context_menu(
-                &ctx_row,
-                &installed_agents,
+                &ctx_row_client,
+                &agents_ctx,
                 tx_ctx.clone(),
                 renaming,
+                rename_draft,
                 pending_remove,
             );
             if !items.is_empty() {
@@ -528,17 +663,25 @@ fn row_element(
     }
 
     outer
-        .child(logo_box)
         .child(
             view()
+                .element_ref(&row_ref)
                 .role(AccessibilityRole::Button)
-                .label(row.title)
+                .label(row.title.clone())
                 .flex_1()
                 .min_w_0()
-                .flex_col()
-                .gap_0p5()
+                .min_h(px(44.0))
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .rounded(move || active_theme().radius)
                 .app_class("cursor-pointer")
-                .on_press(move || {
+                .focus_visible(|s| {
+                    s.outline(px(2.0))
+                        .outline_color(move || active_theme().ring)
+                })
+                .on_focus(move || focused_row.set(Some(key.clone())))
+                .on_press(move |ev: &nsh_core::PressEvent| {
                     if pending_remove.get_untracked().is_some() {
                         pending_remove.set(None);
                     }
@@ -546,54 +689,145 @@ fn row_element(
                         &tx_press,
                         SessionsAction::ActivateRow {
                             key: key_press.clone(),
-                            new_tab: false,
+                            new_tab: ev.modifiers.cmd,
                         },
                     );
                 })
-                .child(title_line)
-                .child(sub_line),
+                .child(logo_box)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(title_line)
+                        .child(sub_line),
+                ),
         )
-        .children(trailing)
+        .child(trailing)
         .into_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn group_element(
     group: SessionGroup,
     installed_agents: Vec<InstalledAgentOption>,
     tx: Option<UnboundedSender<SessionsAction>>,
     renaming: Signal<Option<(String, String)>>,
+    rename_draft: Signal<String>,
     pending_remove: Signal<Option<String>>,
+    focused_row: Signal<Option<String>>,
+    folded: Signal<HashMap<String, bool>>,
+    row_refs: Rc<RefCell<HashMap<String, ElementRef>>>,
 ) -> impl IntoElement {
     let count = group.rows.len();
-    let header = view()
+    let key = group.key.clone();
+    let title = group.title.clone();
+    let collapsible = group.collapsible;
+    let default_open = group.default_expanded;
+
+    let mut header = view()
         .flex_row()
         .items_center()
         .gap_1p5()
+        .min_w_0()
         .px_2()
         .pt_2()
-        .pb_1()
-        .child(
-            text(group.title)
-                .flex_1()
+        .pb_1();
+
+    if collapsible {
+        // The chevron and expanded state are rebuilt by the same signal the
+        // row list obeys, so a toggle flips the arrow and the rows together.
+        let close_key = key.clone();
+        header = header.child(dynamic(move || {
+            let open = folded
+                .get()
+                .get(&close_key)
+                .copied()
+                .unwrap_or(default_open);
+            let press_key = close_key.clone();
+            view()
+                .role(AccessibilityRole::Button)
+                .label(format!("{title}，{count} 个会话"))
+                .accessibility_state(nsh_core::AccessibilityState {
+                    expanded: Some(open),
+                    ..Default::default()
+                })
+                .flex_row()
+                .items_center()
+                .gap_1()
                 .min_w_0()
-                .app_class("truncate")
-                .text_size(text_xs_size)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || active_theme().muted_foreground),
-        )
-        .child(
-            text(format!("{count}"))
-                .flex_shrink_0()
-                .text_size(text_xs_size)
-                .text_color(move || active_theme().muted_foreground),
-        );
+                .flex_1()
+                .rounded(move || active_theme().radius)
+                .focus_visible(|s| {
+                    s.outline(px(2.0))
+                        .outline_color(move || active_theme().ring)
+                })
+                .on_press(move || {
+                    let mut next = folded.get_untracked();
+                    let current = next.get(&press_key).copied().unwrap_or(default_open);
+                    next.insert(press_key.clone(), !current);
+                    folded.set(next);
+                })
+                .child(
+                    icon_svg(
+                        if open {
+                            "icons/chevron-down.svg"
+                        } else {
+                            "icons/chevron-right.svg"
+                        },
+                        12.0,
+                    )
+                    .text_color(move || active_theme().muted_foreground),
+                )
+                .child(
+                    text(title.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .app_class("truncate")
+                        .text_size(text_xs_size)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || active_theme().muted_foreground),
+                )
+                .child(
+                    text(format!("{count}"))
+                        .flex_shrink_0()
+                        .text_size(text_xs_size)
+                        .text_color(move || active_theme().muted_foreground),
+                )
+                .into_element()
+        }));
+    } else {
+        header = header
+            .child(
+                text(title)
+                    .flex_1()
+                    .min_w_0()
+                    .app_class("truncate")
+                    .text_size(text_xs_size)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || active_theme().muted_foreground),
+            )
+            .child(
+                text(format!("{count}"))
+                    .flex_shrink_0()
+                    .text_size(text_xs_size)
+                    .text_color(move || active_theme().muted_foreground),
+            );
+    }
 
     let mut section = view().flex_col().w_full().pb_1().child(header);
+    let group_key = group.key.clone();
     for row in group.rows {
-        let tx_row = tx.clone();
-        let agents_row = installed_agents.clone();
         let row_key_c = row.key.clone();
         let row_key_r = row.key.clone();
+        let refs = row_refs.clone();
+        let row_ref = *refs
+            .borrow_mut()
+            .entry(row.key.clone())
+            .or_insert_with(element_ref);
+        let tx_row = tx.clone();
+        let agents_row = installed_agents.clone();
         let is_confirming =
             computed(move || pending_remove.get().as_deref() == Some(row_key_c.as_str()));
         let is_renaming = computed(move || {
@@ -602,19 +836,42 @@ fn group_element(
                 .as_ref()
                 .is_some_and(|(k, _)| k == row_key_r.as_str())
         });
+        let group_key_row = group_key.clone();
         section = section.child(dynamic(move || {
+            // Only a collapsible group can be folded; the workspace groups
+            // always show their rows.
+            let open = !collapsible
+                || folded
+                    .get()
+                    .get(&group_key_row)
+                    .copied()
+                    .unwrap_or(default_open);
+            if !open {
+                return view().into_element();
+            }
             row_element(
                 row.clone(),
                 agents_row.clone(),
                 tx_row.clone(),
                 renaming,
+                rename_draft,
                 pending_remove,
+                focused_row,
                 is_renaming.get(),
                 is_confirming.get(),
+                row_ref,
             )
         }));
     }
     section
+}
+
+fn segmented_label(label: &str, count: usize) -> String {
+    if count == 0 {
+        label.to_string()
+    } else {
+        format!("{label} {count}")
+    }
 }
 
 fn empty_state(
@@ -657,19 +914,28 @@ fn empty_state(
                 .text_color(move || active_theme().foreground),
         )
         .child(meta_text(
-            "在当前项目启动编码 Agent 后，即使关闭窗格也可随时从这里一键恢复对话。",
+            "在当前项目启动编码 Agent 后，即使关闭窗格也可随时从这里一键恢复对话。Kumu 也会在打开本面板时扫描一次本机已有的 CLI 会话。",
         ));
 
     if let Some(first) = installed_agents.first() {
         let agent_id = first.id.clone();
         let label = format!("新建 {} 窗格", first.name);
-        col = col.child(
-            view().pt_1().flex_row().child(
-                kumu_button(label, ButtonVariant::Outline)
-                    .on_press(move || send(&tx, SessionsAction::NewAgentPane(agent_id.clone()))),
-            ),
-        );
+        let tx_new = tx.clone();
+        col =
+            col.child(view().pt_1().flex_row().child(
+                kumu_button(label, ButtonVariant::Outline).on_press(move || {
+                    send(&tx_new, SessionsAction::NewAgentPane(agent_id.clone()))
+                }),
+            ));
     }
+
+    let tx_scan = tx;
+    col = col.child(
+        view().flex_row().child(
+            kumu_button("重新扫描会话列表", ButtonVariant::Ghost)
+                .on_press(move || send(&tx_scan, SessionsAction::Reload)),
+        ),
+    );
 
     col.into_element()
 }
@@ -681,10 +947,15 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
         Some(mount) => (mount.initial, Some(mount.events_rx), Some(mount.actions_tx)),
         None => (SessionsSnapshot::default(), None, None),
     };
-    let state = signal_with(initial, SignalEquals::Never);
+    let state = signal(initial);
     let query_draft = signal(String::new());
     let pending_remove = signal(Option::<String>::None);
     let renaming = signal(Option::<(String, String)>::None);
+    let rename_draft = signal(String::new());
+    let focused_row = signal(Option::<String>::None);
+    let root_ref = element_ref();
+    let folded = signal(HashMap::<String, bool>::new());
+    let row_refs: Rc<RefCell<HashMap<String, ElementRef>>> = Rc::new(RefCell::new(HashMap::new()));
 
     if let Some(mut rx) = events_rx {
         spawn(async move {
@@ -704,35 +975,14 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
         });
     }
 
-    // Header + segmented filter bar (Tabs stays mounted so roving focus & indicator slide smoothly).
-    let top_and_filters = {
-        let tx_reload = actions_tx.clone();
+    // Segmented filters: the first layer under the host's title bar.
+    let filter_bar = {
         let tx_all = actions_tx.clone();
         let tx_pinned = actions_tx.clone();
         let tx_art = actions_tx.clone();
-        let top = view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .pt_2()
-            .pb_1()
-            .child(
-                section_title("会话")
-                    .flex_1()
-                    .min_w_0()
-                    .app_class("truncate"),
-            )
-            .child(meta_text(move || format!("{}", state.get().total)).flex_shrink_0())
-            .child(icon_action(
-                "刷新",
-                "icons/loader-circle.svg",
-                false,
-                move || send(&tx_reload, SessionsAction::Reload),
-            ));
-
-        let filter = kumu_segmented_tabs("会话筛选")
+        kumu_segmented_tabs("会话筛选")
             .mx_2()
+            .mt_2()
             .mb_1p5()
             .child(
                 kumu_segmented_tab("全部", move || state.get().filter == SessionFilter::All)
@@ -740,18 +990,20 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
                     .on_press(move || send(&tx_all, SessionsAction::SetFilter(SessionFilter::All))),
             )
             .child(
-                kumu_segmented_tab("已置顶", move || {
-                    state.get().filter == SessionFilter::Pinned
-                })
+                kumu_segmented_tab(
+                    move || segmented_label("已置顶", state.get().counts.pinned),
+                    move || state.get().filter == SessionFilter::Pinned,
+                )
                 .flex_1()
                 .on_press(move || {
                     send(&tx_pinned, SessionsAction::SetFilter(SessionFilter::Pinned))
                 }),
             )
             .child(
-                kumu_segmented_tab("含产物", move || {
-                    state.get().filter == SessionFilter::WithArtifacts
-                })
+                kumu_segmented_tab(
+                    move || segmented_label("含产物", state.get().counts.with_artifacts),
+                    move || state.get().filter == SessionFilter::WithArtifacts,
+                )
                 .flex_1()
                 .on_press(move || {
                     send(
@@ -759,20 +1011,16 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
                         SessionsAction::SetFilter(SessionFilter::WithArtifacts),
                     )
                 }),
-            );
-
-        view().flex_col().child(top).child(filter)
+            )
     };
 
-    // Stable search input (kept outside `state.get()` dynamic block so typing never loses focus).
+    // Search stays mounted outside the dynamic list so typing never loses focus.
     let search_bar = {
         let tx_query = actions_tx.clone();
         let tx_clear = actions_tx.clone();
         view()
             .px_2()
             .pb_1p5()
-            .border_b_1()
-            .border_b_color(move || active_theme().sidebar_border)
             .child(
                 view()
                     .flex_row()
@@ -790,8 +1038,11 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
                     )
                     .child(
                         input()
+                            .auto_focus(true)
                             .flex_1()
-                            .placeholder("搜索标题、Agent、子目录…")
+                            .on_focus(move || focused_row.set(None))
+                            .on_blur(move || root_ref.focus())
+                            .placeholder("搜索标题、Agent、工作区或子目录…")
                             .placeholder_color(move || active_theme().muted_foreground.light)
                             .text_size(text_xs_size)
                             .text_color(move || active_theme().foreground)
@@ -820,10 +1071,13 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
                         },
                     )),
             )
+            .border_b_1()
+            .border_b_color(move || active_theme().sidebar_border)
     };
 
+    let key_row_refs = row_refs.clone();
     let body = {
-        let tx = actions_tx;
+        let tx = actions_tx.clone();
         dynamic(move || {
             let snap = state.get();
             if snap.project_id.is_none() {
@@ -841,13 +1095,19 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
                 return empty_state(snap.loaded, filtered, &snap.installed_agents, tx.clone());
             }
             let mut list = view().flex_col().w_full().py_1();
+            // Refs are recreated below; drop handles of rows that are gone.
+            row_refs.borrow_mut().clear();
             for group in snap.groups {
                 list = list.child(group_element(
                     group,
                     snap.installed_agents.clone(),
                     tx.clone(),
                     renaming,
+                    rename_draft,
                     pending_remove,
+                    focused_row,
+                    folded,
+                    row_refs.clone(),
                 ));
             }
             scroll()
@@ -860,7 +1120,12 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
         })
     };
 
+    // Panel keyboard: arrows walk the visible rows, ⌘⌫ asks to remove the
+    // focused one, Escape unwinds (confirm → search → panel).
+    let tx_keys = actions_tx.clone();
     view()
+        .element_ref(&root_ref)
+        .focusable(true)
         .flex_col()
         .size_full()
         .bg(move || active_theme().sidebar)
@@ -870,7 +1135,68 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
                 .clone()
                 .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
         })
-        .child(top_and_filters)
+        .on_key_down(move |ev: &nsh_core::KeyEvent| {
+            let cmd = ev.modifiers.cmd;
+            if cmd && ev.key == "Backspace" {
+                // Only a closed conversation can be hidden; ⌘⌫ on a live row
+                // (or with a stale focus) must do nothing.
+                if let Some(key) = focused_row.get_untracked() {
+                    let dismissible = state
+                        .get_untracked()
+                        .groups
+                        .iter()
+                        .flat_map(|group| &group.rows)
+                        .any(|row| row.key == key && row.can_dismiss());
+                    if dismissible {
+                        pending_remove.set(Some(key));
+                    }
+                }
+                return;
+            }
+            if ev.key == "Escape" && !cmd {
+                match escape_step(
+                    renaming.get_untracked().is_some(),
+                    pending_remove.get_untracked().is_some(),
+                    &query_draft.get_untracked(),
+                ) {
+                    EscapeStep::CancelRename => renaming.set(None),
+                    EscapeStep::CancelRemove => pending_remove.set(None),
+                    EscapeStep::ClearQuery => {
+                        query_draft.set(String::new());
+                        send(&tx_keys, SessionsAction::SetQuery(String::new()));
+                    }
+                    EscapeStep::ClosePanel => send(&tx_keys, SessionsAction::ClosePanel),
+                }
+                return;
+            }
+            if ev.key != "ArrowDown" && ev.key != "ArrowUp" {
+                return;
+            }
+            if renaming.get_untracked().is_some() {
+                return;
+            }
+            let keys = visible_row_keys(&state.get_untracked(), &folded.get_untracked());
+            if keys.is_empty() {
+                return;
+            }
+            let current = focused_row.get_untracked();
+            let index = current
+                .as_ref()
+                .and_then(|key| keys.iter().position(|candidate| candidate == key));
+            let next = match (index, ev.key == "ArrowDown") {
+                (Some(index), true) => (index + 1).min(keys.len() - 1),
+                (Some(index), false) => index.saturating_sub(1),
+                (None, _) => 0,
+            };
+            let Some(key) = keys.get(next) else {
+                return;
+            };
+            focused_row.set(Some(key.clone()));
+            if let Some(row_ref) = key_row_refs.borrow().get(key) {
+                row_ref.focus();
+            }
+        })
+        .child(filter_bar)
         .child(search_bar)
         .child(body)
 }
