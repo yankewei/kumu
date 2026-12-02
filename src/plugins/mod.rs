@@ -53,6 +53,8 @@ pub struct PaneTarget {
     pub state: Option<AgentState>,
     /// The pane the project had focused when the panel asked.
     pub focused: bool,
+    /// A status change in this pane the user has not looked at yet.
+    pub unseen: bool,
 }
 
 impl PaneTarget {
@@ -120,6 +122,7 @@ type ProjectAllPanesFn = dyn Fn(i64, &App) -> Vec<PaneTarget>;
 type ListSessionsFn = dyn Fn(i64, &App) -> Vec<AgentSessionRecord>;
 type MutateSessionFn = dyn Fn(SessionMutation, &mut App);
 type OpenSessionFn = dyn Fn(SessionOpenRequest, &mut Window, &mut App);
+type SiblingProjectsFn = dyn Fn(i64, &App) -> Vec<PluginProject>;
 
 /// Mutations the Sessions panel performs on the durable `agent_sessions` index.
 #[derive(Clone, Debug)]
@@ -164,7 +167,16 @@ pub enum SessionOpenRequest {
         project_id: i64,
         agent: String,
     },
-    OpenArtifactsPanel,
+    /// Open the artifacts drawer filtered to one conversation. `session_key`
+    /// is the artifact key (`agent-session:<id>`), not the row key.
+    OpenArtifactsPanel {
+        session_key: String,
+        session_title: String,
+    },
+    /// Close the open plugin panel and give the keyboard back to the terminal.
+    ClosePanel,
+    /// Re-run the on-disk conversation scan, bypassing its throttle.
+    RescanSessions,
 }
 
 #[derive(Clone)]
@@ -173,6 +185,7 @@ pub struct SessionHostTools {
     list_sessions: Rc<ListSessionsFn>,
     mutate_session: Rc<MutateSessionFn>,
     open_session: Rc<OpenSessionFn>,
+    siblings: Rc<SiblingProjectsFn>,
 }
 
 impl SessionHostTools {
@@ -181,12 +194,14 @@ impl SessionHostTools {
         list_sessions: impl Fn(i64, &App) -> Vec<AgentSessionRecord> + 'static,
         mutate_session: impl Fn(SessionMutation, &mut App) + 'static,
         open_session: impl Fn(SessionOpenRequest, &mut Window, &mut App) + 'static,
+        sibling_projects: impl Fn(i64, &App) -> Vec<PluginProject> + 'static,
     ) -> Self {
         Self {
             project_panes: Rc::new(project_panes),
             list_sessions: Rc::new(list_sessions),
             mutate_session: Rc::new(mutate_session),
             open_session: Rc::new(open_session),
+            siblings: Rc::new(sibling_projects),
         }
     }
 }
@@ -267,6 +282,15 @@ impl PluginHost {
         }
     }
 
+    /// Other worktrees of the same repository, so the sessions drawer can show
+    /// conversations from sibling branches.
+    pub fn sibling_projects(&self, project: i64, cx: &App) -> Vec<PluginProject> {
+        self.sessions
+            .as_ref()
+            .map(|tools| (tools.siblings)(project, cx))
+            .unwrap_or_default()
+    }
+
     /// Recorded resumable sessions for `project`.
     pub fn project_sessions(&self, project: i64, cx: &App) -> Vec<AgentSessionRecord> {
         self.sessions
@@ -333,6 +357,7 @@ impl PluginHost {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PluginProject {
     pub id: i64,
+    pub name: String,
     pub path: PathBuf,
 }
 
@@ -340,6 +365,7 @@ impl From<&Project> for PluginProject {
     fn from(project: &Project) -> Self {
         Self {
             id: project.id,
+            name: project.name.clone(),
             path: PathBuf::from(&project.path),
         }
     }
@@ -364,6 +390,13 @@ pub trait Plugin: Render + 'static {
     ) -> Self;
 
     fn set_project(&mut self, project: Option<PluginProject>, cx: &mut Context<Self>);
+
+    /// Re-read live host state after a pane focus, status or title change.
+    ///
+    /// Panels that only poll can ignore this. The home window calls it for the
+    /// open panel on semantic events, not on every frame, so it must stay cheap
+    /// and must not re-scan the disk.
+    fn sync_live(&mut self, _cx: &mut Context<Self>) {}
 }
 
 /// One registered plugin. `Plugin` is generic over its own context, so the
@@ -375,6 +408,7 @@ pub struct PluginSpec {
     pub icon: &'static str,
     create: fn(Option<PluginProject>, PluginHost, &mut Window, &mut App) -> AnyView,
     set_project: fn(&AnyView, Option<PluginProject>, &mut App),
+    sync_live: fn(&AnyView, &mut App),
 }
 
 impl PluginSpec {
@@ -392,6 +426,12 @@ impl PluginSpec {
                 };
                 panel.update(cx, |panel, cx| panel.set_project(project, cx));
             },
+            sync_live: |view, cx| {
+                let Ok(panel) = view.clone().downcast::<P>() else {
+                    return;
+                };
+                panel.update(cx, |panel, cx| panel.sync_live(cx));
+            },
         }
     }
 
@@ -407,6 +447,10 @@ impl PluginSpec {
 
     pub fn set_project(&self, view: &AnyView, project: Option<PluginProject>, cx: &mut App) {
         (self.set_project)(view, project, cx)
+    }
+
+    pub fn sync_live(&self, view: &AnyView, cx: &mut App) {
+        (self.sync_live)(view, cx)
     }
 }
 

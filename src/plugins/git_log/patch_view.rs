@@ -2220,6 +2220,7 @@ diff --git a/src/util.rs b/src/util.rs
                 agent_session_id: None,
                 state: None,
                 focused: true,
+                unseen: false,
             }],
             active_target: Some(1),
             ..Default::default()

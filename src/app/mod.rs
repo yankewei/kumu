@@ -216,6 +216,21 @@ impl Workspace {
             .delete_agent_session(project_id, agent, session_id);
     }
 
+    /// Hide a session from the drawer without forgetting it.
+    pub fn dismiss_agent_session(&self, project_id: i64, agent: &str, session_id: &str) {
+        self.lock()
+            .dismiss_agent_session(project_id, agent, session_id);
+    }
+
+    /// Import conversations found on disk; existing rows are untouched.
+    pub fn import_agent_sessions(
+        &self,
+        project_id: i64,
+        found: &[crate::agent::history_scan::DiscoveredSession],
+    ) -> usize {
+        self.lock().import_agent_sessions(project_id, found)
+    }
+
     pub fn project_agent_sessions(&self, project_id: i64) -> Vec<AgentSessionRecord> {
         self.lock().project_agent_sessions(project_id)
     }

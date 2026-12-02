@@ -13,6 +13,7 @@
 //!   - `integration` — persistent notification registration.
 
 mod config;
+pub mod history_scan;
 pub mod integration;
 pub mod launch;
 mod registry;

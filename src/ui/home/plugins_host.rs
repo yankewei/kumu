@@ -1,10 +1,11 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::*;
 
 use super::{AgentEntry, KumuApp, agent_display_name, shell_prompt, submits_after_paste};
 use crate::agent::launch::{PaneLaunch, normalize_cwd_override};
 use crate::app::layout::{PaneId, ProjectTabs, SplitAxis};
+use crate::db::Project;
 use crate::nsh_ui::toast::ToastItem;
 use crate::plugins::{
     PaneTarget, PluginHost, PluginProject, PluginSpec, SendOutcome, SessionHostTools,
@@ -21,6 +22,8 @@ pub(super) const PLUGIN_MAX_WIDTH: f32 = 480.;
 /// Safety upper bound before clearing deferred terminal resizes or a closed
 /// plugin view if the NSH settle callback never arrives.
 const PANEL_SETTLE_FALLBACK: Duration = Duration::from_millis(360);
+/// How often the sessions drawer may rescan local CLI conversation files.
+const HISTORY_SCAN_TTL: Duration = Duration::from_secs(600);
 
 /// Parameters for resuming a recorded conversation inside a project.
 pub(super) struct ResumeSessionSpec<'a> {
@@ -51,6 +54,7 @@ impl KumuApp {
         let list_sessions_home = home.clone();
         let mutate_sessions_home = home.clone();
         let open_session_home = home.clone();
+        let siblings_home = home.clone();
         PluginHost::with_panes(
             move |project, pane, text, cx| {
                 let Some(home) = home.upgrade() else {
@@ -125,7 +129,7 @@ impl KumuApp {
                                 project_id,
                                 agent,
                                 session_id,
-                            } => ws.delete_agent_session(project_id, &agent, &session_id),
+                            } => ws.dismiss_agent_session(project_id, &agent, &session_id),
                         }
                         cx.notify();
                     });
@@ -137,6 +141,12 @@ impl KumuApp {
                         app.handle_session_open_request(req, window, cx)
                     });
                 }
+            },
+            move |project, cx| {
+                siblings_home
+                    .upgrade()
+                    .map(|home| home.read(cx).project_siblings(project, cx))
+                    .unwrap_or_default()
             },
         ))
     }
@@ -167,6 +177,10 @@ impl KumuApp {
                     }
                 });
                 let state = agent_entry.and_then(|entry| entry.state);
+                let unseen = agent_entry.is_some_and(|entry| entry.unseen);
+                // A reported conversation is identity, not just a resume plan
+                // (`KumuApp::pane_conversation`): a shell pane running an agent
+                // with auto-resume off still belongs to that session here.
                 let agent_session_id = self.pane_conversation(pane).map(|(_, session)| session);
                 let title = agent_entry
                     .map(AgentEntry::display_title)
@@ -188,6 +202,7 @@ impl KumuApp {
                     agent_session_id,
                     state,
                     focused: pane == focused,
+                    unseen,
                 }
             })
             .collect()
@@ -214,6 +229,10 @@ impl KumuApp {
                     }
                 });
                 let state = agent_entry.and_then(|entry| entry.state);
+                let unseen = agent_entry.is_some_and(|entry| entry.unseen);
+                // A reported conversation is identity, not just a resume plan
+                // (`KumuApp::pane_conversation`): a shell pane running an agent
+                // with auto-resume off still belongs to that session here.
                 let agent_session_id = self.pane_conversation(pane).map(|(_, session)| session);
                 let title = agent_entry
                     .map(AgentEntry::display_title)
@@ -235,6 +254,7 @@ impl KumuApp {
                     agent_session_id,
                     state,
                     focused: is_active_tab && pane == tab.focused,
+                    unseen,
                 });
             }
         }
@@ -257,21 +277,20 @@ impl KumuApp {
             new_tab,
         } = spec;
         if let Some(tabs) = self.tabs_by_project.get(&project_id) {
-            for tab in &tabs.tabs {
-                for pane in tab.layout.panes() {
-                    if let Some(PaneLaunch::Agent {
-                        agent: live_agent,
-                        session: Some(live_session),
-                        ..
-                    }) = self.launches.get(&pane)
-                        && live_agent == agent
-                        && live_session == session_id
-                    {
-                        self.focus_pane_from_user(pane, cx);
-                        self.focus_terminal(window, cx);
-                        return;
-                    }
-                }
+            let open = tabs
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.layout.panes())
+                .find(|pane| {
+                    self.pane_conversation(*pane)
+                        .is_some_and(|(live_agent, live_session)| {
+                            live_agent == agent && live_session == session_id
+                        })
+                });
+            if let Some(pane) = open {
+                self.focus_pane_from_user(pane, cx);
+                self.focus_terminal(window, cx);
+                return;
             }
         }
 
@@ -377,18 +396,7 @@ impl KumuApp {
                 let target_pane = self.focused.0;
                 self.focus_terminal(window, cx);
                 if !context_prompt.trim().is_empty() {
-                    let workspace = self.workspace.clone();
-                    cx.spawn(async move |_, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(550))
-                            .await;
-                        workspace.read_with(cx, |ws, _| {
-                            if let Some(term) = ws.terminal_handle(target_pane) {
-                                term.paste(context_prompt.as_str());
-                            }
-                        });
-                    })
-                    .detach();
+                    self.paste_when_agent_ready(target_pane, &context_prompt, false, cx);
                 }
             }
             SessionOpenRequest::NewAgentSplit { project_id, agent } => {
@@ -406,12 +414,32 @@ impl KumuApp {
                 }
                 self.focus_terminal(window, cx);
             }
-            SessionOpenRequest::OpenArtifactsPanel => {
-                if let Some(spec) = crate::plugins::spec(crate::plugins::artifacts::ID)
-                    && self.open_plugin != Some(spec.id)
-                {
-                    self.toggle_plugin(spec, window, cx);
+            SessionOpenRequest::OpenArtifactsPanel {
+                session_key,
+                session_title,
+            } => {
+                let Some(spec) = crate::plugins::spec(crate::plugins::artifacts::ID) else {
+                    return;
+                };
+                if self.open_plugin != Some(spec.id) {
+                    self.toggle_plugin(spec.clone(), window, cx);
                 }
+                let Some(view) = self.plugin_views.get(spec.id).cloned() else {
+                    return;
+                };
+                let Ok(panel) = view.downcast::<crate::plugins::artifacts::ArtifactsPanel>() else {
+                    return;
+                };
+                panel.update(cx, |panel, cx| {
+                    panel.focus_session(Some(session_key), Some(session_title), cx);
+                });
+            }
+            SessionOpenRequest::ClosePanel => {
+                self.close_plugin(cx);
+                self.focus_terminal(window, cx);
+            }
+            SessionOpenRequest::RescanSessions => {
+                self.scan_session_history(true, cx);
             }
         }
     }
@@ -556,6 +584,7 @@ impl KumuApp {
             self.plugin_views.insert(spec.id, view);
         }
         self.sync_plugin_project(cx);
+        self.scan_session_history(false, cx);
         cx.notify();
     }
 
@@ -590,6 +619,7 @@ impl KumuApp {
             };
             spec.set_project(&view, project, cx);
         });
+        self.scan_session_history(false, cx);
     }
 
     /// One title-bar entry per registered plugin; the open panel's entry stays
@@ -684,5 +714,200 @@ impl KumuApp {
             );
         }
         wrapper.into_any_element()
+    }
+
+    /// Other worktrees of the repository `project` belongs to, so the sessions
+    /// drawer can offer their conversations too.
+    pub(super) fn project_siblings(&self, project: i64, cx: &App) -> Vec<PluginProject> {
+        let projects = self.workspace.read(cx).projects();
+        let Some(root) = repository_root(projects, project) else {
+            return Vec::new();
+        };
+        projects
+            .iter()
+            .filter(|candidate| {
+                candidate.id != project && repository_root(projects, candidate.id) == Some(root)
+            })
+            .map(PluginProject::from)
+            .collect()
+    }
+
+    /// Tell the open panel that live pane state changed (focus, agent status,
+    /// title, unseen marker). Deferred on `App` so a panel callback never
+    /// re-enters the panel while it is already leased on the stack.
+    pub(super) fn sync_open_plugin_live(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.open_plugin else {
+            return;
+        };
+        let Some(spec) = crate::plugins::spec(id) else {
+            return;
+        };
+        let home = cx.entity().downgrade();
+        (**cx).defer(move |cx| {
+            let view = home
+                .read_with(cx, |app, _| app.plugin_views.get(id).cloned())
+                .ok()
+                .flatten();
+            if let Some(view) = view {
+                spec.sync_live(&view, cx);
+            }
+        });
+    }
+
+    /// Scan the CLIs' own conversation files for `project` in the background.
+    /// Only the sessions drawer asks for this, at most once per
+    /// [`HISTORY_SCAN_TTL`] unless forced, and imports never overwrite
+    /// existing rows.
+    pub(super) fn scan_session_history(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.open_plugin != Some(crate::plugins::sessions::ID) {
+            return;
+        }
+        let Some(project) = self.plugin_project(cx) else {
+            return;
+        };
+        let now = Instant::now();
+        if !force
+            && self
+                .history_scanned_at
+                .get(&project.id)
+                .is_some_and(|at| now.duration_since(*at) < HISTORY_SCAN_TTL)
+        {
+            return;
+        }
+        self.history_scanned_at.insert(project.id, now);
+        let project_id = project.id;
+        let path = project.path.clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move { crate::agent::history_scan::scan(&path) })
+                .await;
+            if found.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |app, cx| {
+                let imported = app
+                    .workspace
+                    .read(cx)
+                    .import_agent_sessions(project_id, &found);
+                if imported > 0 {
+                    app.sync_open_plugin_live(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Paste `text` into an agent pane once its TUI has drawn, mirroring what
+    /// the control channel does for `kumu pane split --prompt`. Used for
+    /// handoff so a slow agent start does not eat the prompt.
+    pub(super) fn paste_when_agent_ready(
+        &self,
+        pane: u64,
+        text: &str,
+        submit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = PaneId(pane);
+        let text = text.to_string();
+        cx.spawn(async move |this, cx| {
+            let deadline = Instant::now() + super::control_handler::PROMPT_READY_TIMEOUT;
+            loop {
+                let state = this.update(cx, |app, cx| app.control_prompt_state(pane, cx));
+                match state {
+                    Ok(Ok(true)) => break,
+                    Ok(Ok(false)) => {}
+                    Ok(Err(_)) | Err(_) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.notify_handoff_undelivered(pane.0);
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    let _ = this.update(cx, |app, cx| {
+                        app.notify_handoff_undelivered(pane.0);
+                        cx.notify();
+                    });
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+            }
+            cx.background_executor()
+                .timer(super::control_handler::PROMPT_SETTLE)
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(term) = app.workspace.read(cx).terminal_handle(pane.0) else {
+                    app.notify_handoff_undelivered(pane.0);
+                    return;
+                };
+                term.paste(text.as_str());
+                if submit {
+                    term.key(KeyInput {
+                        key: "enter".into(),
+                        key_char: Some("\r".into()),
+                        shift: false,
+                        control: false,
+                        alt: false,
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn notify_handoff_undelivered(&mut self, pane: u64) {
+        self.toast_overlay.push(ToastItem::error(
+            format!("handoff-{pane}"),
+            "接力提示未送达：目标 Agent 未在预期时间内就绪，请在其输入框中手动粘贴。",
+        ));
+    }
+}
+
+/// The repository a project belongs to: walk `parent_id` up to the first
+/// project that has no parent (or is its own parent).
+pub(super) fn repository_root(projects: &[Project], project: i64) -> Option<i64> {
+    let mut current = projects.iter().find(|candidate| candidate.id == project)?;
+    for _ in 0..32 {
+        let Some(parent) = current.parent_id else {
+            break;
+        };
+        if parent == current.id {
+            break;
+        }
+        let Some(next) = projects.iter().find(|candidate| candidate.id == parent) else {
+            break;
+        };
+        current = next;
+    }
+    Some(current.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repository_root;
+
+    fn project(id: i64, parent: Option<i64>) -> crate::db::Project {
+        crate::db::Project {
+            id,
+            name: format!("p{id}"),
+            path: format!("/repo/{id}"),
+            parent_id: parent,
+        }
+    }
+
+    #[test]
+    fn repository_root_walks_worktree_parents() {
+        let projects = [project(1, None), project(2, Some(1)), project(3, Some(2))];
+        assert_eq!(repository_root(&projects, 1), Some(1));
+        assert_eq!(repository_root(&projects, 3), Some(1));
+        // A self-parent is its own root, as the sidebar treats it.
+        let self_parent = [project(4, Some(4))];
+        assert_eq!(repository_root(&self_parent, 4), Some(4));
+        // A dangling parent must not loop.
+        let dangling = [project(5, Some(99))];
+        assert_eq!(repository_root(&dangling, 5), Some(5));
     }
 }

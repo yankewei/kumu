@@ -462,6 +462,7 @@ impl KumuApp {
         entry.unseen = unseen_after_status(entry.unseen, previous, entry.state, attended);
         self.touch_persisted_session(pane, project, cx);
         self.sync_pane_agent_status(pane, cx);
+        self.sync_open_plugin_live(cx);
         cx.notify();
     }
 
@@ -601,6 +602,7 @@ impl KumuApp {
             entry.prompt_title = Some(title.to_string());
         }
         self.sync_persisted_session_title(pane, project, cx);
+        self.sync_open_plugin_live(cx);
         cx.notify();
     }
 
@@ -623,6 +625,7 @@ impl KumuApp {
         if next != entry.osc_title {
             entry.osc_title = next;
             self.sync_persisted_session_title(pane, project, cx);
+            self.sync_open_plugin_live(cx);
             cx.notify();
         }
     }
@@ -704,6 +707,7 @@ impl KumuApp {
         }
         entry.unseen = false;
         self.sync_pane_agent_status(pane, cx);
+        self.sync_open_plugin_live(cx);
         true
     }
 
@@ -826,6 +830,7 @@ impl KumuApp {
             }
         }
         if changed {
+            self.sync_open_plugin_live(cx);
             cx.notify();
         }
     }

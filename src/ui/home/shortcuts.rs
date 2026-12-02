@@ -220,10 +220,15 @@ impl KumuApp {
             WindowShortcut::ToggleCommandPalette => self.open_command_palette(window, cx),
             WindowShortcut::ToggleSidebar => self.toggle_sidebar(cx),
             WindowShortcut::ToggleSessionsPanel => {
+                let was_open = self.open_plugin == Some(crate::plugins::sessions::ID);
                 if let Some(spec) = crate::plugins::spec(crate::plugins::sessions::ID) {
                     self.toggle_plugin(spec, window, cx);
                 }
-                self.focus_terminal(window, cx);
+                // Opening leaves the keyboard in the drawer's search field;
+                // closing gives it back to the terminal.
+                if was_open {
+                    self.focus_terminal(window, cx);
+                }
             }
             WindowShortcut::OpenSettings => self.open_settings(false, cx),
             WindowShortcut::NewTab => {

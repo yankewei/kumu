@@ -47,6 +47,7 @@ fn pane(id: u64, session: &str, title: &str, focused: bool) -> PaneTarget {
         agent_session_id: Some(session.into()),
         state: Some(AgentState::Running),
         focused,
+        unseen: false,
     }
 }
 
@@ -60,6 +61,7 @@ fn shell_pane(id: u64, focused: bool) -> PaneTarget {
         agent_session_id: None,
         state: None,
         focused,
+        unseen: false,
     }
 }
 
@@ -213,6 +215,7 @@ fn drawer_snapshot(rows: usize) -> ArtifactsSnapshot {
         error: None,
         filter: ArtifactFilter::All,
         total: rows.len(),
+        session_focus: None,
         groups: vec![ArtifactGroup {
             key: session_key("claude", "sess"),
             title: "登录页重构".into(),
