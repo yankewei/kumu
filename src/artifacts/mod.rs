@@ -1,8 +1,9 @@
-//! Agent artifacts: snapshots an agent publishes under `<project>/.kumu`.
+//! Agent artifacts: snapshots an agent publishes under `~/.kumu/artifacts`.
 //!
-//! A published artifact is a directory with `artifact.json` metadata and one
-//! entry file (`index.md`, `index.html`, or `index.txt`). The disk layout is
-//! the source of truth: the UI scans it, and no database table is involved.
+//! An artifact belongs to the agent session that produced it:
+//! `<store>/<agent>/<session>/<artifact-id>/`. `artifact.json` records the agent,
+//! the agent's conversation id, and the project directory the session ran in,
+//! so the drawer can scope artifacts without a database table.
 //!
 //! The CLI is the only writer. It stages a complete directory, then renames it
 //! into place so a reader never sees a half-written artifact.
@@ -19,12 +20,14 @@ use serde::{Deserialize, Serialize};
 mod serve;
 pub use serve::ArtifactServer;
 
-/// Project-local directory that owns every artifact and future Kumu settings.
-pub const KUMU_DIR: &str = ".kumu";
-/// Directory below [`KUMU_DIR`] holding one directory per artifact.
-pub const ARTIFACTS_DIR: &str = "artifacts";
+/// Directory below `~/.kumu` holding one directory per agent.
+pub const STORE_DIR: &str = "artifacts";
 /// Metadata file inside every artifact directory.
 pub const META_FILE: &str = "artifact.json";
+/// Layout version this build writes. Older layouts are not read.
+pub const META_VERSION: u32 = 2;
+/// Largest session id that becomes a directory name.
+const MAX_SESSION_DIR: usize = 80;
 
 /// Largest single file an artifact may contain.
 pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -113,98 +116,57 @@ impl ArtifactKind {
     }
 }
 
-/// The session that published an artifact.
-///
-/// `key` is the grouping key the drawer uses: a resumable agent conversation
-/// is stable across restarts, while a pane-only fallback keeps artifacts from
-/// one terminal together.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Which agent conversation published an artifact.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionInfo {
-    #[serde(default = "unattached_key")]
-    pub key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pane: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tab_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
+pub struct Origin {
+    pub agent: String,
+    pub session_id: String,
+    /// The project directory the session was running in, canonical when known.
+    pub project_path: String,
 }
 
-fn unattached_key() -> String {
-    UNATTACHED.into()
-}
-
-pub const UNATTACHED: &str = "unattached";
-
-impl Default for SessionInfo {
-    fn default() -> Self {
-        Self {
-            key: UNATTACHED.into(),
-            pane: None,
-            agent: None,
-            agent_session_id: None,
-            title: None,
-            tab_name: None,
-            cwd: None,
-        }
-    }
-}
-
-impl SessionInfo {
-    #[allow(clippy::too_many_arguments)]
+impl Origin {
     pub fn new(
-        pane: Option<u64>,
-        agent: Option<String>,
-        agent_session_id: Option<String>,
-        title: Option<String>,
-        tab_name: Option<String>,
-        cwd: Option<String>,
+        agent: impl Into<String>,
+        session_id: impl Into<String>,
+        project_path: impl Into<String>,
     ) -> Self {
-        let key = session_key(pane, agent.as_deref(), agent_session_id.as_deref());
         Self {
-            key,
-            pane,
-            agent,
-            agent_session_id,
-            title,
-            tab_name,
-            cwd,
+            agent: agent.into(),
+            session_id: session_id.into(),
+            project_path: project_path.into(),
         }
     }
 
-    #[cfg(test)]
-    pub fn unattached() -> Self {
-        Self {
-            key: UNATTACHED.into(),
-            ..Default::default()
-        }
+    /// Whether the two fields that name the session are present.
+    pub fn is_complete(&self) -> bool {
+        !self.agent.trim().is_empty() && !self.session_id.trim().is_empty()
     }
 
-    pub fn is_unattached(&self) -> bool {
-        self.key == UNATTACHED
+    pub fn session_dir(&self, store: &Path) -> PathBuf {
+        session_dir(store, &self.agent, &self.session_id)
     }
 }
 
-/// Grouping key, in priority order: agent conversation, pane, unattached.
-pub fn session_key(pane: Option<u64>, agent: Option<&str>, session_id: Option<&str>) -> String {
-    if let Some(session_id) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        return format!("agent-session:{session_id}");
-    }
-    if let Some(pane) = pane {
-        let agent = agent.map(str::trim).filter(|s| !s.is_empty());
-        return match agent {
-            Some(agent) => format!("pane:{pane}:{agent}"),
-            None => format!("pane:{pane}"),
-        };
-    }
-    UNATTACHED.into()
+/// Grouping key the drawer uses for one agent conversation.
+pub fn session_key(agent: &str, session_id: &str) -> String {
+    format!("{agent}\u{0}{session_id}")
+}
+
+/// The directory that owns one agent conversation.
+pub fn session_dir(store: &Path, agent: &str, session_id: &str) -> PathBuf {
+    store
+        .join(folder_name(agent, "agent"))
+        .join(folder_name(session_id, "session"))
+}
+
+/// `$HOME/.kumu/artifacts`, the user-level store shared by every project.
+pub fn store_root() -> PathBuf {
+    crate::db::db_path()
+        .parent()
+        .map(|kumu| kumu.join(STORE_DIR))
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,11 +188,15 @@ pub struct ArtifactMeta {
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
-    pub session: SessionInfo,
+    pub agent: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub project_path: String,
 }
 
 fn default_version() -> u32 {
-    1
+    META_VERSION
 }
 
 /// A metadata record plus the directory it was read from.
@@ -248,6 +214,10 @@ impl Artifact {
     pub fn entry_path(&self) -> PathBuf {
         self.dir.join(&self.meta.entry)
     }
+
+    pub fn session_key(&self) -> String {
+        session_key(&self.meta.agent, &self.meta.session_id)
+    }
 }
 
 /// Where an artifact's content comes from.
@@ -260,8 +230,9 @@ pub enum PublishInput {
 
 #[derive(Clone, Debug)]
 pub struct PublishOptions {
-    /// The project root, not the `.kumu` directory.
-    pub project_root: PathBuf,
+    /// The user-level store, not the session directory.
+    pub store: PathBuf,
+    pub origin: Origin,
     pub input: PublishInput,
     pub title: Option<String>,
     pub kind: Option<ArtifactKind>,
@@ -269,90 +240,53 @@ pub struct PublishOptions {
     pub entry: Option<String>,
     /// Replace an existing artifact in place, keeping its id and creation time.
     pub replace: Option<String>,
-    pub session: SessionInfo,
     pub tags: Vec<String>,
     /// Follow symlinks that stay inside the published directory.
     pub follow_symlinks: bool,
 }
 
-/// Resolve the project root a CLI invocation should publish into.
-///
-/// `--project` wins; otherwise the nearest ancestor containing `.kumu` or
-/// `.git` (a file counts, for worktrees); otherwise the working directory.
-pub fn resolve_project_root(cwd: &Path, explicit: Option<&Path>) -> Result<PathBuf, ArtifactError> {
-    resolve_project_root_with_fallback(cwd, explicit).map(|(root, _)| root)
-}
-
-/// Like [`resolve_project_root`], also returning whether resolution fell back
-/// to `cwd` because neither `.kumu` nor `.git` was found in any ancestor.
-pub fn resolve_project_root_with_fallback(
-    cwd: &Path,
-    explicit: Option<&Path>,
-) -> Result<(PathBuf, bool), ArtifactError> {
-    if let Some(explicit) = explicit {
-        let root = fs::canonicalize(explicit).map_err(|error| {
-            ArtifactError::new(format!(
-                "project directory {} is not readable: {error}",
-                explicit.display()
-            ))
-        })?;
-        if !root.is_dir() {
-            return Err(ArtifactError::new(format!(
-                "{} is not a directory",
-                root.display()
-            )));
-        }
-        return Ok((root, false));
-    }
-    let cwd = fs::canonicalize(cwd)?;
-    for dir in cwd.ancestors() {
-        if dir.join(KUMU_DIR).is_dir() || dir.join(".git").exists() {
-            return Ok((dir.to_path_buf(), false));
-        }
-    }
-    Ok((cwd, true))
-}
-
-pub fn kumu_dir(project_root: &Path) -> PathBuf {
-    project_root.join(KUMU_DIR)
-}
-
-pub fn artifacts_dir(project_root: &Path) -> PathBuf {
-    kumu_dir(project_root).join(ARTIFACTS_DIR)
-}
-
 /// Publish a snapshot and return its metadata.
 pub fn publish(options: PublishOptions) -> Result<Artifact, ArtifactError> {
-    let root = fs::canonicalize(&options.project_root).map_err(|error| {
-        ArtifactError::new(format!(
-            "project directory {} is not readable: {error}",
-            options.project_root.display()
-        ))
-    })?;
-    let store = artifacts_dir(&root);
-    fs::create_dir_all(&store)?;
-    ensure_gitignore(&root)?;
+    if !options.origin.is_complete() {
+        return Err(ArtifactError::new(
+            "publishing needs an agent session: run this from an agent pane",
+        ));
+    }
+    if options.origin.project_path.trim().is_empty() {
+        return Err(ArtifactError::new(
+            "publishing needs a project: this pane is not attached to one",
+        ));
+    }
+    let session = options.origin.session_dir(&options.store);
+    fs::create_dir_all(&session)?;
+    let project_path = canonical_project(Path::new(&options.origin.project_path));
 
-    let replacing = options.replace.as_deref().map(|id| {
-        validate_id(id)?;
-        load_meta(&store.join(id)).ok_or_else(|| {
-            ArtifactError::new(format!(
-                "artifact {id} does not exist in {}",
-                store.display()
-            ))
-        })
-    });
-    let previous = match replacing {
-        Some(meta) => Some(meta?),
+    let previous = match options.replace.as_deref() {
+        Some(id) => {
+            validate_id(id)?;
+            match load_meta(&session.join(id)).filter(|meta| meta.version >= META_VERSION) {
+                Some(meta) => Some(meta),
+                None if find(&options.store, id).is_some() => {
+                    return Err(ArtifactError::new(format!(
+                        "artifact {id} belongs to another agent session"
+                    )));
+                }
+                None => {
+                    return Err(ArtifactError::new(format!(
+                        "artifact {id} does not exist in this session"
+                    )));
+                }
+            }
+        }
         None => None,
     };
 
     let id = previous
         .as_ref()
         .map(|meta| meta.id.clone())
-        .unwrap_or_else(|| unique_id(&store));
+        .unwrap_or_else(|| unique_id(&options.store, &session));
 
-    let staging = store.join(format!(".tmp-{id}-{}", std::process::id()));
+    let staging = session.join(format!(".tmp-{id}-{}", std::process::id()));
     if staging.exists() {
         fs::remove_dir_all(&staging)?;
     }
@@ -390,12 +324,13 @@ pub fn publish(options: PublishOptions) -> Result<Artifact, ArtifactError> {
         .unwrap_or_else(|| "Untitled".to_string());
 
     let now = now_rfc3339();
-    let session = match &previous {
-        Some(meta) if !meta.session.is_unattached() => meta.session.clone(),
-        _ => options.session.clone(),
-    };
+    let project_path = previous
+        .as_ref()
+        .map(|meta| meta.project_path.clone())
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or(project_path);
     let meta = ArtifactMeta {
-        version: 1,
+        version: META_VERSION,
         id: id.clone(),
         title,
         kind,
@@ -408,7 +343,9 @@ pub fn publish(options: PublishOptions) -> Result<Artifact, ArtifactError> {
         updated_at: now,
         source: Some(staged.source),
         tags: options.tags,
-        session,
+        agent: options.origin.agent.trim().to_string(),
+        session_id: options.origin.session_id.trim().to_string(),
+        project_path,
     };
 
     if let Err(error) = write_meta(&staging, &meta) {
@@ -416,7 +353,7 @@ pub fn publish(options: PublishOptions) -> Result<Artifact, ArtifactError> {
         return Err(error);
     }
 
-    let target = store.join(&id);
+    let target = session.join(&id);
     if let Err(error) = install(&staging, &target, previous.is_some()) {
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
@@ -425,46 +362,99 @@ pub fn publish(options: PublishOptions) -> Result<Artifact, ArtifactError> {
     Ok(Artifact { meta, dir: target })
 }
 
-/// Every readable artifact in a project, newest first.
-pub fn scan(project_root: &Path) -> Vec<Artifact> {
-    let store = artifacts_dir(project_root);
-    let Ok(entries) = fs::read_dir(&store) else {
-        return Vec::new();
-    };
-    let mut artifacts: Vec<Artifact> = entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_dir()))
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            if name.starts_with('.') || name.contains(".tmp-") || name.contains(".bak-") {
-                return None;
+/// Every readable artifact published from `project_path`, newest first.
+pub fn scan(store: &Path, project_path: &Path) -> Vec<Artifact> {
+    let wanted = canonical_project(project_path);
+    let mut artifacts: Vec<Artifact> = Vec::new();
+    for agent in subdirs(store) {
+        for session in subdirs(&agent) {
+            for dir in subdirs(&session) {
+                // Filtering by project before validating the entry keeps the
+                // drawer's 2-second refresh off other projects' files.
+                let Some(meta) = load_meta(&dir).filter(meta_is_current) else {
+                    continue;
+                };
+                if meta.project_path != wanted {
+                    continue;
+                }
+                if let Some(artifact) = validate_artifact(&dir, meta) {
+                    artifacts.push(artifact);
+                }
             }
-            load_artifact(&entry.path())
-        })
-        .collect();
+        }
+    }
+    sort_newest_first(&mut artifacts);
+    artifacts
+}
+
+/// Every readable artifact in the store, newest first.
+pub fn scan_all(store: &Path) -> Vec<Artifact> {
+    let mut artifacts: Vec<Artifact> = Vec::new();
+    for agent in subdirs(store) {
+        for session in subdirs(&agent) {
+            for dir in subdirs(&session) {
+                if let Some(artifact) = load_artifact(&dir) {
+                    artifacts.push(artifact);
+                }
+            }
+        }
+    }
+    sort_newest_first(&mut artifacts);
+    artifacts
+}
+
+fn sort_newest_first(artifacts: &mut [Artifact]) {
     artifacts.sort_by(|a, b| {
         b.meta
             .updated_at
             .cmp(&a.meta.updated_at)
             .then_with(|| b.meta.id.cmp(&a.meta.id))
     });
-    artifacts
 }
 
-pub fn find(project_root: &Path, id: &str) -> Option<Artifact> {
+/// The artifact whose directory contains `path`, when it belongs to `store`.
+pub fn artifact_at(store: &Path, path: &Path) -> Option<Artifact> {
+    let store = fs::canonicalize(store).ok()?;
+    let path = fs::canonicalize(path).ok()?;
+    let start = if path.is_dir() {
+        path.as_path()
+    } else {
+        path.parent()?
+    };
+    for dir in start.ancestors() {
+        if !dir.join(META_FILE).is_file() {
+            continue;
+        }
+        return dir
+            .starts_with(&store)
+            .then(|| load_artifact(dir))
+            .flatten();
+    }
+    None
+}
+
+/// The one artifact with this id, wherever its session lives.
+pub fn find(store: &Path, id: &str) -> Option<Artifact> {
     validate_id(id).ok()?;
-    load_artifact(&artifacts_dir(project_root).join(id))
+    for agent in subdirs(store) {
+        for session in subdirs(&agent) {
+            if let Some(artifact) = load_artifact(&session.join(id)) {
+                return Some(artifact);
+            }
+        }
+    }
+    None
 }
 
 /// Move one artifact directory to the macOS Trash.
-pub fn move_to_trash(project_root: &Path, id: &str) -> Result<PathBuf, ArtifactError> {
-    validate_id(id)?;
-    let dir = artifacts_dir(project_root).join(id);
-    if !dir.is_dir() {
-        return Err(ArtifactError::new(format!("artifact {id} does not exist")));
-    }
-    trash_path(&dir)
+pub fn move_to_trash(store: &Path, id: &str) -> Result<PathBuf, ArtifactError> {
+    let artifact = find(store, id)
+        .ok_or_else(|| ArtifactError::new(format!("artifact {id} does not exist")))?;
+    let dir = artifact.dir.clone();
+    let trashed = trash_path(&dir)?;
+    // A session that lost its last artifact leaves empty folders behind.
+    remove_empty_parents(&dir, store);
+    Ok(trashed)
 }
 
 #[cfg(target_os = "macos")]
@@ -737,24 +727,6 @@ fn copy_file(from: &Path, to: &Path, budget: &mut Budget) -> Result<(), Artifact
     Ok(())
 }
 
-fn ensure_gitignore(root: &Path) -> Result<(), ArtifactError> {
-    let kumu = kumu_dir(root);
-    fs::create_dir_all(&kumu)?;
-    let path = kumu.join(".gitignore");
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    if existing.lines().any(|line| line.trim() == "artifacts/") {
-        return Ok(());
-    }
-    let mut next = existing;
-    if !next.is_empty() && !next.ends_with('\n') {
-        next.push('\n');
-    }
-    next.push_str("artifacts/\n");
-    let mut file = fs::File::create(path)?;
-    file.write_all(next.as_bytes())?;
-    Ok(())
-}
-
 fn write_meta(dir: &Path, meta: &ArtifactMeta) -> Result<(), ArtifactError> {
     let bytes =
         serde_json::to_vec_pretty(meta).map_err(|error| ArtifactError::new(error.to_string()))?;
@@ -765,19 +737,50 @@ fn write_meta(dir: &Path, meta: &ArtifactMeta) -> Result<(), ArtifactError> {
 }
 
 fn load_artifact(dir: &Path) -> Option<Artifact> {
-    let meta = load_meta(dir)?;
-    if meta.id.is_empty() || !safe_entry(dir, &meta.entry).is_some_and(|path| path.is_file()) {
-        return None;
-    }
-    Some(Artifact {
-        meta,
-        dir: dir.to_path_buf(),
-    })
+    let meta = load_meta(dir).filter(meta_is_current)?;
+    validate_artifact(dir, meta)
+}
+
+fn meta_is_current(meta: &ArtifactMeta) -> bool {
+    meta.version >= META_VERSION
+        && !meta.id.is_empty()
+        && !meta.agent.is_empty()
+        && !meta.session_id.is_empty()
+}
+
+/// The entry a reader can actually open; anything escaping the directory is
+/// treated as a broken artifact rather than a readable one.
+fn validate_artifact(dir: &Path, meta: ArtifactMeta) -> Option<Artifact> {
+    safe_entry(dir, &meta.entry)
+        .filter(|path| path.is_file())
+        .map(|_| Artifact {
+            meta,
+            dir: dir.to_path_buf(),
+        })
 }
 
 fn load_meta(dir: &Path) -> Option<ArtifactMeta> {
     let bytes = fs::read(dir.join(META_FILE)).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+/// The immediate subdirectories that are not staging or backups.
+fn subdirs(path: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(path) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_dir()))
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if name.starts_with('.') || name.contains(".tmp-") || name.contains(".bak-") {
+                return None;
+            }
+            Some(entry.path())
+        })
+        .collect()
 }
 
 fn install(staging: &Path, target: &Path, replace: bool) -> Result<(), ArtifactError> {
@@ -859,14 +862,15 @@ fn remove_empty_parents(path: &Path, stop: &Path) {
     }
 }
 
-fn unique_id(store: &Path) -> String {
+fn unique_id(store: &Path, session: &Path) -> String {
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
     for _ in 0..32 {
         let candidate = format!("{stamp}-{}", random_hex(2));
-        if !store.join(&candidate).exists()
-            && !store
+        if !session.join(&candidate).exists()
+            && !session
                 .join(format!(".tmp-{candidate}-{}", std::process::id()))
                 .exists()
+            && find(store, &candidate).is_none()
         {
             return candidate;
         }
@@ -912,6 +916,58 @@ fn validate_id(id: &str) -> Result<(), ArtifactError> {
     } else {
         Err(ArtifactError::new(format!("invalid artifact id: {id}")))
     }
+}
+
+/// A directory name for an agent or session id.
+///
+/// Session ids come from agents and can contain any character; the folder keeps
+/// what is safe, and appends a short hash whenever it had to change or shorten
+/// the id so two sessions cannot collapse into one directory.
+fn folder_name(value: &str, fallback: &str) -> String {
+    let mut safe = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            safe.push(ch);
+        } else {
+            safe.push('-');
+        }
+    }
+    let safe = safe.trim_matches(['-', '.']);
+    if safe.is_empty() {
+        return if value.is_empty() {
+            fallback.to_string()
+        } else {
+            format!("{fallback}-{}", short_hash(value))
+        };
+    }
+    let safe = if safe.len() > MAX_SESSION_DIR {
+        &safe[..MAX_SESSION_DIR]
+    } else {
+        safe
+    };
+    if safe == value {
+        safe.to_string()
+    } else {
+        format!("{safe}-{}", short_hash(value))
+    }
+}
+
+fn short_hash(value: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in value.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
+fn canonical_project(project_path: &Path) -> String {
+    if project_path.as_os_str().is_empty() {
+        return String::new();
+    }
+    fs::canonicalize(project_path)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| project_path.to_string_lossy().into_owned())
 }
 
 /// A relative path with no `.`/`..`/root components.
@@ -984,9 +1040,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    struct TempProject(PathBuf);
+    struct TempStore(PathBuf);
 
-    impl TempProject {
+    impl TempStore {
         fn new() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let dir = std::env::temp_dir().join(format!(
@@ -994,42 +1050,55 @@ mod tests {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            fs::create_dir_all(&dir).expect("create temp project");
+            fs::create_dir_all(&dir).expect("create temp store");
             Self(dir)
         }
     }
 
-    impl Drop for TempProject {
+    impl Drop for TempStore {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
 
-    fn options(root: &Path, input: PublishInput) -> PublishOptions {
+    fn origin() -> Origin {
+        Origin::new(
+            "claude",
+            "sess-1",
+            fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    fn options(store: &Path, input: PublishInput) -> PublishOptions {
         PublishOptions {
-            project_root: root.to_path_buf(),
+            store: store.to_path_buf(),
+            origin: origin(),
             input,
             title: None,
             kind: None,
             entry: None,
             replace: None,
-            session: SessionInfo::unattached(),
             tags: Vec::new(),
             follow_symlinks: false,
         }
     }
 
     #[test]
-    fn session_keys_prefer_the_agent_conversation() {
-        assert!(SessionInfo::default().is_unattached());
-        assert_eq!(SessionInfo::default().key, UNATTACHED);
+    fn folder_names_stay_safe_and_distinct() {
+        assert_eq!(folder_name("sess-1", "session"), "sess-1");
         assert_eq!(
-            session_key(Some(7), Some("claude"), Some("abc")),
-            "agent-session:abc"
+            folder_name("a/b", "session"),
+            format!("a-b-{}", short_hash("a/b"))
         );
-        assert_eq!(session_key(Some(7), Some("claude"), None), "pane:7:claude");
-        assert_eq!(session_key(Some(7), None, None), "pane:7");
-        assert_eq!(session_key(None, None, None), UNATTACHED);
+        assert_eq!(folder_name("", "session"), "session");
+        assert_eq!(
+            folder_name("---", "session"),
+            format!("session-{}", short_hash("---"))
+        );
+        assert_ne!(folder_name("a/b", "session"), folder_name("a:b", "session"));
     }
 
     #[test]
@@ -1042,69 +1111,79 @@ mod tests {
     }
 
     #[test]
-    fn publish_writes_metadata_entry_and_gitignore() {
-        let project = TempProject::new();
-        let source = project.0.join("plan.md");
-        fs::write(&source, "# Login redesign\n\nBody").expect("write source");
-        let artifact = publish(options(&project.0, PublishInput::File(source))).expect("publish");
-        assert_eq!(artifact.meta.title, "Login redesign");
-        assert_eq!(artifact.meta.kind, ArtifactKind::Markdown);
-        assert_eq!(artifact.meta.entry, "index.md");
-        assert!(artifact.entry_path().is_file());
-        assert_eq!(
-            fs::read_to_string(kumu_dir(&project.0).join(".gitignore")).unwrap(),
-            "artifacts/\n"
-        );
-        let scanned = scan(&project.0);
-        assert_eq!(scanned.len(), 1);
-        assert_eq!(scanned[0].id(), artifact.id());
+    fn publish_requires_a_session() {
+        let store = TempStore::new();
+        let mut incomplete = options(&store.0, PublishInput::Stdin(b"# Plan".to_vec()));
+        incomplete.origin.session_id.clear();
+        assert!(publish(incomplete).is_err());
     }
 
     #[test]
-    fn replace_keeps_id_created_at_and_session() {
-        let project = TempProject::new();
-        let source = project.0.join("plan.md");
-        fs::write(&source, "# One").expect("write");
-        let original_session = SessionInfo::new(
-            Some(7),
-            Some("claude".into()),
-            Some("sess-1".into()),
-            Some("登录页".into()),
-            None,
-            None,
+    fn publish_writes_the_session_layout_and_metadata() {
+        let store = TempStore::new();
+        let source = store.0.join("plan.md");
+        fs::write(&source, "# Login redesign\n\nBody").expect("write source");
+        let artifact = publish(options(&store.0, PublishInput::File(source))).expect("publish");
+        assert_eq!(artifact.meta.title, "Login redesign");
+        assert_eq!(artifact.meta.kind, ArtifactKind::Markdown);
+        assert_eq!(artifact.meta.entry, "index.md");
+        assert_eq!(artifact.meta.agent, "claude");
+        assert_eq!(artifact.meta.session_id, "sess-1");
+        assert!(artifact.entry_path().is_file());
+        assert!(
+            artifact
+                .dir
+                .starts_with(store.0.join("claude").join("sess-1"))
         );
-        let mut first_opts = options(&project.0, PublishInput::File(source.clone()));
-        first_opts.session = original_session.clone();
-        let first = publish(first_opts).expect("first");
-        fs::write(&source, "# Two").expect("write");
-        let mut next = options(&project.0, PublishInput::File(source));
+        assert_eq!(
+            scan(&store.0, Path::new(&artifact.meta.project_path)).len(),
+            1
+        );
+        assert!(scan(&store.0, Path::new("/somewhere/else")).is_empty());
+        assert_eq!(
+            find(&store.0, artifact.id()).map(|a| a.meta),
+            Some(artifact.meta)
+        );
+    }
+
+    #[test]
+    fn replace_keeps_id_created_at_and_origin() {
+        let store = TempStore::new();
+        let first = publish(options(&store.0, PublishInput::Stdin(b"# One".to_vec()))).unwrap();
+        let mut next = options(&store.0, PublishInput::Stdin(b"# Two".to_vec()));
+        next.origin.project_path = "/somewhere/else".to_string();
         next.replace = Some(first.id().to_string());
-        next.session = SessionInfo::new(
-            Some(9),
-            Some("codex".into()),
-            Some("sess-2".into()),
-            Some("其它会话".into()),
-            None,
-            None,
-        );
         let replaced = publish(next).expect("replace");
         assert_eq!(replaced.id(), first.id());
         assert_eq!(replaced.meta.created_at, first.meta.created_at);
-        assert_eq!(replaced.meta.session, original_session);
+        assert_eq!(replaced.meta.agent, first.meta.agent);
+        assert_eq!(replaced.meta.session_id, first.meta.session_id);
+        assert_eq!(replaced.meta.project_path, first.meta.project_path);
         assert_eq!(replaced.meta.title, "Two");
-        assert_eq!(scan(&project.0).len(), 1);
+        assert_eq!(scan(&store.0, Path::new(&first.meta.project_path)).len(), 1);
+    }
+
+    #[test]
+    fn replace_cannot_reach_another_session() {
+        let store = TempStore::new();
+        let first = publish(options(&store.0, PublishInput::Stdin(b"# One".to_vec()))).unwrap();
+        let mut next = options(&store.0, PublishInput::Stdin(b"# Two".to_vec()));
+        next.origin = Origin::new("claude", "sess-2", first.meta.project_path.clone());
+        next.replace = Some(first.id().to_string());
+        let error = publish(next).expect_err("must refuse a foreign artifact");
+        assert!(error.to_string().contains("another agent session"));
     }
 
     #[test]
     fn directory_publish_skips_symlinks_by_default() {
-        let project = TempProject::new();
-        let source = project.0.join("site");
+        let store = TempStore::new();
+        let source = store.0.join("site");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("index.html"), "<title>Site</title>").unwrap();
-        fs::write(project.0.join("secret.md"), "outside").unwrap();
-        std::os::unix::fs::symlink(project.0.join("secret.md"), source.join("linked.md")).unwrap();
+        fs::write(store.0.join("secret.md"), "outside").unwrap();
+        std::os::unix::fs::symlink(store.0.join("secret.md"), source.join("linked.md")).unwrap();
         let artifact =
-            publish(options(&project.0, PublishInput::Directory(source))).expect("publish");
+            publish(options(&store.0, PublishInput::Directory(source))).expect("publish");
         assert_eq!(artifact.meta.kind, ArtifactKind::Html);
         assert!(artifact.dir.join("index.html").is_file());
         assert!(!artifact.dir.join("linked.md").exists());
@@ -1112,13 +1191,13 @@ mod tests {
 
     #[test]
     fn explicit_kind_keeps_a_directory_entry_in_place() {
-        let project = TempProject::new();
-        let source = project.0.join("site");
+        let store = TempStore::new();
+        let source = store.0.join("site");
         fs::create_dir_all(source.join("sub")).unwrap();
         fs::create_dir_all(source.join("assets")).unwrap();
         fs::write(source.join("sub/page.html"), "<title>Page</title>").unwrap();
         fs::write(source.join("assets/style.css"), "body{}").unwrap();
-        let mut options = options(&project.0, PublishInput::Directory(source));
+        let mut options = options(&store.0, PublishInput::Directory(source));
         options.entry = Some("sub/page.html".into());
         options.kind = Some(ArtifactKind::Markdown);
         let artifact = publish(options).expect("publish");
@@ -1130,57 +1209,33 @@ mod tests {
 
     #[test]
     fn scan_ignores_staging_and_broken_metadata() {
-        let project = TempProject::new();
-        let store = artifacts_dir(&project.0);
-        fs::create_dir_all(store.join(".tmp-broken-1")).unwrap();
-        fs::create_dir_all(store.join("broken")).unwrap();
-        fs::write(store.join("broken").join(META_FILE), "{not json").unwrap();
-        assert!(scan(&project.0).is_empty());
+        let store = TempStore::new();
+        let session = session_dir(&store.0, "claude", "sess-1");
+        fs::create_dir_all(session.join(".tmp-broken-1")).unwrap();
+        fs::create_dir_all(session.join("broken")).unwrap();
+        fs::write(session.join("broken").join(META_FILE), "{not json").unwrap();
+        assert!(scan(&store.0, Path::new(&origin().project_path)).is_empty());
     }
 
     #[test]
     fn entry_outside_the_artifact_is_rejected() {
-        let project = TempProject::new();
-        let source = project.0.join("plan.md");
-        fs::write(&source, "# Plan").unwrap();
-        let artifact = publish(options(&project.0, PublishInput::File(source))).unwrap();
+        let store = TempStore::new();
+        let artifact = publish(options(&store.0, PublishInput::Stdin(b"# Plan".to_vec()))).unwrap();
         assert!(safe_entry(&artifact.dir, "../outside.md").is_none());
         assert!(safe_entry(&artifact.dir, &artifact.meta.entry).is_some());
     }
 
     #[test]
     fn directory_publish_enforces_file_count_limit() {
-        let project = TempProject::new();
-        let source = project.0.join("many");
+        let store = TempStore::new();
+        let source = store.0.join("many");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("index.html"), "<title>Many</title>").unwrap();
         for index in 0..MAX_FILES {
             fs::write(source.join(format!("f{index}.txt")), "x").unwrap();
         }
-        let error = publish(options(&project.0, PublishInput::Directory(source)))
+        let error = publish(options(&store.0, PublishInput::Directory(source)))
             .expect_err("must reject directories exceeding MAX_FILES");
         assert!(error.to_string().contains(&MAX_FILES.to_string()));
-    }
-
-    #[test]
-    fn project_root_walks_up_to_git_or_kumu() {
-        let project = TempProject::new();
-        let nested = project.0.join("a/b");
-        fs::create_dir_all(&nested).unwrap();
-        // Worktree `.git` is a file, not a directory.
-        fs::write(
-            project.0.join(".git"),
-            "gitdir: /tmp/main/.git/worktrees/wt\n",
-        )
-        .unwrap();
-        assert_eq!(
-            resolve_project_root_with_fallback(&nested, None).unwrap(),
-            (fs::canonicalize(&project.0).unwrap(), false)
-        );
-        // An explicit project root is authoritative even without `.git`/`.kumu`.
-        assert_eq!(
-            resolve_project_root_with_fallback(&nested, Some(&nested)).unwrap(),
-            (fs::canonicalize(&nested).unwrap(), false)
-        );
     }
 }

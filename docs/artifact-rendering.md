@@ -10,11 +10,11 @@ Claude Code、OpenCode、Antigravity 都在终端里运行，但它们产出的�
 Kumu 要提供一条通用链路：
 
 1. Agent 在需要交付可视化产物时，调用一个 CLI 工具发布 artifact；
-2. artifact 以快照形式写入项目的 `.kumu/artifacts/<id>/`，随项目走，不依赖数据库；
-3. 发布时自动记录「哪个 pane / 哪个 Agent / 哪个会话」；
-4. Kumu 右侧 Artifacts 抽屉按会话分组展示整个项目的 artifacts，任意会话都能打开；
+2. artifact 以快照形式写入用户级存储 `~/.kumu/artifacts/<agent>/<session>/<id>/`，不写项目树，不依赖数据库；
+3. artifact 与发布它的 **Agent 会话**绑定：`agent` + `agentSessionId`，并记录当时所在的项目目录；
+4. Kumu 右侧 Artifacts 抽屉按 Agent 会话分组展示当前项目的 artifacts；
 5. Markdown 用原生 `TextView` 渲染，HTML 用内嵌 `WKWebView` 渲染；
-6. Agent 不在 Kumu 里运行时也能发布，只是会话信息退化为「未关联」。
+6. 没有 Agent 会话就没有归属：普通 shell、Kumu 未运行、Agent 尚未上报会话 id 时，publish 直接失败，由 Agent 在终端里自行展示。
 
 非目标（本阶段不做）：
 
@@ -35,11 +35,11 @@ Kumu 要提供一条通用链路：
 └────────────────────────────────────────────────────────────────────────┘
                 ▲                                   │
                 │ control notify                    │ 读写
-┌───────────────┴──────────────┐        ┌───────────▼────────────────────┐
-│ Agent (Claude/OpenCode/agy)  │        │ <project>/.kumu/artifacts/<id>/ │
-│   └─ kumu artifact publish   │        │   artifact.json                │
-└──────────────────────────────┘        │   index.md | index.html | ...  │
-                                        └────────────────────────────────┘
+┌───────────────┴──────────────┐        ┌───────────▼────────────────────────────┐
+│ Agent (Claude/OpenCode/agy)  │        │ ~/.kumu/artifacts/<agent>/<session>/   │
+│   └─ kumu artifact publish   │        │   <id>/artifact.json                   │
+└──────────────────────────────┘        │   index.md | index.html | ...          │
+                                        └────────────────────────────────────────┘
 ```
 
 职责边界：
@@ -79,52 +79,48 @@ EOF
 | `--entry FILE` | 发布目录时指定入口文件；缺省找 `index.html` / `index.md` |
 | `--open` | 发布后在 Kumu 打开阅读页 |
 | `--no-notify` | 不通知 Kumu（仅落盘） |
-| `--replace ID` | 原子替换已有 artifact 的内容，保留 id / 创建时间 / 会话 |
-| `--project DIR` | 不在 Kumu 内时显式指定项目根目录 |
-| `--agent ID` / `--session ID` | 不在 Kumu 内时手动补会话信息 |
+| `--replace ID` | 原子替换同一会话里的 artifact，保留 id / 创建时间 / 归属 |
 | `--tag T`（可重复） | 预留的筛选标签 |
-| `--json` | 输出 `{ id, title, kind, entry, dir, session }` |
+| `--follow-symlinks` | 跟随指向源目录内部的 symlink |
+| `--json` | 输出 `{ id, title, kind, entry, dir, agent, sessionId, projectPath }` |
+
+不再有 `--project` / `--agent` / `--session`：Agent、会话、项目都从发起 publish 的 Kumu 窗格读取，命令行无法伪造。
 
 输出示例：
 
 ```
 artifact 20261128-153012-a1b2  plan.md  markdown
-/Users/me/repo/.kumu/artifacts/20261128-153012-a1b2/index.md
+/Users/me/.kumu/artifacts/claude/5f0c9a1e/20261128-153012-a1b2/index.md
 ```
 
 ### 3.2 其它命令
 
 ```sh
-kumu artifact list [--json] [--session KEY] [--limit N]
+kumu artifact list [--json] [--session ID] [--limit N]
 kumu artifact path <ID>          # 打印入口文件绝对路径
-kumu artifact open <ID|PATH> [--project DIR]  # 让 Kumu 打开阅读页
+kumu artifact open <ID|PATH>     # 让 Kumu 打开阅读页
 kumu artifact remove <ID> [--force]  # 移入废纸篓；非 TTY 时必须带 --force
 ```
 
-`open` 在 Kumu 外调用时没有 `KUMU_PANE`，因此请求必须带 `projectPath`：Kumu 按规范化路径匹配**已打开的项目**，若该项目在项目列表里但未选中，先切换过去再打开阅读页；项目不在 Kumu 中时报 `projectNotOpen`，提示用户先把目录加入 Kumu（不静默创建项目）。
+`list` 在有 `KUMU_PANE` 时按该窗格的项目过滤，在普通 shell 里则列出整个 store。`path` / `open` / `remove` 按 id 在 store 内查找；`open` 用 artifact 自己记录的 `projectPath` 定位项目：Kumu 按规范化路径匹配**已打开的项目**，未选中则先切换；项目不在 Kumu 中时报 `projectNotOpen`（不静默创建项目）。
 
-### 3.3 项目与会话解析
+### 3.3 发布身份解析
 
-**在 Kumu 窗格内**（`KUMU_PANE` 存在）：
+publish 只认发起它的 Kumu 窗格（`KUMU_PANE`）：
 
 1. 调 `kumu panes --json`，用 `KUMU_PANE` 找到自己；
-2. 从 `PaneSummary` 读取 `projectPath`、`agent`、`agentSessionId`、`title`、`tabName`（本次新增字段，均为增量 JSON 字段）；
-3. 写入 artifact.json；
-4. 调 `artifact published` / `artifact open` 通知 UI，同时带上 `projectPath`。
+2. 从 `PaneSummary` 取 `agent`、`agentSessionId`、`projectPath`；
+3. 任一缺失就直接失败，不落盘：Kumu 未运行 / 不是 Agent 窗格 / Agent 尚未上报会话 id / 窗格没挂项目；
+4. 成功后写 `artifact.json`，再用 `projectPath` 通知 UI 刷新。
 
-`PaneSummary` 的取值要覆盖两种情况：
+`PaneSummary` 的取值覆盖两种情况：
 
 - **Kumu 直接启动的 Agent pane**：来自 `launches`；
-- **在普通 shell 里手动启动、被 Kumu 接管的 Agent**：`pane_is_shell` 仍是 `true`，但 `agent_status` / `launches` 已有 Agent 与会话信息。`control_summary` 需要按 `plugin_panes` 的同一套回退逻辑取 `agent`，标题优先取 `AgentEntry::display_title()`，`agentSessionId` 取 `launches` 里的 `session`。
+- **在普通 shell 里手动启动、被 Kumu 接管的 Agent**：`pane_is_shell` 仍是 `true`，但 `agent_status` / `launches` 已有 Agent 与会话信息。
 
 `agent` 字段仅用于展示与 artifact 归属，`pane send` 的安全性仍由 `control_deliver` 独立校验 `pane_is_shell == false`，不受影响。
 
-**不在 Kumu 内**：
-
-1. `--project` 优先；
-2. 否则从 cwd 向上找最近的 `.kumu/`，再找 `.git`（文件或目录均可，兼容 worktree）；
-3. 都没有则用 cwd，并在 stderr 提示「建议在项目根目录发布，或用 --project 指定」；
-4. `agent` / `agentSessionId` 取自 `--agent` / `--session`，否则为 `null`（UI 归入「未关联」）。
+**不在 Kumu 内**：不支持。这是刻意的——没有窗格就没有可信的会话身份，任何「先落盘、以后再关联」的做法都会把归属关系重新变成猜测。
 
 `--kind auto` 遇到无扩展名（典型是 stdin `-`）时：内容以 `<!doctype` / `<html` 开头（忽略大小写与前导空白）判为 `html`，否则 `markdown`。标题缺省依次取：首个 Markdown 标题 / HTML `<title>` / 文件名；stdin 且都没有时用 `Untitled`。
 
@@ -133,28 +129,31 @@ kumu artifact remove <ID> [--force]  # 移入废纸篓；非 TTY 时必须带 --
 - 统一 CLI 对 Kumu 支持的全部 Agent 通用（`src/agent/registry.rs` 中的 8 个：Claude Code、Codex、OpenCode、Antigravity、Cursor、Pi、Oh My Pi、Grok Build），不分别写插件；
 - skill `skills/kumu-artifacts/SKILL.md` 编译期内嵌进 Kumu，由 `kumu integration install` 托管软链到各 Agent 的 skills 目录；
 - skill 说明何时发布（方案、设计稿、架构图、报告、可交互原型）、如何选 Markdown/HTML、如何避免把大段 HTML 打到终端、`--open` 的使用时机；
+- 会话 id 来源：Claude/Codex/Cursor/Antigravity 由 hook payload 上报；Pi / Oh My Pi 由扩展在 `session_start` 调 `notifySession` 上报；Grok 只有 `Stop` / `Notification` hook，首轮结束前可能还没有会话 id。
 - 早期曾用 MCP server 包装同一套能力，现已下线（`kumu` CLI + Skills 是唯一入口）；旧注册由升级流程清理。
 
 ## 4. 存储格式
 
 ```
-<project>/.kumu/
-  .gitignore                 # 内容：artifacts/   （快照默认不进 git）
-  artifacts/
-    20261128-153012-a1b2/
-      artifact.json
-      index.md
-    20261128-154501-7c3e/
-      artifact.json
-      index.html
-      assets/...
+~/.kumu/artifacts/
+  claude/                              # agent registry id
+    5f0c9a1e-.../                      # agent 上报的会话 id（必要时加短 hash 防碰撞）
+      20261128-153012-a1b2/
+        artifact.json
+        index.md
+      20261128-154501-7c3e/
+        artifact.json
+        index.html
+        assets/...
+  codex/
+    ...
 ```
 
-`artifact.json`（v1）：
+`artifact.json`（v2）：
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "id": "20261128-153012-a1b2",
   "title": "登录页重构方案",
   "kind": "markdown",
@@ -163,53 +162,47 @@ kumu artifact remove <ID> [--force]  # 移入废纸篓；非 TTY 时必须带 --
   "updatedAt": "2026-11-28T07:30:12Z",
   "source": "/Users/me/repo/docs/plan.md",
   "tags": [],
-  "session": {
-    "key": "agent-session:5f0c...",
-    "pane": 7,
-    "agent": "claude",
-    "agentSessionId": "5f0c...",
-    "title": "登录页重构",
-    "tabName": "登录页",
-    "cwd": "/Users/me/repo"
-  }
+  "agent": "claude",
+  "sessionId": "5f0c9a1e-...",
+  "projectPath": "/Users/me/repo"
 }
 ```
 
 约定：
 
-- **id**：`YYYYMMDD-HHMMSS-<4 位随机 hex>`（UTC，可排序）；碰撞时追加 `-2`。
+- **归属三元组**：`agent` + `sessionId` 决定 artifact 属于哪个会话（也是目录层级）；`projectPath` 是发布时窗格所属项目，抽屉据此过滤。项目只是属性，不是目录的父级。
+- **id**：`YYYYMMDD-HHMMSS-<4 位随机 hex>`（UTC，可排序），在整个 store 内唯一。
 - **kind**：`markdown` / `html` / `text`；`text` 用等宽只读视图呈现。
 - **entry 永远是 artifact 目录内的相对路径**，UI 读取前做 canonicalize + 前缀校验，拒绝越界。
 - **快照语义**：默认复制内容；HTML 的兄弟资源通过目录发布（`--entry`）或自包含单文件。`source` 只作溯源，不回读。
-- **目录发布安全**：默认**拒绝复制 symlink**（stderr 列出并跳过），避免把 `~/.ssh` 等目录外内容带进 artifact；如确需跟随，显式 `--follow-symlinks`，且目标必须位于源目录内。单 artifact 上限：总大小 64 MB、文件数 500，超出即拒绝。
+- **目录发布安全**：默认**拒绝复制 symlink**（stderr 列出并跳过）；如确需跟随，显式 `--follow-symlinks`，且目标必须位于源目录内。单 artifact 上限：总大小 64 MB、文件数 500，超出即拒绝。
 - **原子写**：先写 `<id>.tmp-<pid>/`，`fsync` 文件，再 `rename` 为最终目录。
 - **`--replace` 原子替换**：POSIX 的 `rename(tmp, existing_nonempty_dir)` 会返回 `ENOTEMPTY`，不能单步覆盖。macOS 用 `renameatx_np(RENAME_SWAP)` 做原子交换；失败时退化为两步：`rename(old, old.bak-<pid>)` → `rename(tmp, old)` → 删除备份，第二步失败则回滚。扫描时忽略 `*.tmp-*` 与 `*.bak-*`。
-- **删除**：UI 默认移入废纸篓（`NSFileManager.trashItemAtURL`），暂不提供永久删除。CLI 在非 TTY 且没有 `--force` 时直接退出并提示，避免在 Agent 子进程里等待交互确认。
-- **容量**：单文件超过 32 MB 拒绝发布；`list` 时忽略无 `artifact.json` 的目录。
+- **`--replace` 的作用域**：只在本会话目录内查找 id；id 属于别的会话时直接报错，避免跨会话覆盖。
+- **删除**：UI 默认移入废纸篓（`NSFileManager.trashItemAtURL`），暂不提供永久删除。CLI 在非 TTY 且没有 `--force` 时直接退出并提示。
+- **容量**：单文件超过 32 MB 拒绝发布；扫描时忽略无 `artifact.json` 或版本低于 v2 的目录。
+- **旧布局**：`<project>/.kumu/artifacts` 不再读取，也不迁移；留在磁盘上由用户自行清理。
 
 ## 5. Session 关联与分组
 
 ### 5.1 关联字段
 
-- `agentSessionId`：Kumu 通过 `kumu-session:` 收到并用于恢复的会话 id，是跨重启、跨窗格恢复的主键；
-- `pane`：发布时的窗格 id，仅作即时定位；
-- `key` 的生成优先级：
-  1. `agent-session:<agentSessionId>`；
-  2. `pane:<paneId>:<agent>`（Agent 尚未上报会话 id 时）；
-  3. `unattached`。
+- `agent`：发布窗格运行的 Agent（registry id，如 `claude`）；
+- `sessionId`：Agent 自己上报的会话 id，跨重启、跨窗格恢复都稳定；
+- `projectPath`：发布时窗格所属项目（canonical），只用于抽屉范围和 `open` 定位；
+- 分组键：`agent + sessionId`。没有 `pane` 维度，所以窗格号重用不会把两次会话并到一组。
 
 ### 5.2 分组展示
 
-- 抽屉列出**整个项目**的 artifacts（项目内共享），默认按 session 分组，组内按 `updatedAt` 倒序；
-- 组标题：Agent logo + `session.title`（发布时快照）或 `Agent 名 · 窗格 N` + tab 名；
-- 顶部筛选：`全部` / `当前会话`（用当前 pane 的 session key 匹配）；
-- 同一会话被恢复后，新 pane 仍归入同一组；
-- 当前没有活跃 pane 的历史会话组照常显示，标注「已结束」；
-- 分组排序：**当前会话 → 其它活跃会话 → 已结束会话 → 未关联**，兼顾全局可见性与当前上下文效率。
+- 抽屉列出**当前项目**的 artifacts（按 `projectPath` 过滤），按会话分组，组内按 `updatedAt` 倒序；
+- **组标题**：活跃窗格用窗格标题；会话已结束时优先用 Sessions 面板里记录的对话标题，取不到才回退成 `Agent 名 · 会话 id 前缀`，并标注「已结束」。
+- 顶部筛选：`全部` / `当前会话`（用当前 pane 的 `agent + sessionId` 匹配）；
+- 同一会话被 resume 后，新 pane 仍归入同一组；
+- 分组排序：**当前会话 → 其它活跃会话 → 已结束会话**。
 
 ### 5.3 何时补写
 
-CLI 发布时写入当时的会话快照。Agent 会话 id 在发布之后才上报时，该 artifact 仍归在 pane 组，不做事后迁移；这比在 UI 里猜测归属更可预测。
+不补写。发布时如果 Agent 还没上报会话 id，publish 直接失败，由 Agent 在终端展示；这样「artifact 归属」永远等于写入时的三元组，不需要事后猜测或迁移。
 
 ## 6. Control 协议
 
@@ -297,7 +290,7 @@ CLI 发布时写入当时的会话快照。Agent 会话 id 在发布之后才上
 - 链接：`TextViewLinks` 默认是 `Report`，不依赖 NSH 的 `openUrl` 路由。通过 `on_link_press` 显式接管：
   - `http` / `https` / `mailto` 走 `cx.open_url`（与终端链接一致）；
   - 以 `#` 开头的是文内锚点，交给 TextView 自己滚动，不外部打开；
-  - 本地相对路径基于 artifact 目录解析，绝对路径基于项目根校验，越界或不存在时提示而不打开。
+  - 本地链接一律相对 artifact 目录解析；越出 artifact 目录或不存在时提示而不打开。
 
 ### 7.4 HTML 渲染（内嵌 WebView）
 
@@ -345,7 +338,7 @@ fallback，不影响 Markdown 与 CLI 链路。
 
 | 模块 | 内容 |
 | --- | --- |
-| `src/artifacts/mod.rs` | 领域模型、kind/标题推断、发布、`--replace`、扫描、项目根解析、Trash |
+| `src/artifacts/mod.rs` | 领域模型、会话目录布局、kind/标题推断、发布、`--replace`、扫描、Trash |
 | `src/control/cli_artifact.rs` | `kumu artifact ...` 参数解析与输出 |
 | `src/control/protocol.rs` | `ArtifactPublished` / `ArtifactOpen`、`PaneSummary` 新字段 |
 | `src/control/server.rs` | 把 artifact 请求转发给 UI 线程 |
@@ -395,20 +388,23 @@ fallback，不影响 Markdown 与 CLI 链路。
 - id 生成格式、碰撞与排序；
 - kind 推断（大小写、`.markdown`、无扩展名、stdin 的 HTML 嗅探）；
 - 标题推断（Markdown H1 / HTML `<title>` / 文件名 / `Untitled`）；
-- 项目根解析（`.kumu`、`.git` 文件、`--project`、cwd 兜底）；
-- 发布原子性：临时目录清理、`--replace` 保留 id/createdAt、扫描忽略 `.tmp-*` / `.bak-*`；
+- 会话目录命名：非法字符、超长 id、不同 id 不合并到同一目录；
+- 三元组完整性：缺 agent / session 时拒绝发布；
+- 发布原子性：临时目录清理、`--replace` 保留 id/createdAt/归属、扫描忽略 `.tmp-*` / `.bak-*`；
+- `--replace` 不能触达其它会话的 id；
 - 目录发布：symlink 拒绝、总大小与文件数上限；
-- 扫描：忽略损坏/无元数据目录、按 `updatedAt` 排序、越界 entry 拒绝；
-- 会话 key 优先级；
+- 扫描：按 `projectPath` 过滤、忽略损坏/无元数据目录、按 `updatedAt` 排序、越界 entry 拒绝；
+- 分组键 `agent + sessionId`，不含 pane；
 - `remove` 在非 TTY 且无 `--force` 时直接失败；
 - control 请求 serde round-trip（含可选 `from` / `projectPath`）。
 
 **集成/手工**
 
 - 在 Claude Code / OpenCode / Antigravity 三个 pane 里各发布 Markdown 与 HTML；
-- 在普通 shell 里手动启动的 Agent 发布，会话分组仍正确；
+- 在普通 shell 里手动启动 Agent 并发布，会话分组仍正确；
 - 同一会话连续发布、`--replace`、重启 Kumu 后分组不变；
-- 普通终端（无 `KUMU_PANE`）发布 → 显示在「未关联」；`open` 能匹配已打开项目；
+- 普通终端（无 `KUMU_PANE`）、Kumu 未运行、Agent 未上报会话 id 时 publish → 明确失败且不落盘；
+- `list` 在项目内只列当前项目，在 shell 里列出整个 store；
 - HTML 加载 CDN 资源、本地资源、点击外链、`javascript:` / 未知 scheme 被拒绝；
 - 亮/暗主题下的 Markdown 与 HTML；
 - 删除进入废纸篓；Finder 定位；复制路径。
@@ -423,17 +419,27 @@ fallback，不影响 Markdown 与 CLI 链路。
 | loopback HTTP server 暴露 artifact 内容 | 本机其他进程可访问该临时端口 | 仅绑定 `127.0.0.1`、随机端口、sheet 生命周期内存在；路径 canonicalize + 前缀校验，拒绝 `..` / symlink 逃逸 |
 | Agent 不遵循 skill，直接打印 HTML | 用户看不到产物 | skill 写清触发条件；CLI 错误信息带示例；README 提示 |
 | 远程资源被墙/加载失败 | HTML 空白 | 页面保持原样；工具栏提供「在浏览器打开」 |
-| `.kumu` 被误提交 | 仓库噪音 | 自动写 `.kumu/.gitignore` 忽略 `artifacts/` |
+| 存储从项目树搬走 | 旧 `.kumu/artifacts` 不再被读取 | 已确认不做迁移；旧目录留在磁盘，由用户自行清理 |
+| Agent 未上报会话 id | publish 失败，用户看不到产物 | skill 明确要求“失败就在终端展示”，不要重试或伪造目录 |
 | 大文件/符号链接 | 磁盘占用、敏感文件泄漏 | 32 MB 单文件 + 64 MB 总量 + 500 文件；默认拒绝 symlink |
 
 已确认的决策：
 
 1. HTML 外链默认用系统浏览器打开，仅放行 `http/https`；Kumu 内不做第二阅读页。
 2. `--replace` 进入 P0。
-3. 抽屉默认筛选「全部」；分组排序为当前会话 → 其它活跃会话 → 已结束 → 未关联。
+3. 抽屉默认筛选「全部」；分组排序为当前会话 → 其它活跃会话 → 已结束。
 4. HTML 内嵌渲染使用 NSH web view + loopback server，而不是手写 WKWebView 封装。
+5. artifact 归属只由 `(agent, sessionId)` 决定，存储在 `~/.kumu/artifacts`；项目只作为属性记录，不作为目录父级。
 
 ## 12. 评审修订记录
+
+第二轮修订（issue #60）：
+
+- 存储从 `<project>/.kumu/artifacts` 搬到 `~/.kumu/artifacts/<agent>/<session>/`，不再向项目树写任何文件，也不再生成 `.kumu/.gitignore`；
+- artifact 与 Agent 会话绑定：`(agent, sessionId)` 是分组键，`pane` 维度删除；
+- `projectPath` 降级为属性，仅用于抽屉过滤与 `open` 定位；
+- publish 必须在 Kumu Agent 窗格内，缺少 agent / session 时失败；`--project` / `--agent` / `--session` 与「未关联」分组一并删除；
+- 不做旧布局迁移；v1 元数据不再读取。
 
 针对首轮评审已修正：
 

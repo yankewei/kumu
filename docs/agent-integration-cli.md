@@ -131,7 +131,7 @@ JSON 输出（`kumu integration status --json`）：
 
 > 说明：
 > - 列名使用 `NOTIFY`（而非 `HOOKS`），涵盖外部 Hooks（`claude`/`codex`/`cursor`/`grok`/`agy`）和原生扩展（`opencode`/`pi`/`omp`）；
-> - `pi` / `omp` 目前仅在 `pi.js` 中通过 CLI 封装注册了 `kumu_artifact_publish` 和 `kumu_artifact_list`（无 `pane_*`，非标准 MCP），因此状态如实展示为 `ext(partial)` / `"extension_partial"`；
+> - `pi` / `omp` 目前仅在 `pi.js` 中通过 CLI 封装注册了 `kumu_artifact_publish` 和 `kumu_artifact_list`（无 `pane_*`，非标准 MCP），因此状态如实展示为 `ext(partial)` / `"extension_partial"`；扩展同时会在 `session_start` 上报 `sessionManager.getSessionId()`，artifact 归属依赖它；
 > - 某一项配置损坏时，该格输出 `error: <原因>`，**不拖垮整张 `status` 表**。
 
 ---

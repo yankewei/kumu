@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -11,13 +11,13 @@ use super::{
     group_artifacts, register_mount, view,
 };
 use crate::agent::AgentState;
-use crate::artifacts::{Artifact, ArtifactKind, ArtifactMeta, SessionInfo};
+use crate::artifacts::{Artifact, ArtifactKind, ArtifactMeta, META_VERSION, session_key};
 use crate::plugins::PaneTarget;
 
-fn artifact(id: &str, session: SessionInfo, updated_at: &str, title: &str) -> Artifact {
+fn artifact(id: &str, agent: &str, session_id: &str, updated_at: &str, title: &str) -> Artifact {
     Artifact {
         meta: ArtifactMeta {
-            version: 1,
+            version: META_VERSION,
             id: id.into(),
             title: title.into(),
             kind: ArtifactKind::Markdown,
@@ -26,9 +26,14 @@ fn artifact(id: &str, session: SessionInfo, updated_at: &str, title: &str) -> Ar
             updated_at: updated_at.into(),
             source: None,
             tags: Vec::new(),
-            session,
+            agent: agent.into(),
+            session_id: session_id.into(),
+            project_path: "/repo".into(),
         },
-        dir: PathBuf::from("/tmp").join(id),
+        dir: PathBuf::from("/tmp/store")
+            .join(agent)
+            .join(session_id)
+            .join(id),
     }
 }
 
@@ -45,71 +50,73 @@ fn pane(id: u64, session: &str, title: &str, focused: bool) -> PaneTarget {
     }
 }
 
-fn session(id: &str, title: &str) -> SessionInfo {
-    SessionInfo::new(
-        Some(7),
-        Some("claude".into()),
-        Some(id.into()),
-        Some(title.into()),
-        Some("主工作区".into()),
-        None,
-    )
+fn shell_pane(id: u64, focused: bool) -> PaneTarget {
+    PaneTarget {
+        pane: id,
+        ordinal: id as usize,
+        tab_name: "主工作区".into(),
+        title: "终端".into(),
+        agent: None,
+        agent_session_id: None,
+        state: None,
+        focused,
+    }
+}
+
+fn live_keys(panes: &[PaneTarget]) -> HashSet<String> {
+    panes
+        .iter()
+        .filter_map(|pane| {
+            let agent = pane.agent.as_deref()?;
+            let session = pane.agent_session_id.as_deref()?;
+            Some(session_key(agent, session))
+        })
+        .collect()
 }
 
 #[test]
-fn groups_order_current_then_live_then_ended_then_unattached() {
+fn groups_order_current_then_live_then_ended() {
     let artifacts = vec![
-        artifact(
-            "a",
-            session("ended", "已结束"),
-            "2026-01-01T00:00:00Z",
-            "ended",
-        ),
-        artifact(
-            "b",
-            SessionInfo::unattached(),
-            "2026-01-02T00:00:00Z",
-            "unattached",
-        ),
-        artifact(
-            "c",
-            session("current", "当前"),
-            "2025-12-31T00:00:00Z",
-            "current",
-        ),
-        artifact(
-            "d",
-            session("other", "其它"),
-            "2026-01-03T00:00:00Z",
-            "other",
-        ),
+        artifact("a", "claude", "ended", "2026-01-01T00:00:00Z", "ended"),
+        artifact("c", "claude", "current", "2025-12-31T00:00:00Z", "current"),
+        artifact("d", "claude", "other", "2026-01-03T00:00:00Z", "other"),
     ];
     let panes = vec![
         pane(7, "current", "当前", true),
         pane(8, "other", "其它", false),
     ];
-    let live: HashSet<String> = panes
-        .iter()
-        .map(|pane| {
-            crate::artifacts::session_key(
-                Some(pane.pane),
-                pane.agent.as_deref(),
-                pane.agent_session_id.as_deref(),
-            )
-        })
-        .collect();
+    let live = live_keys(&panes);
+    let current = session_key("claude", "current");
     let groups = group_artifacts(
         &artifacts,
         &panes,
-        Some("agent-session:current"),
+        Some(&current),
         &live,
+        &HashMap::new(),
         ArtifactFilter::All,
         "",
     );
     let titles: Vec<_> = groups.iter().map(|group| group.title.as_str()).collect();
-    assert_eq!(titles, ["当前", "其它", "已结束", "未关联"]);
+    assert_eq!(titles, ["当前", "其它", "Claude Code · ended"]);
     assert!(groups[0].current);
     assert!(groups[2].ended);
+
+    // A recorded conversation title wins over the agent-name fallback.
+    let mut titles = HashMap::new();
+    titles.insert(
+        ("claude".to_string(), "ended".to_string()),
+        "历史方案".to_string(),
+    );
+    let groups = group_artifacts(
+        &artifacts,
+        &panes,
+        Some(&current),
+        &live,
+        &titles,
+        ArtifactFilter::All,
+        "",
+    );
+    assert_eq!(groups[2].title, "历史方案");
 }
 
 #[test]
@@ -117,24 +124,22 @@ fn current_session_filter_and_search_narrow_the_list() {
     let artifacts = vec![
         artifact(
             "a",
-            session("current", "当前"),
+            "claude",
+            "current",
             "2026-01-01T00:00:00Z",
             "登录页方案",
         ),
-        artifact(
-            "b",
-            session("other", "其它"),
-            "2026-01-02T00:00:00Z",
-            "支付流程",
-        ),
+        artifact("b", "codex", "other", "2026-01-02T00:00:00Z", "支付流程"),
     ];
     let panes = vec![pane(7, "current", "当前", true)];
-    let live: HashSet<String> = ["agent-session:current".to_string()].into_iter().collect();
+    let live = live_keys(&panes);
+    let current = session_key("claude", "current");
     let groups = group_artifacts(
         &artifacts,
         &panes,
-        Some("agent-session:current"),
+        Some(&current),
         &live,
+        &HashMap::new(),
         ArtifactFilter::CurrentSession,
         "",
     );
@@ -147,6 +152,20 @@ fn current_session_filter_and_search_narrow_the_list() {
         &[],
         None,
         &live,
+        &HashMap::new(),
+        ArtifactFilter::CurrentSession,
+        "",
+    );
+    assert!(groups.is_empty());
+
+    // A focused shell pane must not borrow the unfocused agent pane's session.
+    let shell_focused = vec![shell_pane(9, true), pane(7, "current", "当前", false)];
+    let groups = group_artifacts(
+        &artifacts,
+        &shell_focused,
+        None,
+        &live_keys(&shell_focused),
+        &HashMap::new(),
         ArtifactFilter::CurrentSession,
         "",
     );
@@ -155,13 +174,14 @@ fn current_session_filter_and_search_narrow_the_list() {
     let groups = group_artifacts(
         &artifacts,
         &panes,
-        Some("agent-session:current"),
+        Some(&current),
         &live,
+        &HashMap::new(),
         ArtifactFilter::All,
         "支付",
     );
     assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].title, "其它");
+    assert_eq!(groups[0].rows[0].title, "支付流程");
 }
 
 fn drawer_snapshot(rows: usize) -> ArtifactsSnapshot {
@@ -182,8 +202,8 @@ fn drawer_snapshot(rows: usize) -> ArtifactsSnapshot {
                 updated_at: "2026-11-28T07:30:12Z".into(),
                 updated: "刚刚".into(),
                 size: "1.2 KB".into(),
-                entry: PathBuf::from("/tmp/project/.kumu/artifacts/a/index.md"),
-                dir: PathBuf::from("/tmp/project/.kumu/artifacts/a"),
+                entry: PathBuf::from("/tmp/store/claude/sess/index.md"),
+                dir: PathBuf::from("/tmp/store/claude/sess"),
             }
         })
         .collect();
@@ -194,9 +214,9 @@ fn drawer_snapshot(rows: usize) -> ArtifactsSnapshot {
         filter: ArtifactFilter::All,
         total: rows.len(),
         groups: vec![ArtifactGroup {
-            key: "agent-session:current".into(),
+            key: session_key("claude", "sess"),
             title: "登录页重构".into(),
-            meta: "Claude Code · 主工作区 · 窗格 7".into(),
+            meta: "Claude Code".into(),
             current: true,
             ended: false,
             rank: 0,

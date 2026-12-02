@@ -16,7 +16,7 @@ use gpui::{
 };
 use nsh_platform_gpui::{AppOptions, AppView, Root};
 
-use super::{CloseFn, entry_size, format_size, open_external, project_relative, relative_time};
+use super::{CloseFn, artifact_relative, entry_size, format_size, open_external, relative_time};
 use crate::artifacts::{Artifact, ArtifactKind, ArtifactServer};
 use crate::nsh_ui::mount::MountRegistry;
 use crate::nsh_ui::theme::{appearance, nsh_theme};
@@ -91,7 +91,6 @@ fn take_mount(id: u64) -> Option<SheetMount> {
 pub(super) struct ArtifactSheet {
     mount_id: Option<u64>,
     artifact: Artifact,
-    project_root: PathBuf,
     inline: bool,
     body: Option<String>,
     error: Option<String>,
@@ -118,12 +117,7 @@ impl Drop for ArtifactSheet {
 }
 
 impl ArtifactSheet {
-    pub(super) fn new(
-        artifact: Artifact,
-        project_root: PathBuf,
-        on_close: Rc<CloseFn>,
-        _cx: &mut Context<Self>,
-    ) -> Self {
+    pub(super) fn new(artifact: Artifact, on_close: Rc<CloseFn>, _cx: &mut Context<Self>) -> Self {
         let (body, mut error) = read_body(&artifact);
         let server = if artifact.meta.kind == ArtifactKind::Html && error.is_none() {
             match ArtifactServer::start(&artifact.dir, &artifact.entry_path()) {
@@ -140,7 +134,6 @@ impl ArtifactSheet {
         Self {
             mount_id: None,
             artifact,
-            project_root,
             inline: false,
             body,
             error,
@@ -170,14 +163,16 @@ impl ArtifactSheet {
         let artifact = Artifact {
             dir: PathBuf::new(),
             meta: crate::artifacts::ArtifactMeta {
-                version: 1,
+                version: crate::artifacts::META_VERSION,
                 id: "onboarding-sample".into(),
                 title,
                 kind: ArtifactKind::Markdown,
                 entry: "guide.md".into(),
                 created_at: String::new(),
                 updated_at: String::new(),
-                session: crate::artifacts::SessionInfo::default(),
+                agent: String::new(),
+                session_id: String::new(),
+                project_path: String::new(),
                 source: Some("Kumu 内置示例".into()),
                 tags: Vec::new(),
             },
@@ -186,7 +181,6 @@ impl ArtifactSheet {
         Self {
             mount_id: None,
             artifact,
-            project_root: PathBuf::new(),
             inline: true,
             body: Some(body),
             error: None,
@@ -300,7 +294,9 @@ impl ArtifactSheet {
 
     fn reload(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.notice = None;
-        let Some(fresh) = crate::artifacts::find(&self.project_root, self.artifact.id()) else {
+        let Some(fresh) =
+            crate::artifacts::find(&crate::artifacts::store_root(), self.artifact.id())
+        else {
             self.body = None;
             self.server = None;
             self.error = Some(format!("artifact {} 已不存在", self.artifact.id()));
@@ -416,28 +412,19 @@ impl ArtifactSheet {
 
     fn snapshot(&self) -> SheetSnapshot {
         let artifact = &self.artifact;
-        let session = artifact
-            .meta
-            .session
-            .title
-            .as_deref()
-            .filter(|title| !title.trim().is_empty())
-            .map(|title| format!("{title} · "))
-            .unwrap_or_default();
-        let agent = artifact
-            .meta
-            .session
-            .agent
-            .as_deref()
-            .map(|agent| {
-                crate::agent::AGENTS
+        let agent = {
+            let id = artifact.meta.agent.as_str();
+            if id.is_empty() {
+                String::new()
+            } else {
+                let name = crate::agent::AGENTS
                     .iter()
-                    .find(|candidate| candidate.id.eq_ignore_ascii_case(agent))
+                    .find(|candidate| candidate.id.eq_ignore_ascii_case(id))
                     .map(|candidate| candidate.name.to_string())
-                    .unwrap_or_else(|| agent.to_string())
-            })
-            .map(|agent| format!("{agent} · "))
-            .unwrap_or_default();
+                    .unwrap_or_else(|| id.to_string());
+                format!("{name} · ")
+            }
+        };
         let webview_url = self.server.as_ref().map(|server| {
             let url = server.entry_url();
             if self.reload_generation == 0 {
@@ -459,9 +446,8 @@ impl ArtifactSheet {
             title: artifact.meta.title.clone(),
             kind: artifact.meta.kind,
             meta: format!(
-                "{}{}{} · {}",
+                "{}{} · {}",
                 agent,
-                session,
                 artifact.meta.kind.as_str(),
                 relative_time(&artifact.meta.updated_at)
             ),
@@ -503,11 +489,11 @@ impl ArtifactSheet {
         } else {
             self.artifact.dir.join(target)
         };
-        if let Some(resolved) = project_relative(&self.project_root, &candidate) {
+        if let Some(resolved) = artifact_relative(&self.artifact.dir, &candidate) {
             self.notice = None;
             open_external(&resolved);
         } else {
-            self.notice = Some(format!("无法打开本地链接（不存在或超出项目范围）：{clean}"));
+            self.notice = Some(format!("无法打开本地链接（不存在或超出产物目录）：{clean}"));
         }
         self.push_snapshot();
         cx.notify();

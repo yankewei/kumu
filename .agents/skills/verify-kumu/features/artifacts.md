@@ -1,36 +1,42 @@
 # Artifacts publishing & management
 
-Artifacts lets an agent or user publish Markdown, HTML, or text documents into `<project>/.kumu/artifacts/<id>/`, list and inspect them, replace them in place, notify a running Kumu instance to refresh its Artifacts drawer, and remove them.
+Artifacts publishes Markdown, HTML, or text documents into the user-level store `$HOME/.kumu/artifacts/<agent>/<session>/<id>/`, binds each document to the agent conversation that published it, and lets the running Kumu window browse it in the Artifacts drawer.
 
 ## Sub-features
 
-- `artifact-publish` copies a source document into `<project>/.kumu/artifacts/<id>/` with metadata and notifies the running Kumu instance.
-- `artifact-list` lists published artifacts for a project in JSON or human-readable form.
+- `artifact-publish` copies a source document into `<store>/<agent>/<session>/<id>/` with metadata and notifies the running Kumu instance.
+- `artifact-list` lists published artifacts, scoped to the calling pane's project (or the whole store outside a pane).
 - `artifact-path` resolves the stored on-disk entry path for an artifact ID.
-- `artifact-replace` updates an existing artifact in place while preserving its ID.
-- `artifact-remove` deletes an artifact when `--force` is passed non-interactively.
+- `artifact-replace` updates an artifact in place inside its own session, preserving ID and origin.
+- `artifact-remove` moves an artifact to the Trash and prunes empty session folders.
 
 ## How to get to it (user POV)
 
-- Run `kumu artifact publish|list|path|open|remove ...` in a terminal or via the built-in MCP server.
-- Open the right-hand **Artifacts** drawer in the Kumu window to browse and read published documents.
+- An agent running in a Kumu pane calls `kumu artifact publish ...` (the pane supplies agent, session, and project).
+- Run `kumu artifact list|path|open|remove ...` in a terminal.
+- Open the right-hand **Artifacts** drawer in the Kumu window to browse documents by conversation.
 
 ## Driving it with kumu-verify.sh
 
 Preconditions:
 
 - `kumu-verify.sh doctor` succeeds.
-- `$KUMU_VERIFY_PROJECT` is a disposable git repository created by `launch`.
+- An agent pane in the isolated instance reports `agentSessionId` (poll `kumu-verify.sh cli panes --json`). A fresh isolated `HOME` has no agent login, so this usually needs `cli integration install <agent>` plus a signed-in agent CLI; if it never reports a session id, report the unmet precondition.
 
-- **Create sample document.** Write a Markdown file: `printf '# Verify Plan\n\nInitial body.\n' > "$KUMU_VERIFY_ROOT/plan.md"`.
-- **Publish artifact.** Run `.agents/skills/verify-kumu/scripts/kumu-verify.sh cli artifact publish "$KUMU_VERIFY_ROOT/plan.md" --title "Verify Plan" --project "$KUMU_VERIFY_PROJECT" --json | tee "$KUMU_VERIFY_EVIDENCE/artifacts/publish.json"`. Exit code `0`; stdout JSON includes `id`, `title: "Verify Plan"`, and `kind: "markdown"`.
-- **Confirm via list (second view).** Run `.agents/skills/verify-kumu/scripts/kumu-verify.sh cli artifact list --project "$KUMU_VERIFY_PROJECT" --json | tee "$KUMU_VERIFY_EVIDENCE/artifacts/list.json"`. Exit code `0`; the returned array contains the published `id` and title `"Verify Plan"`.
-- **Confirm on-disk side effect.** Extract `ID` from `publish.json`, run `.agents/skills/verify-kumu/scripts/kumu-verify.sh cli artifact path "$ID" --project "$KUMU_VERIFY_PROJECT"`, and verify the returned file exists and contains `Initial body.`.
-- **Replace in place.** Update `$KUMU_VERIFY_ROOT/plan.md` with `Updated body.` and run `.agents/skills/verify-kumu/scripts/kumu-verify.sh cli artifact publish "$KUMU_VERIFY_ROOT/plan.md" --title "Verify Plan v2" --replace "$ID" --project "$KUMU_VERIFY_PROJECT" --json | tee "$KUMU_VERIFY_EVIDENCE/artifacts/replace.json"`. Confirm `id` is unchanged and on-disk content contains `Updated body.`.
-- **Remove artifact.** Run `.agents/skills/verify-kumu/scripts/kumu-verify.sh cli artifact remove "$ID" --project "$KUMU_VERIFY_PROJECT" --force` and confirm `kumu-verify.sh cli artifact list --project "$KUMU_VERIFY_PROJECT" --json` no longer lists `$ID`.
+- **Prove the guard rail.** Publish with a shell pane id:
+  `env -u KUMU_APP_PID HOME="$KUMU_VERIFY_HOME" KUMU_CONTROL_SOCKET="$KUMU_VERIFY_SOCKET" KUMU_PANE=<shell-pane> "$KUMU_VERIFY_BIN" artifact publish "$FILE" --title "Verify"`.
+  Exit code `1`, stderr contains `plain shell has no session`, and `$KUMU_VERIFY_HOME/.kumu/artifacts` does not appear.
+- **Publish.** With an agent pane that reports a session, run the same command with `KUMU_PANE=<agent-pane>` (the CLI does not need to be a child of that pane; it only reads the pane summary). Exit code `0`; JSON includes `agent`, `sessionId`, `projectPath`, and a `dir` under `$KUMU_VERIFY_HOME/.kumu/artifacts/<agent>/<session>/<id>`.
+- **Confirm via list (second view).** `kumu-verify.sh cli artifact list --json` from a shell is not scoped to a project, so pass the agent pane id the same way and expect the published `id` and title.
+- **Confirm on-disk side effect.** `kumu-verify.sh cli artifact path <ID>` returns a file that exists and contains the published body; the project directory has no new files.
+- **Replace in place.** Publish again with `--replace <ID>`. The `id` and `createdAt` stay the same; the on-disk body changes. Replacing an id owned by another session fails with `belongs to another agent session`.
+- **Remove.** `kumu-verify.sh cli artifact remove <ID> --force` reports a Trash path, a follow-up list no longer contains the id, and the agent/session folders disappear when empty.
 
 ## Gotchas
 
-- `artifact remove` requires `--force` when stdin is not a TTY; omitting it fails with a non-zero exit code.
-- Always pass `--project "$KUMU_VERIFY_PROJECT"` when invoking from outside a Kumu pane so artifacts are written to the disposable repo, never the real Kumu source checkout.
-- Passing `--open` opens the reading sheet in the running Kumu window; pair it with `screencapture -x` if verifying visual rendering.
+- There is no `--project`, `--agent`, or `--session`: identity comes from the Kumu pane named by `KUMU_PANE`, so the CLI and the target instance must agree on `KUMU_CONTROL_SOCKET`.
+- Never reuse the outer session's `KUMU_PANE` value; it names a pane in the user's live instance, not the isolated one.
+- Publishing writes nothing into the project directory; checking for `.kumu/artifacts` inside the project is a regression, not proof.
+- `artifact remove` requires `--force` when stdin is not a TTY.
+- `--replace` only reaches artifacts of the same `(agent, sessionId)`; cross-session ids are rejected.
+- `--open` opens the reading sheet in the running Kumu window; pair it with `screencapture -x` if verifying visual rendering.

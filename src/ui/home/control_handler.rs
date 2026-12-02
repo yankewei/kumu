@@ -316,13 +316,7 @@ impl KumuApp {
                 format!("project {project_path} is not open in Kumu"),
             )
         })?;
-        let path = self
-            .workspace
-            .read(cx)
-            .project(project)
-            .map(|project| project.path.clone())
-            .unwrap_or_else(|| project_path.to_string());
-        if crate::artifacts::find(std::path::Path::new(&path), artifact_id).is_none() {
+        if crate::artifacts::find(&crate::artifacts::store_root(), artifact_id).is_none() {
             return Err(ControlError::new(
                 "artifactGone",
                 format!("artifact {artifact_id} does not exist"),
@@ -370,18 +364,8 @@ impl KumuApp {
         if self.selected != Some(project) {
             self.select_project(project, cx);
         }
-        let Some(project_path) = self
-            .workspace
-            .read(cx)
-            .project(project)
-            .map(|project| std::path::PathBuf::from(&project.path))
+        let Some(artifact) = crate::artifacts::find(&crate::artifacts::store_root(), artifact_id)
         else {
-            return Err(ControlError::new(
-                "projectNotOpen",
-                format!("project {project_path} is not open in Kumu"),
-            ));
-        };
-        let Some(artifact) = crate::artifacts::find(&project_path, artifact_id) else {
             return Err(ControlError::new(
                 "artifactGone",
                 format!("artifact {artifact_id} does not exist"),
@@ -397,11 +381,7 @@ impl KumuApp {
                 });
             });
         self.active_sheet = Some(crate::plugins::artifacts::reading_sheet(
-            project_path,
-            artifact,
-            on_close,
-            window,
-            cx,
+            artifact, on_close, window, cx,
         ));
         self.artifact_unread.remove(&project);
         window.activate_window();
