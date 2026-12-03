@@ -224,4 +224,30 @@ mod tests {
         assert!(diagram.width > 0.0);
         assert!(diagram.height > 0.0);
     }
+
+    #[test]
+    fn a_flowchart_labels_rasterize_in_the_theme_text_color() {
+        let kumu = KumuTheme::load_bundled();
+        let theme = ThemeSpec::from_theme(&kumu);
+        let diagram = render_svg("flowchart TD\n  A[开始] --> B[结束]", &theme).expect("svg");
+        let raster = nsh_core::svg::rasterize(diagram.svg.as_bytes(), 800).expect("raster");
+        let text = kumu.colors.foreground.to_rgb();
+        let near = |channel: u8, expected: f32| (channel as f32 - expected * 255.0).abs() <= 16.0;
+        let text_pixels = raster
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| {
+                pixel[3] >= 250
+                    && near(pixel[0], text.r)
+                    && near(pixel[1], text.g)
+                    && near(pixel[2], text.b)
+            })
+            .count();
+        assert!(
+            text_pixels > 50,
+            "the labels must rasterize, text-colored pixels: {text_pixels}"
+        );
+    }
 }

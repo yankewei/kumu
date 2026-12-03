@@ -1104,6 +1104,25 @@ mod tests {
         });
         app.wait_for("id:mermaid-diagram")
             .expect("shows the diagram image");
+        // `svg()` replays paths and drops `<text>`; the image path rasterizes
+        // the whole document, so the labels survive. Keep the diagram on it.
+        let nodes = app.screen().layout_nodes();
+        let container = nodes
+            .iter()
+            .find(|node| node.test_id.as_deref() == Some("mermaid-diagram"))
+            .expect("the diagram container");
+        let image = nodes.iter().any(|node| {
+            node.kind == nsh_core::ViewKind::Image
+                && std::iter::successors(Some(node.parent), |id| {
+                    nodes
+                        .iter()
+                        .find(|parent| parent.id == *id)
+                        .map(|parent| parent.parent)
+                })
+                .take_while(|id| *id != nsh_core::ROOT_ID)
+                .any(|id| id == container.id)
+        });
+        assert!(image, "the diagram must render through the image path");
     }
 
     #[test]
