@@ -113,9 +113,6 @@ fn run_install(target: Option<&str>) -> i32 {
             failed = true;
         }
     }
-    // Installing also clears an old MCP registration; once none is left the
-    // wrapper older versions used has nothing to serve.
-    crate::agent::integration::remove_mcp_wrapper_if_unused();
     if failed { 1 } else { 0 }
 }
 
@@ -152,9 +149,6 @@ fn run_uninstall(target: Option<&str>) -> i32 {
             failed = true;
         }
     }
-    // The wrapper older versions registered has nothing left to serve once the
-    // last registration is gone.
-    crate::agent::integration::remove_mcp_wrapper_if_unused();
     if failed { 1 } else { 0 }
 }
 
@@ -178,7 +172,6 @@ fn run_status(json_out: bool) -> i32 {
                         .permissions
                         .as_ref()
                         .map_or(Value::Null, |result| Value::String(format_status_json(result))),
-                    "legacyMcp": detail.legacy_mcp,
                     "skills": format_status_json(&detail.skills),
                 })
             })
@@ -203,13 +196,6 @@ fn run_status(json_out: bool) -> i32 {
             format_status_text(&detail.skills),
         );
     }
-    for (id, _, detail) in &rows {
-        if detail.legacy_mcp {
-            println!(
-                "note: {id} still lists Kumu's retired MCP server; run `kumu integration install {id}` or `kumu integration uninstall {id}` to remove it"
-            );
-        }
-    }
     0
 }
 
@@ -218,9 +204,6 @@ fn format_outcome(outcome: &ComponentOutcome) -> String {
     parts.push(format_component("notify", &outcome.notify));
     if let Some(permissions) = &outcome.permissions {
         parts.push(format_component("permissions", permissions));
-    }
-    if let Some(mcp) = &outcome.legacy_mcp {
-        parts.push(format_component("mcp cleanup", mcp));
     }
     parts.push(format_component("skills", &outcome.skills));
     parts.join(", ")
@@ -293,12 +276,11 @@ mod tests {
             notify: Ok(()),
             permissions: None,
             skills: Err("conflict".into()),
-            legacy_mcp: Some(Ok(())),
         };
         assert!(!outcome.is_ok());
         assert_eq!(
             format_outcome(&outcome),
-            "notify ok, mcp cleanup ok, skills failed: conflict"
+            "notify ok, skills failed: conflict"
         );
     }
 
@@ -308,7 +290,6 @@ mod tests {
             notify: Ok(Status::Missing),
             permissions: None,
             skills: Ok(Status::Missing),
-            legacy_mcp: false,
         };
         assert!(!empty.has_any_registration());
 
@@ -316,23 +297,13 @@ mod tests {
             notify: Ok(Status::Missing),
             permissions: None,
             skills: Ok(Status::Registered),
-            legacy_mcp: false,
         };
         assert!(skills_only.has_any_registration());
-
-        let leftover_mcp = IntegrationDetail {
-            notify: Ok(Status::Missing),
-            permissions: None,
-            skills: Ok(Status::Missing),
-            legacy_mcp: true,
-        };
-        assert!(leftover_mcp.has_any_registration());
 
         let broken_notify = IntegrationDetail {
             notify: Err("invalid json".into()),
             permissions: None,
             skills: Ok(Status::Missing),
-            legacy_mcp: false,
         };
         assert!(broken_notify.has_any_registration());
     }

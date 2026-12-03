@@ -125,13 +125,13 @@ Codex / OpenCode / Cursor / Grok 没有稳定的命令级白名单，安装器�
 - `Detail { notify, mcp, skills }` → `Detail { notify, permissions, skills }`；`ComponentOutcome` 同步。
 - 删除 `McpState` 枚举；`integration status` 表格列改为 `NOTIFY / PERMISSIONS / SKILLS`；`--json` 字段 `mcp` → `permissions`（破坏性变更，一并改 `cli_integration.rs` 的测试断言）。
 - `kumu integration install` 新增 `permissions` 组件；`uninstall` 负责撤掉白名单条目。
-- `kumu mcp install|uninstall|status` 保留一个版本的弃用提示（指向 `integration`），`kumu mcp serve` 保留空壳：只回 `initialize` + 空 `tools/list`，防止旧配置报「unknown subcommand」。
+- `kumu mcp install|uninstall|status` 与 `serve` 退役壳随后续版本一并删除（见 §13 末尾）；`kumu mcp` 现在只返回一行退役提示，并由 `control/cli.rs` 直接拦截，避免旧配置落到 GUI 分派。
 
 ## 6. 旧注册的清理与自愈
 
 存量用户配置里已有 `mcpServers.kumu` / `[mcp_servers.kumu]` / `mcp.kumu`，指向 `~/.kumu/bin/kumu-mcp`。删掉 server 后这些条目会让每个 Agent 会话启动报错。
 
-- 升级后首次启动：扫描 6 个已知配置位置，**仅当**条目命令路径位于 `~/.kumu/bin/` 或解析到 Kumu 本身时，删除该条目并删除 wrapper。手工改过的条目不动。
+- （已随 MCP 代码删除）升级后首次启动曾扫描 6 个已知配置位置并删除 Kumu 自己的条目；现在不再自动清理。
 - 同时保留 `unregister` 逻辑一个版本（`integration/mcp.rs` 改名 `mcp_cleanup.rs`），确保 `integration uninstall` 仍能清干净。
 - 写入必须沿用现有非破坏范式：保留 symlink、保留未知键、失败只打日志不阻断启动。
 
@@ -213,7 +213,9 @@ Codex / OpenCode / Cursor / Grok 没有稳定的命令级白名单，安装器�
 - 删除只服务旧服务的 `CliError::into_message`、`pane_socket_is_live`、以及全部工具级测试。
 - 重写 `config_path` 时保留原有目录约定（Cursor 仍是 `~/.cursor`，Codex 仍读 `CODEX_HOME`）。
 
-净变化：约 −1600 行，MCP 只剩下一个「不会报错、但也没有工具」的应答壳，后续版本可直接删除。
+2026-12 后续：MCP 的全部遗留代码已删除——`src/control/mcp.rs`、`src/agent/integration/mcp.rs`、`legacy_mcp` 字段、启动清理与 onboarding 的「旧 MCP 待清理」行都不再存在。`kumu mcp` 只保留一条退役提示并退出，不再实现 JSON-RPC。
+
+净变化：约 −1600 行；本阶段结束时还留一个「不会报错、但也没有工具」的应答壳，已在后续版本删除。
 
 ## 14. 隔离实例验证记录
 

@@ -35,7 +35,15 @@ pub(super) fn dispatch_cli(first: &str, rest: &[String]) -> Option<i32> {
         "pane" => Some(pane_cli(rest)),
         "artifact" => Some(super::cli_artifact::artifact_cli(rest)),
         "integration" => Some(super::cli_integration::integration_cli(rest)),
-        "mcp" => Some(super::mcp::mcp_cli(rest)),
+        // Old agent configs still call `kumu mcp serve`. Answer here instead
+        // of falling through to the GUI, which would open a window during an
+        // agent session.
+        "mcp" => {
+            eprintln!(
+                "kumu: MCP support was removed; run `kumu integration install` to set up the kumu CLI and skills"
+            );
+            Some(2)
+        }
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Some(0)
@@ -60,7 +68,6 @@ usage:
   kumu pane close <TARGET> [--self] [--json]
   kumu artifact <publish|list|path|open|remove> ...   (see kumu artifact --help)
   kumu integration <install|uninstall|status> ...     (see kumu integration --help)
-  kumu mcp [serve|install|uninstall|status] ...       (see kumu mcp --help)
 
 TARGET is a pane id, left/right/up/down (relative to $KUMU_PANE), or focused
 (the default). --history N reads N scrollback rows; --tail N keeps the last N

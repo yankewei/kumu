@@ -1,8 +1,8 @@
 # Agent Integration CLI：统一接入通知、MCP 与 Skills
 
-> 状态：已实现（MCP 部分已进入下线流程）
+> 状态：已实现（MCP 部分已完全下线）
 >
-> 2026-12：工具层改为 **CLI + Skills**，`kumu` 命令成为唯一入口；MCP 的注册与实现已移除，只留一个应答旧客户端的空壳。见 [agent-tools-cli-only.md](agent-tools-cli-only.md)。
+> 2026-12：工具层改为 **CLI + Skills**，`kumu` 命令成为唯一入口；MCP 的注册、实现、清理与退役壳均已删除，`kumu mcp` 只返回一行退役提示。见 [agent-tools-cli-only.md](agent-tools-cli-only.md)。
 > 本文中「MCP 优先」「MCP 配置」等描述只代表当时的设计。
 
 ## 1. 问题与目标

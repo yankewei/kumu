@@ -4,9 +4,9 @@
 
 ## 1. 目标与原则
 
-Kumu 具备多窗格终端、编码 Agent 接入（通知 / MCP / Skills）、后台提醒与 Artifacts 可视化阅读等能力。本方案在 **Kumu 桌面 App 内** 提供一个克制、可交互的 **4 步分步引导向导**，每一步都带用户完成真实操作并看到即时反馈：
+Kumu 具备多窗格终端、编码 Agent 接入（通知 / 权限 / Skills）、后台提醒与 Artifacts 可视化阅读等能力。本方案在 **Kumu 桌面 App 内** 提供一个克制、可交互的 **4 步分步引导向导**，每一步都带用户完成真实操作并看到即时反馈：
 
-1. **接入编码 Agent**：自动检测本机已安装的 CLI，一键配置通知 + MCP + Skills；
+1. **接入编码 Agent**：自动检测本机已安装的 CLI，一键配置通知 + 权限 + Skills；
 2. **开启系统通知提醒**：配置提醒开关并发送真实测试通知，触发 macOS 首次权限弹窗；
 3. **打开项目与第一个 Agent 窗格**：选择项目目录，一键在当前项目打开一个真实 Agent 窗格；
 4. **体验 Artifacts 阅读页**：零磁盘副作用，直接用内置示例 Markdown 打开 `ArtifactSheet` 阅读页。
@@ -46,13 +46,13 @@ Kumu 具备多窗格终端、编码 Agent 接入（通知 / MCP / Skills）、�
 
 居中卡片宽度 `580px`、圆角 `12px` 带阴影（`shadow_lg`），中部内容区使用 `scroll()` 独立滚动；顶部 4 步进度条（区分已完成 `✓` / 当前步 / 待完成）+ 右上角关闭按钮；底部固定操作栏（左：「跳过，不再显示」；右：「上一步」+ 主按钮「下一步 / 完成引导」，且每屏保证唯一 Primary CTA）。
 
-### 第 1 步：接入本机编码 Agent（通知 + MCP + Skills）
+### 第 1 步：接入本机编码 Agent（通知 + 权限 + Skills）
 - **后台探测**：打开引导时通过 `background_executor` 调用 `agent::installed_with_shell_env` 与 `integration::detailed_status`，实时推送 `HostEvent::AgentsProbed`。
 - **列表与状态**：
-  - 优先展示本机已安装的 Agent（带官方 Logo、名称、Notify / MCP / Skills 状态徽章）；未安装的 Agent 汇总提示不干扰主操作；
-  - 按钮下方注明副作用：「将向对应 Agent 的配置文件写入通知钩子、MCP 与 Skills 软链」。
+  - 优先展示本机已安装的 Agent（带官方 Logo、名称、Notify / 权限 / Skills 状态徽章）；未安装的 Agent 汇总提示不干扰主操作；
+  - 按钮下方注明副作用：「将向对应 Agent 的配置文件写入通知钩子、权限白名单与 Skills 软链」。
 - **核心动作**：
-  - 主按钮 **「一键接入全部已安装 Agent」**：在 `background_executor` 中逐个调用 `integration::install_detailed()`，每完成一个推送 `HostEvent::AgentInstallFinished { agent, outcome, detail }`，行内精准展示通知 / MCP / Skills 各自的成功或失败详情；执行期间置 `busy` 禁止重复点击；
+  - 主按钮 **「一键接入全部已安装 Agent」**：在 `background_executor` 中逐个调用 `integration::install_detailed()`，每完成一个推送 `HostEvent::AgentInstallFinished { agent, outcome, detail }`，行内精准展示通知 / 权限 / Skills 各自的成功或失败详情；执行期间置 `busy` 禁止重复点击；
   - 每行也支持单独点击「接入 / 修复」；
   - 接入 `codex` 后行内提示：`重启 Codex 后请在 /hooks 中审查并信任`；
   - 本机无已安装 Agent 时显示友好空态，允许直接「下一步」。

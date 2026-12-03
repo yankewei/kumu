@@ -20,7 +20,6 @@ pub mod cli_install;
 mod cli_integration;
 mod cli_pane;
 pub mod cli_shim;
-mod mcp;
 mod protocol;
 mod server;
 

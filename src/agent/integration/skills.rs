@@ -117,8 +117,6 @@ fn shared_dir_still_in_use(removing: &str, dir: &Path, home: &Path) -> bool {
         // Another agent sharing this exact skills directory still has Kumu
         // integration enabled; keep the shared symlinks until it is also removed.
         !matches!(super::notify_status(other.id), Ok(Status::Missing))
-            || (super::supports_mcp(other.id)
-                && !matches!(super::mcp_status(other.id), Ok(Status::Missing)))
     })
 }
 

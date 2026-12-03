@@ -130,7 +130,7 @@ publish 只认发起它的 Kumu 窗格（`KUMU_PANE`）：
 - skill `skills/kumu-artifacts/SKILL.md` 编译期内嵌进 Kumu，由 `kumu integration install` 托管软链到各 Agent 的 skills 目录；
 - skill 说明何时发布（方案、设计稿、架构图、报告、可交互原型）、如何选 Markdown/HTML、如何避免把大段 HTML 打到终端、`--open` 的使用时机；
 - 会话 id 来源：Claude/Codex/Cursor/Antigravity 由 hook payload 上报；Pi / Oh My Pi 由扩展在 `session_start` 调 `notifySession` 上报；Grok 只有 `Stop` / `Notification` hook，首轮结束前可能还没有会话 id。
-- 早期曾用 MCP server 包装同一套能力，现已下线（`kumu` CLI + Skills 是唯一入口）；旧注册由升级流程清理。
+- 早期曾用 MCP server 包装同一套能力，现已下线（`kumu` CLI + Skills 是唯一入口），相关代码已全部删除；旧版写在 Agent 配置里的 MCP 注册需要手动移除。
 
 ## 4. 存储格式
 

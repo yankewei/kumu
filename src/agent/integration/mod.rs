@@ -2,7 +2,6 @@
 
 mod cli;
 mod hooks;
-mod mcp;
 mod permissions;
 mod skills;
 
@@ -18,12 +17,6 @@ pub use cli::{is_hook_notification_body, run_cli};
 pub(crate) use hooks::temporary_path;
 use hooks::{
     agy_hooks_status, cursor_events, cursor_hook, hook_groups, hooks_status, update_hook_file,
-};
-// `install_mcp` and `refresh_mcp_wrapper` are retired with the server itself;
-// only the removal path is still exported, for cleanup and `kumu mcp uninstall`.
-pub use mcp::{
-    mcp_agents, mcp_status, mcp_wrapper_path, remove_mcp_wrapper_if_unused, supports_mcp,
-    uninstall_mcp,
 };
 pub use permissions::{
     install_permissions, permissions_status, permissions_supported, uninstall_permissions,
@@ -59,14 +52,10 @@ pub struct IntegrationDetail {
     pub notify: Result<Status, String>,
     pub permissions: Option<Result<Status, String>>,
     pub skills: Result<Status, String>,
-    /// A Kumu MCP server registration written by an older version that still
-    /// has to be removed. Kumu never installs one any more; this only reports
-    /// leftovers from an upgrade that has not cleaned them out yet.
-    pub legacy_mcp: bool,
 }
 
 impl IntegrationDetail {
-    /// Whether any component is present, broken, or needs cleanup.
+    /// Whether any component is present or broken.
     pub fn has_any_registration(&self) -> bool {
         let notify_present = !matches!(self.notify, Ok(Status::Missing));
         let permissions_present = matches!(
@@ -74,7 +63,7 @@ impl IntegrationDetail {
             Some(Ok(Status::Registered | Status::NeedsRepair) | Err(_))
         );
         let skills_present = !matches!(self.skills, Ok(Status::Missing));
-        notify_present || permissions_present || self.legacy_mcp || skills_present
+        notify_present || permissions_present || skills_present
     }
 }
 
@@ -83,8 +72,6 @@ pub struct ComponentOutcome {
     pub notify: Result<(), String>,
     pub permissions: Option<Result<(), String>>,
     pub skills: Result<(), String>,
-    /// Result of removing an MCP registration left by an older version.
-    pub legacy_mcp: Option<Result<(), String>>,
 }
 
 impl ComponentOutcome {
@@ -92,7 +79,6 @@ impl ComponentOutcome {
         self.notify.is_ok()
             && self.permissions.as_ref().is_none_or(Result::is_ok)
             && self.skills.is_ok()
-            && self.legacy_mcp.as_ref().is_none_or(Result::is_ok)
     }
 
     pub fn into_io_result(self) -> io::Result<()> {
@@ -105,9 +91,6 @@ impl ComponentOutcome {
         }
         if let Err(err) = self.skills {
             errors.push(format!("Skills：{err}"));
-        }
-        if let Some(Err(err)) = self.legacy_mcp {
-            errors.push(format!("旧 MCP 清理：{err}"));
         }
         if errors.is_empty() {
             Ok(())
@@ -289,21 +272,7 @@ pub fn detailed_status(agent: &str) -> IntegrationDetail {
         notify,
         permissions,
         skills,
-        legacy_mcp: legacy_mcp_present(agent),
     }
-}
-
-/// Whether an older Kumu's MCP registration is still in this agent's config.
-///
-/// Only Kumu's own entry counts: a user's hand-written server that happens to
-/// be named `kumu` is not something this version installed, so cleanup leaves
-/// it alone.
-fn legacy_mcp_present(agent: &str) -> bool {
-    supports_mcp(agent)
-        && matches!(
-            mcp_status(agent),
-            Ok(Status::Registered | Status::NeedsRepair)
-        )
 }
 
 fn aggregate_status(detail: &IntegrationDetail) -> io::Result<Status> {
@@ -324,11 +293,6 @@ fn aggregate_status(detail: &IntegrationDetail) -> io::Result<Status> {
             .copied()
             .map_err(|err| io::Error::other(err.clone()))?;
         states.push(permissions);
-    }
-    if detail.legacy_mcp {
-        // Leftovers from the retired MCP server are reported as repair work so
-        // the settings row and `kumu integration status` both show it.
-        states.push(Status::NeedsRepair);
     }
     if states.iter().all(|s| *s == Status::Missing) {
         Ok(Status::Missing)
@@ -389,8 +353,6 @@ pub fn install_detailed(agent: &str) -> ComponentOutcome {
         notify,
         permissions,
         skills,
-        // Installing also clears an MCP registration from an older version.
-        legacy_mcp: supports_mcp(agent).then(|| uninstall_mcp(agent).map_err(|e| e.to_string())),
     }
 }
 
@@ -438,10 +400,8 @@ fn write_assets(paths: &Paths, agent: &str) -> io::Result<()> {
 /// Only components that are already installed are refreshed: native extensions
 /// (OpenCode, Pi, OMP) whose link already points at Kumu, `~/.kumu/skills` when
 /// present, and Claude Code / Antigravity hooks when their hook entry is already
-/// registered and stale. Never installs missing components silently. It also
-/// removes the MCP registrations older versions wrote, which are now dead.
+/// registered and stale. Never installs missing components silently.
 pub fn refresh_installed() {
-    cleanup_legacy_mcp();
     skills::refresh_skills();
     refresh_native();
     for agent in ["claude", "agy"] {
@@ -451,29 +411,6 @@ pub fn refresh_installed() {
             eprintln!("[agent] 刷新 {agent} hooks 失败：{error}");
         }
     }
-}
-
-/// Remove the MCP registrations Kumu used to write, and the wrapper they point
-/// at, so an upgraded app does not leave every agent session failing to start a
-/// server that no longer exists.
-///
-/// Only entries whose command is Kumu's own wrapper are touched — a user's
-/// unrelated `kumu` server stays where it is. Failures are logged and retried on
-/// the next launch instead of blocking startup.
-pub fn cleanup_legacy_mcp() {
-    for agent in mcp_agents() {
-        match mcp_status(agent) {
-            Ok(Status::Registered | Status::NeedsRepair) => {
-                if let Err(error) = uninstall_mcp(agent) {
-                    eprintln!("[agent] 清理 {agent} 的旧 MCP 注册失败：{error}");
-                }
-            }
-            Ok(Status::Missing) => {}
-            Err(error) => eprintln!("[agent] 读取 {agent} 的 MCP 配置失败：{error}"),
-        }
-    }
-    // Whatever survived stays referenced, so only an unreferenced wrapper goes.
-    remove_mcp_wrapper_if_unused();
 }
 
 /// Bring Kumu's own extension files up to date at startup, for an agent whose
@@ -521,7 +458,6 @@ pub fn uninstall_detailed(agent: &str, force_shared: bool) -> ComponentOutcome {
         notify,
         permissions,
         skills,
-        legacy_mcp: supports_mcp(agent).then(|| uninstall_mcp(agent).map_err(|e| e.to_string())),
     }
 }
 
@@ -1103,7 +1039,6 @@ mod tests {
             notify: Ok(Status::Missing),
             permissions: None,
             skills: Ok(Status::Missing),
-            legacy_mcp: false,
         };
         assert_eq!(aggregate_status(&all_missing).unwrap(), Status::Missing);
 
@@ -1111,7 +1046,6 @@ mod tests {
             notify: Ok(Status::Registered),
             permissions: Some(Ok(Status::Registered)),
             skills: Ok(Status::Registered),
-            legacy_mcp: false,
         };
         assert_eq!(
             aggregate_status(&all_registered).unwrap(),
@@ -1123,24 +1057,13 @@ mod tests {
             notify: Ok(Status::Missing),
             permissions: None,
             skills: Ok(Status::Registered),
-            legacy_mcp: false,
         };
         assert_eq!(aggregate_status(&skills_only).unwrap(), Status::NeedsRepair);
-
-        // A leftover MCP registration is cleanup work, so the row is not "done".
-        let leftover = IntegrationDetail {
-            notify: Ok(Status::Registered),
-            permissions: None,
-            skills: Ok(Status::Registered),
-            legacy_mcp: true,
-        };
-        assert_eq!(aggregate_status(&leftover).unwrap(), Status::NeedsRepair);
 
         let errored = IntegrationDetail {
             notify: Ok(Status::Registered),
             permissions: Some(Err("permissions locked".into())),
             skills: Ok(Status::Registered),
-            legacy_mcp: false,
         };
         assert!(aggregate_status(&errored).is_err());
     }

@@ -176,13 +176,12 @@ impl OnboardingAgentRow {
             None | Some(Ok(Status::Registered))
         );
         let skills_ok = matches!(self.detail.skills, Ok(Status::Registered));
-        notify_ok && permissions_ok && skills_ok && !self.detail.legacy_mcp
+        notify_ok && permissions_ok && skills_ok
     }
 
     pub fn needs_repair(&self) -> bool {
         matches!(self.detail.notify, Ok(Status::NeedsRepair))
             || matches!(&self.detail.permissions, Some(Ok(Status::NeedsRepair)))
-            || self.detail.legacy_mcp
             || matches!(self.detail.skills, Ok(Status::NeedsRepair))
     }
 
@@ -232,7 +231,6 @@ impl OnboardingState {
                     permissions: crate::agent::integration::permissions_supported(agent.id)
                         .then_some(Ok(Status::Missing)),
                     skills: Ok(Status::Missing),
-                    legacy_mcp: false,
                 },
                 last_feedback: None,
             })
@@ -343,9 +341,6 @@ pub fn summarize_outcome(agent: &str, outcome: &ComponentOutcome) -> FeedbackMes
     }
     if let Some(Err(err)) = &outcome.permissions {
         parts.push(format!("权限失败({err})"));
-    }
-    if let Some(Err(err)) = &outcome.legacy_mcp {
-        parts.push(format!("旧 MCP 清理失败({err})"));
     }
     if let Err(err) = &outcome.skills {
         parts.push(format!("Skills 失败({err})"));
@@ -529,17 +524,6 @@ mod view {
                 .into_element(),
             Some(result) => component_status_text("权限", result),
         }
-    }
-
-    /// Leftover MCP registrations only ever need cleaning up, so this row is
-    /// shown only when there is something to remove.
-    fn legacy_mcp_status_text(legacy: bool) -> Option<AnyElement> {
-        legacy.then(|| {
-            text("旧 MCP 待清理")
-                .text_size(text_xs_size)
-                .text_color(move || active_theme().destructive)
-                .into_element()
-        })
     }
 
     fn status_sep() -> AnyElement {
@@ -1204,19 +1188,7 @@ mod view {
                                             .child(component_status_text(
                                                 "Skills",
                                                 &row.detail.skills,
-                                            ))
-                                            .children(
-                                                legacy_mcp_status_text(row.detail.legacy_mcp).map(
-                                                    |status| {
-                                                        view()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap_1p5()
-                                                            .child(status_sep())
-                                                            .child(status)
-                                                    },
-                                                ),
-                                            ),
+                                            )),
                                     ),
                             ),
                     )
@@ -1693,7 +1665,6 @@ mod tests {
                 notify: Ok(Status::Missing),
                 permissions: None,
                 skills: Ok(Status::Missing),
-                legacy_mcp: false,
             },
         )]);
         assert!(!state.probing);
@@ -1705,7 +1676,6 @@ mod tests {
             notify: Ok(()),
             permissions: None,
             skills: Err("occupied".into()),
-            legacy_mcp: None,
         };
         state.apply_agent_outcome(
             "codex",
@@ -1714,7 +1684,6 @@ mod tests {
                 notify: Ok(Status::Registered),
                 permissions: None,
                 skills: Err("occupied".into()),
-                legacy_mcp: false,
             },
         );
         let codex = state.agents.iter().find(|a| a.id == "codex").unwrap();
@@ -1727,7 +1696,6 @@ mod tests {
             notify: Ok(()),
             permissions: None,
             skills: Ok(()),
-            legacy_mcp: None,
         };
         state.apply_agent_outcome(
             "codex",
@@ -1736,7 +1704,6 @@ mod tests {
                 notify: Ok(Status::Registered),
                 permissions: None,
                 skills: Ok(Status::Registered),
-                legacy_mcp: false,
             },
         );
         let codex = state.agents.iter().find(|a| a.id == "codex").unwrap();
@@ -1763,7 +1730,6 @@ mod tests {
                 notify: Ok(Status::Registered),
                 permissions: None,
                 skills: Ok(Status::NeedsRepair),
-                legacy_mcp: false,
             },
         )]);
         let mut ready = initial.clone();
