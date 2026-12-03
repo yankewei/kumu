@@ -1,5 +1,5 @@
 //! Pure-Rust pane header & find-bar snapshots derived from a terminal's live
-//! [`Snapshot`], rendered by the unified Pure Rust NSH home shell (`shell_nsh.rs`).
+//! [`Snapshot`], rendered by the unified Pure Rust NSH home shell (`shell_nsh/`).
 
 use crate::agent::AgentState;
 use crate::app::layout::PaneId;

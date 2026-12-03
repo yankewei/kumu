@@ -59,7 +59,7 @@ pub fn meta_text(content: impl IntoReactive<SharedString>) -> Text {
         .text_color(move || theme().muted_foreground)
 }
 
-/// 12px primary-color medium label (`text_xs` + `font_medium`), used for row titles.
+/// 12px primary-color medium label (`text_xs` + `FontWeight::MEDIUM`), used for row titles.
 pub fn row_title(content: impl IntoReactive<SharedString>) -> Text {
     text(content)
         .text_size(text_xs_size)

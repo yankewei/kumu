@@ -9,8 +9,8 @@
 //! - Floating Pure Rust NSH `⌘F` Find Bar over each pane
 //! - Native right-hand plugin slot (`native("kumu.plugin")`)
 //!
-//! Layout topology (`LayoutStructure`) is separated from per-pane chrome
-//! (`HashMap<PaneId, PaneChromeSnapshot>`) so title, agent-status, active-border,
+//! Layout topology (`HomeShellSnapshot::center`) is separated from per-pane chrome
+//! (`HomeShellSnapshot::pane_chrome`) so title, agent-status, active-border,
 //! and `⌘F` find-bar updates never unmount or recreate live `TerminalView` nodes.
 
 mod pane_tree;

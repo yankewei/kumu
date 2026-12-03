@@ -7,7 +7,7 @@
 //!     `nsh-platform-gpui`;
 //!   - bare `gpui` (`gpui-fast`) is reserved exclusively for the macOS window &
 //!     transparent titlebar shell, native `SystemNotification`, and the
-//!     GPU-accelerated Ghostty VT `TerminalView` mounted as an NSH `NativeView`;
+//!     GPU-accelerated Ghostty VT `TerminalView` mounted as an NSH `NativeComponent`;
 //!   - colors/surfaces come from `KumuTheme` (`themes/*.json`) by semantic role
 //!     with zero `gpui-kit` dependency;
 //!   - typography stays on the two-step scale (`text_sm` 14px / `text_xs` 12px);
@@ -20,7 +20,7 @@
 //!   - `app/`     framework-agnostic `WorkspaceCore` + `layout` tree and thin GPUI adapter;
 //!   - `plugins/` Pure Rust NSH right-hand plugin panels (Git Log & Diff Review sheet);
 //!   - `git.rs`   worktree creation and commit history;
-//!   - `db.rs`    local SQLite persistence (projects and the workspace layout);
+//!   - `db/`    local SQLite persistence (projects and the workspace layout);
 //!   - `term/`    PTY + VT for shells and the agent TUIs they launch;
 //!   - `agent/`   registry and executable lookup;
 //!   - `logging.rs` stderr redirection to `~/Library/Logs/Kumu` for `.app` runs;
