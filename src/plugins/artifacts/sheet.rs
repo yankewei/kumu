@@ -537,7 +537,7 @@ mod nsh_view {
     use futures::channel::mpsc::UnboundedSender;
     use nsh_base::text_view::{CustomNode, MarkdownExtension};
     use nsh_base::{TextViewMenuItem, sheet, text_view, theme as active_theme};
-    use nsh_core::element::{ImageSrc, SignalEquals, scroll, signal_with, svg};
+    use nsh_core::element::{ImageSrc, SignalEquals, image, scroll, signal_with};
     use nsh_core::prelude::*;
 
     use super::{
@@ -881,7 +881,7 @@ mod nsh_view {
                                             .border_1()
                                             .border_color(move || active_theme().border)
                                             .child(
-                                                svg(ImageSrc::svg_markup(&diagram.svg))
+                                                image(ImageSrc::svg_markup(&diagram.svg))
                                                     .w(px(width))
                                                     .h(px(height)),
                                             )
@@ -1104,6 +1104,25 @@ mod tests {
         });
         app.wait_for("id:mermaid-diagram")
             .expect("shows the diagram image");
+        // `svg()` replays paths and drops `<text>`; the image path rasterizes
+        // the whole document, so the labels survive. Keep the diagram on it.
+        let nodes = app.screen().layout_nodes();
+        let container = nodes
+            .iter()
+            .find(|node| node.test_id.as_deref() == Some("mermaid-diagram"))
+            .expect("the diagram container");
+        let image = nodes.iter().any(|node| {
+            node.kind == nsh_core::ViewKind::Image
+                && std::iter::successors(Some(node.parent), |id| {
+                    nodes
+                        .iter()
+                        .find(|parent| parent.id == *id)
+                        .map(|parent| parent.parent)
+                })
+                .take_while(|id| *id != nsh_core::ROOT_ID)
+                .any(|id| id == container.id)
+        });
+        assert!(image, "the diagram must render through the image path");
     }
 
     #[test]
