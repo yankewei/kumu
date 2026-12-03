@@ -40,9 +40,8 @@ pub struct PaneTarget {
     pub ordinal: usize,
     /// Display name of the tab containing this pane.
     pub tab_name: String,
-    /// Primary display title: for agents, `AgentEntry::display_title()`
-    /// (session title > first prompt > OSC title > agent name); for shells, the
-    /// terminal title.
+    /// Primary display title: for agents, `AgentEntry::display_title()`;
+    /// for shells, the terminal title.
     pub title: String,
     /// The registry id when the pane runs an agent (`codex`, `claude`, etc.).
     pub agent: Option<String>,

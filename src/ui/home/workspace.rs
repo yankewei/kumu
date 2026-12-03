@@ -93,6 +93,19 @@ impl KumuApp {
                     {
                         let dir = cwd.as_deref().unwrap_or(project_info.path.as_str());
                         workspace.upsert_agent_session(*project_id, agent, session_id, dir, "");
+                        // The TUI may not report a title again until the next
+                        // prompt, so a restored pane starts from the durable
+                        // title instead of the bare agent name.
+                        if let Some(entry) = self.agent_status.get_mut(&pane) {
+                            entry.session = Some(session_id.clone());
+                            if let Some(record) = workspace.agent_session_including_dismissed(
+                                *project_id,
+                                agent,
+                                session_id,
+                            ) {
+                                entry.set_stored_title(&record.title, record.title_manual);
+                            }
+                        }
                     }
                 }
             }
