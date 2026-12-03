@@ -109,27 +109,54 @@ impl KumuApp {
             move |op, cx| {
                 if let Some(home) = mutate_sessions_home.upgrade() {
                     home.update(cx, |app, cx| {
-                        let ws = app.workspace.read(cx);
                         match op {
                             SessionMutation::SetPinned {
                                 project_id,
                                 agent,
                                 session_id,
                                 pinned,
-                            } => {
-                                ws.set_agent_session_pinned(project_id, &agent, &session_id, pinned)
-                            }
+                            } => app.workspace.read(cx).set_agent_session_pinned(
+                                project_id,
+                                &agent,
+                                &session_id,
+                                pinned,
+                            ),
                             SessionMutation::Rename {
                                 project_id,
                                 agent,
                                 session_id,
                                 title,
-                            } => ws.rename_agent_session(project_id, &agent, &session_id, &title),
+                            } => {
+                                app.workspace.read(cx).rename_agent_session(
+                                    project_id,
+                                    &agent,
+                                    &session_id,
+                                    &title,
+                                );
+                                let record =
+                                    app.workspace.read(cx).agent_session_including_dismissed(
+                                        project_id,
+                                        &agent,
+                                        &session_id,
+                                    );
+                                if let Some(record) = record {
+                                    app.apply_session_rename(
+                                        &agent,
+                                        &session_id,
+                                        &record.title,
+                                        record.title_manual,
+                                    );
+                                }
+                            }
                             SessionMutation::Delete {
                                 project_id,
                                 agent,
                                 session_id,
-                            } => ws.dismiss_agent_session(project_id, &agent, &session_id),
+                            } => app.workspace.read(cx).dismiss_agent_session(
+                                project_id,
+                                &agent,
+                                &session_id,
+                            ),
                         }
                         cx.notify();
                     });
@@ -152,8 +179,7 @@ impl KumuApp {
     }
 
     /// The panes a plugin may hand text to, in layout order. For agent panes,
-    /// uses `AgentEntry::display_title()` (session title > first prompt > OSC
-    /// title > agent name) alongside the agent id and live status.
+    /// uses `AgentEntry::display_title()` alongside the agent id and live status.
     pub(super) fn plugin_panes(&self, project: i64, cx: &App) -> Vec<PaneTarget> {
         let Some(tabs) = self.tabs_by_project.get(&project) else {
             return Vec::new();

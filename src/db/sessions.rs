@@ -1,4 +1,4 @@
-use rusqlite::{Result, params};
+use rusqlite::{OptionalExtension, Result, params};
 
 use super::Store;
 
@@ -237,6 +237,24 @@ impl Store {
              ON CONFLICT(project_id, agent, agent_session_id) DO NOTHING",
             params![project_id, agent, session_id, cwd, title, last_active_at],
         )
+    }
+
+    pub fn agent_session_including_dismissed(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+    ) -> Result<Option<AgentSessionRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, agent, agent_session_id, cwd, title,
+                    title_manual, pinned, created_at, last_active_at
+             FROM agent_sessions
+             WHERE project_id = ?1
+               AND agent = ?2
+               AND agent_session_id = ?3",
+        )?;
+        stmt.query_row(params![project_id, agent, session_id], map_row)
+            .optional()
     }
 
     /// All recorded sessions belonging to `project_id`, pinned first and then

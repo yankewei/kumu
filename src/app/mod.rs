@@ -235,6 +235,16 @@ impl Workspace {
         self.lock().project_agent_sessions(project_id)
     }
 
+    pub fn agent_session_including_dismissed(
+        &self,
+        project_id: i64,
+        agent: &str,
+        session_id: &str,
+    ) -> Option<AgentSessionRecord> {
+        self.lock()
+            .agent_session_including_dismissed(project_id, agent, session_id)
+    }
+
     pub fn recent_agent_sessions(&self, limit: usize) -> Vec<AgentSessionRecord> {
         self.lock().recent_agent_sessions(limit)
     }

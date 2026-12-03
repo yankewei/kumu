@@ -359,14 +359,7 @@ impl KumuApp {
                     return;
                 };
                 let pane = PaneId(*pane);
-                // A stale process from before the pane was repurposed must not
-                // overwrite the spec of the agent that runs in it now. Only a
-                // shell pane may switch agents: that is the user starting a
-                // different one in the same shell.
-                let previous_session = match this.launches.get(&pane) {
-                    Some(PaneLaunch::Agent { session, .. }) => session.clone(),
-                    _ => None,
-                };
+                let previous_session = this.pane_conversation(pane).map(|(_, session)| session);
                 let shell_pane = this
                     .workspace
                     .read(cx)
@@ -403,6 +396,13 @@ impl KumuApp {
                     .read(cx)
                     .pane_title(pane.0)
                     .and_then(|title| clean_osc_title(&title, agent));
+                let stored = project_info.as_ref().and_then(|(project_id, _)| {
+                    this.workspace.read(cx).agent_session_including_dismissed(
+                        *project_id,
+                        agent,
+                        session,
+                    )
+                });
                 let entry = this.agent_status.entry(pane).or_insert_with(|| {
                     let mut entry = AgentEntry::idle(agent.to_string());
                     entry.osc_title = osc_title;
@@ -421,12 +421,14 @@ impl KumuApp {
                         .reset_terminal_program_status(pane.0);
                 } else {
                     if session_changed {
-                        entry.session_title = None;
-                        entry.prompt_title = None;
+                        entry.clear_session_titles();
                     }
                     entry.agent = agent.to_string();
                 }
                 entry.session = Some(session.clone());
+                if let Some(record) = stored {
+                    entry.set_stored_title(&record.title, record.title_manual);
+                }
                 let initial_title = entry.custom_title().unwrap_or("").to_string();
                 if can_resume(agent, session)
                     && let Some((project_id, project_root)) = &project_info

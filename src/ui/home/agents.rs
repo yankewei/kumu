@@ -1,6 +1,6 @@
 //! Live agent status tracking, title resolution, and background shell-agent watcher.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,13 @@ pub(super) fn agent_display_name(id: &str) -> Option<String> {
         .map(|agent| agent.name.to_string())
 }
 
+/// A durable conversation title loaded from `agent_sessions`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoredTitle {
+    text: String,
+    manual: bool,
+}
+
 /// What the sidebar, pane header and tab strip know about a live agent.
 #[derive(Clone, Debug)]
 pub(super) struct AgentEntry {
@@ -37,6 +44,8 @@ pub(super) struct AgentEntry {
     pub(super) prompt_title: Option<String>,
     /// Cleaned OSC 0/2 window title (`snapshot.title`).
     pub(super) osc_title: Option<String>,
+    /// Durable fallback from `agent_sessions`; a manual rename outranks live reports.
+    stored_title: Option<StoredTitle>,
     /// Agent id (e.g. `"claude"`, `"opencode"`).
     pub(super) agent: String,
     /// The conversation the agent reported running here. Identity only: whether
@@ -259,6 +268,7 @@ impl AgentEntry {
             session_title: None,
             prompt_title: None,
             osc_title: None,
+            stored_title: None,
             agent,
             session: None,
             process_tracked: false,
@@ -279,8 +289,7 @@ impl AgentEntry {
     pub(super) fn switch_agent(&mut self, agent: String) {
         self.agent = agent;
         self.session = None;
-        self.session_title = None;
-        self.prompt_title = None;
+        self.clear_session_titles();
         self.osc_title = None;
         self.state = None;
         self.unseen = false;
@@ -290,18 +299,37 @@ impl AgentEntry {
         self.last_osc7501_alert = None;
     }
 
-    /// Title priority: reported session title > first prompt > OSC 0/2 title > agent name.
+    pub(super) fn clear_session_titles(&mut self) {
+        self.session_title = None;
+        self.prompt_title = None;
+        self.stored_title = None;
+    }
+
+    /// manual rename > live session title > first prompt > OSC title > durable title > agent name.
     pub(super) fn display_title(&self) -> String {
+        if let Some(title) = self.stored_title.as_ref().filter(|title| title.manual) {
+            return title.text.clone();
+        }
         self.session_title
             .as_deref()
             .or(self.prompt_title.as_deref())
             .or(self.osc_title.as_deref())
+            .or(self.stored_title.as_ref().map(|title| title.text.as_str()))
             .map(str::to_string)
             .or_else(|| agent_display_name(&self.agent))
             .unwrap_or_else(|| self.agent.clone())
     }
 
-    /// Meaningful session-specific title (excluding generic agent fallback name).
+    pub(super) fn set_stored_title(&mut self, title: &str, manual: bool) {
+        let text = title.trim();
+        self.stored_title = (!text.is_empty()).then(|| StoredTitle {
+            text: text.to_string(),
+            manual,
+        });
+    }
+
+    /// Live session-specific title (excluding the generic agent name and the
+    /// stored title, which already lives in `agent_sessions`).
     pub(super) fn custom_title(&self) -> Option<&str> {
         self.session_title
             .as_deref()
@@ -330,6 +358,23 @@ fn conversation(
         return None;
     };
     Some((agent.clone(), session.clone()))
+}
+
+fn apply_session_rename_to(
+    entries: &mut HashMap<PaneId, AgentEntry>,
+    launches: &HashMap<PaneId, PaneLaunch>,
+    agent: &str,
+    session: &str,
+    title: &str,
+    manual: bool,
+) {
+    for (pane, entry) in entries {
+        if conversation(Some(entry), launches.get(pane))
+            .is_some_and(|(a, s)| a == agent && s == session)
+        {
+            entry.set_stored_title(title, manual);
+        }
+    }
 }
 
 impl KumuApp {
@@ -660,6 +705,23 @@ impl KumuApp {
         );
     }
 
+    pub(super) fn apply_session_rename(
+        &mut self,
+        agent: &str,
+        session: &str,
+        title: &str,
+        manual: bool,
+    ) {
+        apply_session_rename_to(
+            &mut self.agent_status,
+            &self.launches,
+            agent,
+            session,
+            title,
+            manual,
+        );
+    }
+
     fn touch_persisted_session(&mut self, pane: PaneId, project: i64, cx: &Context<Self>) {
         let Some((agent, session_id)) = self.pane_conversation(pane) else {
             return;
@@ -843,14 +905,16 @@ mod formal_verify;
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentEntry, Osc7501AlertKey, accepts_status, conversation, osc7501_attention_notification,
-        osc7501_status_signal, resolve_program_status_agent, should_activate_osc7501,
-        should_alert_osc7501, should_remove_shell_entry_on_clear, should_suppress_hook_attention,
-        unseen_after_status,
+        AgentEntry, Osc7501AlertKey, accepts_status, apply_session_rename_to, conversation,
+        osc7501_attention_notification, osc7501_status_signal, resolve_program_status_agent,
+        should_activate_osc7501, should_alert_osc7501, should_remove_shell_entry_on_clear,
+        should_suppress_hook_attention, unseen_after_status,
     };
     use crate::agent::launch::PaneLaunch;
     use crate::agent::{AgentState, StatusSignal, StatusSource};
+    use crate::app::layout::PaneId;
     use crate::term::{ProgramBlockKind, ProgramState, TermNotification, TermProgramStatus};
+    use std::collections::HashMap;
 
     #[test]
     fn osc7501_filters_non_agent_commands_and_prevents_cross_agent_hijacking() {
@@ -1032,6 +1096,7 @@ mod tests {
         entry.osc_title = Some("Old task title".into());
         entry.session_title = Some("Old session".into());
         entry.prompt_title = Some("Old prompt".into());
+        entry.set_stored_title("Old durable", true);
         entry.session = Some("ses_old".into());
         entry.state = Some(AgentState::Waiting);
 
@@ -1043,9 +1108,70 @@ mod tests {
         assert_eq!(entry.osc_title, None);
         assert_eq!(entry.session_title, None);
         assert_eq!(entry.prompt_title, None);
+        assert!(entry.stored_title.is_none());
         assert_eq!(entry.state, None);
         assert_eq!(entry.session, None);
         assert!(entry.last_osc7501_key.is_none());
+    }
+
+    #[test]
+    fn a_restored_pane_uses_its_durable_conversation_title() {
+        let mut entry = AgentEntry::idle("opencode".into());
+        entry.session = Some("ses_63".into());
+        entry.set_stored_title("OC | Issue #63 implementation plan review", false);
+
+        assert_eq!(
+            entry.display_title(),
+            "OC | Issue #63 implementation plan review"
+        );
+
+        entry.session_title = Some("Live title".into());
+        assert_eq!(entry.display_title(), "Live title");
+    }
+
+    #[test]
+    fn a_user_rename_outranks_live_agent_titles() {
+        let mut entry = AgentEntry::idle("opencode".into());
+        entry.set_stored_title("手动命名", true);
+        entry.session_title = Some("Agent title".into());
+        entry.prompt_title = Some("First prompt".into());
+        entry.osc_title = Some("Window title".into());
+
+        assert_eq!(entry.display_title(), "手动命名");
+
+        entry.set_stored_title("", false);
+        assert_eq!(entry.display_title(), "Agent title");
+    }
+
+    #[test]
+    fn a_rename_changes_only_the_named_conversation_and_can_be_cleared() {
+        let mut entries = HashMap::new();
+        let mut first = AgentEntry::idle("opencode".into());
+        first.session = Some("ses_1".into());
+        first.session_title = Some("live 1".into());
+        let mut second = AgentEntry::idle("opencode".into());
+        second.session = Some("ses_2".into());
+        second.session_title = Some("live 2".into());
+        entries.insert(PaneId(1), first);
+        entries.insert(PaneId(2), second);
+
+        let mut launches = HashMap::new();
+        launches.insert(
+            PaneId(1),
+            PaneLaunch::resume_agent("opencode", "ses_1", None),
+        );
+        launches.insert(
+            PaneId(2),
+            PaneLaunch::resume_agent("opencode", "ses_2", None),
+        );
+
+        apply_session_rename_to(&mut entries, &launches, "opencode", "ses_1", "手动 1", true);
+        assert_eq!(entries[&PaneId(1)].display_title(), "手动 1");
+        assert_eq!(entries[&PaneId(2)].display_title(), "live 2");
+
+        apply_session_rename_to(&mut entries, &launches, "opencode", "ses_1", "", false);
+        assert_eq!(entries[&PaneId(1)].display_title(), "live 1");
+        assert_eq!(entries[&PaneId(2)].display_title(), "live 2");
     }
 
     /// A reported session is the pane's identity even when Kumu will not resume
