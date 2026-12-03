@@ -359,6 +359,7 @@ impl KumuApp {
                     return;
                 };
                 let pane = PaneId(*pane);
+                let previous_session = this.pane_conversation(pane).map(|(_, session)| session);
                 let shell_pane = this
                     .workspace
                     .read(cx)
@@ -408,7 +409,9 @@ impl KumuApp {
                     entry
                 });
                 let agent_changed = entry.agent != agent;
-                let session_changed = entry.session.as_deref().is_some_and(|prev| prev != session);
+                let session_changed = previous_session
+                    .as_deref()
+                    .is_some_and(|prev| prev != session);
                 if agent_changed {
                     // A different agent owns this pane now; reset status and
                     // authority state so the new agent starts clean.
@@ -418,9 +421,7 @@ impl KumuApp {
                         .reset_terminal_program_status(pane.0);
                 } else {
                     if session_changed {
-                        entry.session_title = None;
-                        entry.prompt_title = None;
-                        entry.set_stored_title("", false);
+                        entry.clear_session_titles();
                     }
                     entry.agent = agent.to_string();
                 }

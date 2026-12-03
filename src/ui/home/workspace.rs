@@ -96,15 +96,14 @@ impl KumuApp {
                         // The TUI may not report a title again until the next
                         // prompt, so a restored pane starts from the durable
                         // title instead of the bare agent name.
-                        if let Some(entry) = self.agent_status.get_mut(&pane) {
-                            entry.session = Some(session_id.clone());
-                            if let Some(record) = workspace.agent_session_including_dismissed(
+                        if let Some(entry) = self.agent_status.get_mut(&pane)
+                            && let Some(record) = workspace.agent_session_including_dismissed(
                                 *project_id,
                                 agent,
                                 session_id,
-                            ) {
-                                entry.set_stored_title(&record.title, record.title_manual);
-                            }
+                            )
+                        {
+                            entry.set_stored_title(&record.title, record.title_manual);
                         }
                     }
                 }

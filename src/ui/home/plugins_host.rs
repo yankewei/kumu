@@ -139,14 +139,14 @@ impl KumuApp {
                                         &agent,
                                         &session_id,
                                     );
-                                let (title, manual) = match record {
-                                    Some(record) => (record.title, record.title_manual),
-                                    None => {
-                                        let manual = !title.trim().is_empty();
-                                        (title, manual)
-                                    }
-                                };
-                                app.apply_session_rename(&agent, &session_id, &title, manual);
+                                if let Some(record) = record {
+                                    app.apply_session_rename(
+                                        &agent,
+                                        &session_id,
+                                        &record.title,
+                                        record.title_manual,
+                                    );
+                                }
                             }
                             SessionMutation::Delete {
                                 project_id,

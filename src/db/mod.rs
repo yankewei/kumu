@@ -639,6 +639,36 @@ mod tests {
     }
 
     #[test]
+    fn a_live_pane_can_read_a_dismissed_session_by_id() {
+        let store = store();
+        let proj = store.insert_project("kumu", "/repo/kumu").unwrap();
+        assert!(
+            store
+                .agent_session_including_dismissed(proj, "claude", "s1")
+                .unwrap()
+                .is_none()
+        );
+
+        store
+            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "会话")
+            .unwrap();
+        let row = store
+            .agent_session_including_dismissed(proj, "claude", "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.title, "会话");
+        assert!(!row.title_manual);
+
+        store.dismiss_agent_session(proj, "claude", "s1").unwrap();
+        assert!(store.project_agent_sessions(proj).unwrap().is_empty());
+        let row = store
+            .agent_session_including_dismissed(proj, "claude", "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.title, "会话");
+    }
+
+    #[test]
     fn importing_a_scanned_session_never_overwrites_a_local_row() {
         let store = store();
         let proj = store.insert_project("kumu", "/repo/kumu").unwrap();
