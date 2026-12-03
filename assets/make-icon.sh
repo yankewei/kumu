@@ -2,8 +2,8 @@
 # Regenerates assets/AppIcon.icns from design/app-icon.png.
 #
 # The source art lives under design/ rather than assets/ because `assets/` is
-# embedded wholesale into the binary (rust-embed) and the marketing PNG is
-# never loaded at runtime.
+# embedded into the binary (rust-embed) and the marketing PNG is never loaded
+# at runtime.
 #
 # macOS does not round an app icon for you: the squircle is baked into the
 # artwork, and AppKit only reads the image. A full-bleed opaque square (which is

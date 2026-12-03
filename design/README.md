@@ -8,5 +8,6 @@ Only `assets/` is embedded into the binary through `rust-embed`
   `assets/make-icon.sh` composites it onto the macOS icon grid and writes
   `assets/AppIcon.icns`, which is the file the app actually embeds.
 - `app-icon.svg` — vector version of the same artwork (reference only).
-- `agent-logos/` — original agent brand logos. The runtime copies live in
-  `assets/` (`codex.svg`, `claude.png`, …); keep these for future re-exports.
+- `agent-logos/codex.png` — raster source of the Codex brand logo; the
+  runtime copy is `assets/codex.svg`. The other logos' sources were byte-identical
+  to their `assets/` copies and were dropped.
