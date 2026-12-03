@@ -537,7 +537,7 @@ mod nsh_view {
     use futures::channel::mpsc::UnboundedSender;
     use nsh_base::text_view::{CustomNode, MarkdownExtension};
     use nsh_base::{TextViewMenuItem, sheet, text_view, theme as active_theme};
-    use nsh_core::element::{ImageSrc, SignalEquals, scroll, signal_with, svg};
+    use nsh_core::element::{ImageSrc, SignalEquals, image, scroll, signal_with};
     use nsh_core::prelude::*;
 
     use super::{
@@ -881,7 +881,7 @@ mod nsh_view {
                                             .border_1()
                                             .border_color(move || active_theme().border)
                                             .child(
-                                                svg(ImageSrc::svg_markup(&diagram.svg))
+                                                image(ImageSrc::svg_markup(&diagram.svg))
                                                     .w(px(width))
                                                     .h(px(height)),
                                             )
