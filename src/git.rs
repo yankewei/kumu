@@ -721,15 +721,8 @@ pub fn list_worktrees(dir: &Path) -> Result<Vec<WorktreeEntry>, String> {
             continue;
         }
         if let Some(value) = field.strip_prefix(b"worktree ") {
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::OsStrExt;
-                path = Some(PathBuf::from(std::ffi::OsStr::from_bytes(value)));
-            }
-            #[cfg(not(unix))]
-            {
-                path = Some(PathBuf::from(String::from_utf8_lossy(value).into_owned()));
-            }
+            use std::os::unix::ffi::OsStrExt;
+            path = Some(PathBuf::from(std::ffi::OsStr::from_bytes(value)));
         } else if let Some(value) = field.strip_prefix(b"branch refs/heads/") {
             branch = Some(String::from_utf8_lossy(value).into_owned());
         } else if field == b"bare" || field.starts_with(b"prunable") {
@@ -910,15 +903,8 @@ fn repo_root(dir: &Path) -> Result<PathBuf, String> {
         .strip_suffix(b"\r\n")
         .or_else(|| raw.strip_suffix(b"\n"))
         .unwrap_or(&raw);
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(trimmed)))
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(PathBuf::from(String::from_utf8_lossy(trimmed).into_owned()))
-    }
+    use std::os::unix::ffi::OsStrExt;
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(trimmed)))
 }
 
 /// Run git in `dir` and return trimmed stdout, or its stderr on failure.

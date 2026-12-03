@@ -245,23 +245,16 @@ fn dir_is_writable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        unsafe extern "C" {
-            fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
-        }
-        const W_OK: std::ffi::c_int = 2;
-        let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
-            return false;
-        };
-        unsafe { access(cpath.as_ptr(), W_OK) == 0 }
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
     }
-    #[cfg(not(unix))]
-    {
-        fs::metadata(dir).is_ok_and(|meta| !meta.permissions().readonly())
-    }
+    const W_OK: std::ffi::c_int = 2;
+    let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { access(cpath.as_ptr(), W_OK) == 0 }
 }
 
 fn resolve_symlink_target(link_path: &Path) -> PathBuf {
@@ -385,17 +378,7 @@ fn link_direct(target: &Path, link_path: &Path) -> std::io::Result<()> {
         }
         fs::remove_file(link_path)?;
     }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link_path)
-    }
-    #[cfg(not(unix))]
-    {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "symlinks are only supported on Unix",
-        ))
-    }
+    std::os::unix::fs::symlink(target, link_path)
 }
 
 fn shell_quote(path: &Path) -> String {

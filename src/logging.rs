@@ -54,26 +54,18 @@ fn install(path: &Path) -> bool {
         return false;
     }
     rotate(path);
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
-        let Ok(file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)
-        else {
-            return false;
-        };
-        // The duplicate owns fd 2; the original handle can close here.
-        unsafe { dup2(file.as_raw_fd(), 2) != -1 }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        false
-    }
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+    else {
+        return false;
+    };
+    // The duplicate owns fd 2; the original handle can close here.
+    unsafe { dup2(file.as_raw_fd(), 2) != -1 }
 }
 
 fn rotate(path: &Path) {

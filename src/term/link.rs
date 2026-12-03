@@ -424,18 +424,8 @@ fn detect_editor() -> Option<(String, EditorKind)> {
 fn find_executable(cmd: &str) -> Option<String> {
     let is_exec = |p: &Path| {
         std::fs::metadata(p).is_ok_and(|m| {
-            if !m.is_file() {
-                return false;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                m.permissions().mode() & 0o111 != 0
-            }
-            #[cfg(not(unix))]
-            {
-                true
-            }
+            use std::os::unix::fs::PermissionsExt;
+            m.is_file() && m.permissions().mode() & 0o111 != 0
         })
     };
     if cmd.contains(std::path::MAIN_SEPARATOR) {

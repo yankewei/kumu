@@ -61,12 +61,10 @@ static SHELL_ENV: Mutex<Cache> = Mutex::new(Cache {
 /// would silently start a shell in an agent pane during app startup.
 static CAPTURE_SETTLED: AtomicBool = AtomicBool::new(false);
 
-#[cfg(unix)]
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
-#[cfg(unix)]
 fn kill_process_group(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
     const SIGKILL: i32 = 9;
     if let Some(pid) = child.process_id()
@@ -77,11 +75,6 @@ fn kill_process_group(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
             kill(-pgid, SIGKILL);
         }
     }
-    let _ = child.kill();
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
     let _ = child.kill();
 }
 
@@ -236,15 +229,8 @@ fn parse_path_probe(bytes: &[u8]) -> Option<OsString> {
     if body.is_empty() {
         return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        Some(OsStr::from_bytes(body).to_os_string())
-    }
-    #[cfg(not(unix))]
-    {
-        Some(OsString::from(String::from_utf8_lossy(body).into_owned()))
-    }
+    use std::os::unix::ffi::OsStrExt;
+    Some(OsStr::from_bytes(body).to_os_string())
 }
 
 fn default_fallback_dirs(home: Option<&OsStr>) -> Vec<PathBuf> {
@@ -454,7 +440,7 @@ fn capture_from(
                         // waiting for EOF, so background helpers launched by
                         // `~/.zshrc` that inherit the PTY slave cannot trigger a
                         // timeout.
-                        if has_end_marker(&bytes) || bytes.len() >= 2 * 1024 * 1024 {
+                        if has_marker(&bytes, END.as_bytes()) || bytes.len() >= 2 * 1024 * 1024 {
                             break;
                         }
                     }
@@ -507,11 +493,6 @@ fn capture_from(
         eprintln!("[term] shell environment capture returned nothing");
     }
     env
-}
-
-fn has_end_marker(bytes: &[u8]) -> bool {
-    let needle = END.as_bytes();
-    bytes.windows(needle.len()).any(|w| w == needle)
 }
 
 fn script() -> String {

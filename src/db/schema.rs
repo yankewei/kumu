@@ -184,8 +184,9 @@ impl Store {
         Ok(())
     }
 
-    /// Session recency, used to order the sidebar, plus the rename of the old
-    /// `resume_id` column to `agent_session_id`.
+    /// Rename the old `resume_id` column to `agent_session_id`. Older databases
+    /// may still carry an unused `last_used_at` column; the sidebar orders by
+    /// `agent_sessions.last_active_at` now.
     fn migrate_v3_conn(conn: &Connection) -> Result<()> {
         let has_old: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'resume_id')",
@@ -205,18 +206,6 @@ impl Store {
         } else if !has_new {
             conn.execute("ALTER TABLE sessions ADD COLUMN agent_session_id TEXT", [])?;
         }
-        conn.execute("ALTER TABLE sessions ADD COLUMN last_used_at TEXT", [])
-            .ok();
-        conn.execute(
-            "UPDATE sessions
-             SET last_used_at = COALESCE(last_used_at, created_at, datetime('now'))",
-            [],
-        )?;
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS sessions_last_used
-             ON sessions(project_id, last_used_at DESC)",
-            [],
-        )?;
         Ok(())
     }
 

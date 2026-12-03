@@ -40,12 +40,10 @@ const MAX_BATCH_TIME: Duration = Duration::from_millis(4);
 /// Bounded capacity of the asynchronous PTY writer queue.
 const PTY_WRITE_QUEUE: usize = 64;
 
-#[cfg(unix)]
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
-#[cfg(unix)]
 fn terminate_process_group(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
     const SIGHUP: i32 = 1;
     const SIGKILL: i32 = 9;
@@ -68,12 +66,6 @@ fn terminate_process_group(child: &mut Box<dyn portable_pty::Child + Send + Sync
             kill(-pgid, SIGKILL);
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-#[cfg(not(unix))]
-fn terminate_process_group(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
     let _ = child.kill();
     let _ = child.wait();
 }
