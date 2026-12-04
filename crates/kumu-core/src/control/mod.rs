@@ -32,7 +32,7 @@ pub use protocol::{
     ArtifactNotifyResult, CloseResult, Command, ControlError, PaneContent, PaneSummary, PaneTarget,
     Request, RequestLine, ScrollDirection, ScrollResult, SendResult, SplitResult, WaitResult,
 };
-pub use server::{ControlHandle, start};
+pub use server::{ControlHandle, ask, start};
 
 /// How long the server waits for the UI to answer one request. A split that
 /// waits for the agent to draw its prompt is the slow one.

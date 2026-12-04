@@ -337,7 +337,7 @@ fn failure(error: &ControlError) -> Value {
     })
 }
 
-fn ask(commands: &UnboundedSender<Command>, request: Request) -> Result<Value, ControlError> {
+pub fn ask(commands: &UnboundedSender<Command>, request: Request) -> Result<Value, ControlError> {
     match request {
         Request::Panes => {
             let (reply, answer) = mpsc::channel();

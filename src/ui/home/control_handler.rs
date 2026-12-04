@@ -34,6 +34,19 @@ impl KumuApp {
             }
         })
         .detach();
+        // The remote bridge is off unless explicitly asked for. It speaks the
+        // same `Command` channel as the Unix socket, so the app keeps one
+        // command table while the mobile transport is being built.
+        let remote_commands = tx.clone();
+        if let Ok(port) = std::env::var("KUMU_REMOTE_PORT") {
+            let port = port.parse().unwrap_or(9876);
+            let token = std::env::var("KUMU_REMOTE_TOKEN")
+                .unwrap_or_else(|_| format!("dev-{}", std::process::id()));
+            match crate::remote::start(remote_commands, port, token.clone()) {
+                Ok(port) => eprintln!("[remote] ws://127.0.0.1:{port}/?token={token}"),
+                Err(error) => eprintln!("[remote] failed to start: {error}"),
+            }
+        }
         self.control = crate::control::start(tx);
         if self.control.is_none() {
             // The window still works; only agents lose pane control, and

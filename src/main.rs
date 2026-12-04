@@ -34,6 +34,7 @@ mod fonts;
 mod logging;
 mod nsh_ui;
 mod plugins;
+mod remote;
 mod theme;
 mod ui;
 mod updates;
