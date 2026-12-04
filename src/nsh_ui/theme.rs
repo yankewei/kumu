@@ -1,5 +1,5 @@
 //! Maps Kumu's active [`KumuTheme`] (`themes/light.json` & `themes/dark.json`)
-//! to NSH semantic theme tokens and enforces Kumu's two-step type scale (`AGENTS.md`).
+//! to NSH semantic theme tokens and enforces Kumu's two-step type scale (`14px`/`12px`).
 
 use gpui::Hsla;
 use nsh_base::theme as active_nsh_theme;
@@ -57,6 +57,15 @@ pub fn link_color() -> AdaptiveColor {
 /// Reactive semantic warning color token.
 pub fn warning_color() -> AdaptiveColor {
     kumu_color(TOKEN_WARNING, |t| t.primary)
+}
+
+/// Reactive resolved placeholder color for `nsh_base::input().placeholder_color(...)`.
+///
+/// `Input::placeholder_color` accepts a resolved `Hsla` rather than `AdaptiveColor`;
+/// resolving via `nsh_core::prelude::color` keeps dark mode accurate instead of
+/// pinning `.light`.
+pub fn placeholder_color() -> nsh_platform_gpui::Hsla {
+    nsh_core::prelude::color(active_nsh_theme().muted_foreground)
 }
 
 /// Reactive semantic success color token.

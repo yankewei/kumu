@@ -1,6 +1,6 @@
 //! Kumu's styled Pure-Rust NSH component wrappers over `nsh-base`.
 //!
-//! Enforces the design constraints in `AGENTS.md`:
+//! Enforces Kumu's UI invariants in code:
 //! - Strict two-step type scale (`text_sm_size` = 14px, `text_xs_size` = 12px, scaled by UI font size);
 //! - Semantic theme tokens only (`nsh_base::theme()`);
 //! - Primary button reserved for decision commits; internal nav uses Ghost/Default/Outline.
@@ -14,7 +14,9 @@ use nsh_core::geometry::Axis;
 use nsh_core::prelude::*;
 
 use super::assets::{asset_src, icon_svg};
-use super::theme::{TOKEN_ACCENT_PILL_BG, TOKEN_LINK, kumu_color, text_sm_size, text_xs_size};
+use super::theme::{
+    TOKEN_ACCENT_PILL_BG, TOKEN_LINK, kumu_color, placeholder_color, text_sm_size, text_xs_size,
+};
 
 const CONTROL_COLOR_TRANSITION_MS: f32 = 120.0;
 
@@ -257,7 +259,7 @@ pub fn kumu_segmented_tab(
         .h(px(24.0))
         .px_2()
         .rounded(move || theme().radius)
-        .app_class("group cursor-pointer")
+        .app_class("group")
         .active(|s| s.opacity(0.75))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .when(!reduce_motion(), |s| {
@@ -281,7 +283,7 @@ pub fn kumu_segmented_tab(
 pub fn kumu_input(placeholder: impl IntoReactive<String>) -> Input {
     input()
         .placeholder(placeholder)
-        .placeholder_color(move || theme().muted_foreground.light)
+        .placeholder_color(placeholder_color)
         .px_2p5()
         .py_1p5()
         .border_1()
@@ -302,7 +304,7 @@ pub fn kumu_switch_bare<M>(checked: impl IntoProp<bool, M>) -> SwitchElement {
         .thumb_class("w-3 h-3 rounded-full bg-background checked:translate-x-4")
 }
 
-/// Borderless status pill matching `AGENTS.md`.
+/// Borderless status pill.
 pub fn pill(label: impl IntoReactive<SharedString>, tone: PillTone) -> View {
     type ColorFn = fn() -> AdaptiveColor;
     let (bg, fg): (ColorFn, ColorFn) = match tone {

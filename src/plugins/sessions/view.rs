@@ -1043,7 +1043,7 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
                             .on_focus(move || focused_row.set(None))
                             .on_blur(move || root_ref.focus())
                             .placeholder("搜索标题、Agent、工作区或子目录…")
-                            .placeholder_color(move || active_theme().muted_foreground.light)
+                            .placeholder_color(crate::nsh_ui::theme::placeholder_color)
                             .text_size(text_xs_size)
                             .text_color(move || active_theme().foreground)
                             .value(move || query_draft.get())

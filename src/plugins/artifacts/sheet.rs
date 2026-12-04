@@ -2,6 +2,10 @@
 //! render natively via NSH `TextView`; HTML renders inside an embedded NSH
 //! `web_view` backed by a per-sheet loopback HTTP server, with an
 //! external-browser fallback if WebKit is unavailable.
+//!
+//! Loopback HTTP (rather than `file://` or `web_view_html`) is required so
+//! relative assets resolve reliably and stay within NSH's `http`/`https`
+//! navigation allowlist without WKWebView `file://` origin restrictions.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

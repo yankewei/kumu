@@ -1296,9 +1296,7 @@ mod nsh_view {
                                     .max_h(px(140.0))
                                     .multiline(true)
                                     .placeholder("写下对这个改动片段的意见")
-                                    .placeholder_color(move || {
-                                        active_theme().muted_foreground.light
-                                    })
+                                    .placeholder_color(crate::nsh_ui::theme::placeholder_color)
                                     .text_size(text_xs_size)
                                     .text_color(move || active_theme().foreground)
                                     .value(move || draft.get())

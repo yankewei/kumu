@@ -9,6 +9,11 @@
 //! The name also has to stay *literally* `kumu`: permission allowlists match
 //! the command string an agent types (`Bash(kumu pane read:*)`), so a path that
 //! changes per user could never be allowlisted.
+//!
+//! Note: macOS login shells run `/etc/zprofile` (`path_helper`), which reorders
+//! system directories ahead of inherited `PATH` entries. We deliberately avoid
+//! touching `/etc/paths.d` (which requires root); `~/.kumu/bin` still resolves
+//! whenever no system `kumu` binary shadows it.
 
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;

@@ -104,3 +104,4 @@ jobs:
       - run: cargo build --locked --config 'profile.dev.package."*".opt-level=0'
       - run: python3 scripts/test-agent-integration.py
       - run: node --test src/agent/integration/adapters.test.mjs
+      - run: bash -n packaging/*.sh .agents/skills/verify-kumu/scripts/kumu-verify.sh

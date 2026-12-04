@@ -442,7 +442,7 @@ pub(super) fn ArtifactsRoot(props: ArtifactsRootProps) -> impl IntoElement {
                     input()
                         .flex_1()
                         .placeholder("搜索 artifacts")
-                        .placeholder_color(move || active_theme().muted_foreground.light)
+                        .placeholder_color(crate::nsh_ui::theme::placeholder_color)
                         .text_size(text_xs_size)
                         .text_color(move || active_theme().foreground)
                         .value(move || query_draft.get())

@@ -242,7 +242,7 @@ fn render_agent_row(
                         .text_size(text_xs_size)
                         .text_color(move || active_theme().foreground)
                         .placeholder("可选，如 --model ...（新建窗格生效）")
-                        .placeholder_color(move || active_theme().muted_foreground.light)
+                        .placeholder_color(crate::nsh_ui::theme::placeholder_color)
                         .value(move || arg_sig.get())
                         .on_change(move |val: &str| {
                             arg_sig.set(val.to_owned());

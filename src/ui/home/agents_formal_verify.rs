@@ -600,7 +600,7 @@ fn exhaustive_bfs_core_invariants_hold() {
 /// stays green while findings stay visible when running the formal verifier
 /// (`--include-ignored`).
 #[test]
-#[ignore = "Known finding at 8147d576: note_agent_status/ensure_agent_entry lets a nested OSC 777 Integration report hijack a launched agent pane"]
+#[ignore = "Known finding at f3dfe07: note_agent_status/ensure_agent_entry lets a nested OSC 777 Integration report hijack a launched agent pane"]
 fn exhaustive_bfs_i5_launched_agent_identity_preserved() {
     for launched in [AgentKind::Claude, AgentKind::OpenCode] {
         let cfg = PaneConfig::Launched(launched);

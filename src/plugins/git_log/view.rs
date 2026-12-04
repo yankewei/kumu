@@ -260,9 +260,7 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
                                     input()
                                         .flex_1()
                                         .placeholder("搜索提交信息")
-                                        .placeholder_color(move || {
-                                            active_theme().muted_foreground.light
-                                        })
+                                        .placeholder_color(crate::nsh_ui::theme::placeholder_color)
                                         .text_size(text_xs_size)
                                         .text_color(move || active_theme().foreground)
                                         .value(move || search_draft.get())
