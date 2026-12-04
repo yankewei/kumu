@@ -30,10 +30,8 @@ use std::time::Duration;
 pub use cli::run_cli;
 pub use protocol::{
     ArtifactNotifyResult, CloseResult, Command, ControlError, PaneContent, PaneSummary, PaneTarget,
-    ScrollDirection, ScrollResult, SendResult, SplitResult, WaitResult,
+    Request, RequestLine, ScrollDirection, ScrollResult, SendResult, SplitResult, WaitResult,
 };
-#[cfg(test)]
-use protocol::{Request, RequestLine};
 pub use server::{ControlHandle, start};
 
 /// How long the server waits for the UI to answer one request. A split that

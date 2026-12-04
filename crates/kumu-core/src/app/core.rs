@@ -17,14 +17,6 @@ use crate::term::{
     TermProgramStatus,
 };
 
-/// Shared by the home and settings windows; changes apply immediately.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NotificationSettings {
-    pub enabled: bool,
-    /// Play the macOS alert sound when an attention notification is raised.
-    pub sound: bool,
-}
-
 /// A resumed conversation that dies almost immediately usually names a session
 /// that no longer exists. One fresh-conversation retry is better than dropping
 /// the pane to a shell on the first bad id; a second failure still becomes a
@@ -122,25 +114,25 @@ pub struct SpawnedTerminal {
 }
 
 /// One native TUI process and where it is drawn.
-pub(crate) struct LiveTerm {
-    pub(crate) term: Term,
+pub struct LiveTerm {
+    pub term: Term,
     /// Project this process was started in.
-    pub(crate) project: i64,
+    pub project: i64,
     /// The pane showing it, or `None` while parked: its project was hidden,
     /// and the process keeps running so switching back reattaches the same
     /// shell instead of restarting it.
-    pub(crate) pane: Option<u64>,
+    pub pane: Option<u64>,
     /// Pane that owned this process before its project was hidden.
-    pub(crate) parked_for: Option<u64>,
+    pub parked_for: Option<u64>,
     /// What this process was started with. An agent exit turns the pane into
     /// a shell; a shell exit closes the pane.
-    pub(crate) launch: PaneLaunch,
+    pub launch: PaneLaunch,
     /// When the process started, so an immediate failure can be told from a
     /// conversation the user actually ended.
-    pub(crate) started: Instant,
-    pub(crate) last_notification: Option<(Instant, TermNotification)>,
+    pub started: Instant,
+    pub last_notification: Option<(Instant, TermNotification)>,
     /// Last observed OSC 0/2 title, so `PaneTitle` only fires on change.
-    pub(crate) last_title: String,
+    pub last_title: String,
 }
 
 /// Pure-Rust application state: projects and live/parked terminals.
@@ -154,12 +146,12 @@ pub struct WorkspaceCore {
     pub(crate) persistent: bool,
     pub(crate) projects: Vec<Project>,
     /// Native TUI processes keyed by a stable terminal id.
-    pub(crate) terms: HashMap<u64, LiveTerm>,
+    pub terms: HashMap<u64, LiveTerm>,
     /// Which terminal each pane shows right now.
-    pub(crate) pane_term: HashMap<u64, u64>,
+    pub pane_term: HashMap<u64, u64>,
     /// Least recently shown first. Only terminals whose process is still running.
-    pub(crate) term_lru: Vec<u64>,
-    pub(crate) next_term: u64,
+    pub term_lru: Vec<u64>,
+    pub next_term: u64,
     /// A database failure from before any view could subscribe. The home window
     /// reads it once at construction and shows it like a later [`WorkspaceEvent::Failed`].
     pub(crate) startup_error: Option<String>,
@@ -205,8 +197,8 @@ impl WorkspaceCore {
         core
     }
 
-    #[cfg(test)]
-    pub(crate) fn in_memory() -> Self {
+    #[doc(hidden)]
+    pub fn in_memory() -> Self {
         Self {
             store: Store::in_memory().expect("test store"),
             persistent: false,
@@ -1041,7 +1033,8 @@ impl WorkspaceCore {
     }
 
     /// The hidden terminal owned by `pane`.
-    pub(crate) fn parked_terminal(&self, project_id: i64, pane: u64) -> Option<u64> {
+    #[doc(hidden)]
+    pub fn parked_terminal(&self, project_id: i64, pane: u64) -> Option<u64> {
         self.term_lru.iter().rev().copied().find(|id| {
             self.terms.get(id).is_some_and(|live| {
                 live.pane.is_none()
@@ -1086,7 +1079,8 @@ impl WorkspaceCore {
     /// remove its pane's mapping and leave a pane that still believes it has a
     /// shell while nothing answers its input; the cap is soft when every
     /// running process is on screen.
-    pub(crate) fn reclaim_terminals(&mut self) {
+    #[doc(hidden)]
+    pub fn reclaim_terminals(&mut self) {
         // The watcher owns exit cleanup and must still report the pane to the
         // UI. Reclaiming it here would consume that exit before it is handled.
         let alive: Vec<u64> = self

@@ -4,8 +4,7 @@
 //! [`layout`]; this module provides the GPUI `Entity` adapter ([`Workspace`])
 //! that bridges core events and terminal wake streams into GPUI views.
 
-pub mod core;
-pub mod layout;
+pub use kumu_core::app::{core, layout};
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -13,11 +12,19 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use gpui::{Context, EventEmitter, Global};
 
-pub use self::core::{NotificationSettings, SpawnedTerminal, WorkspaceCore, WorkspaceEvent};
+pub use self::core::{SpawnedTerminal, WorkspaceCore, WorkspaceEvent};
 use crate::agent::launch::PaneLaunch;
 use crate::db::{AgentSessionRecord, Project};
 use crate::term::{KeyInput, MouseInput, MouseMods, Snapshot, Term, TermColors};
 use crate::theme;
+
+/// Shared by the home and settings windows; changes apply immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotificationSettings {
+    pub enabled: bool,
+    /// Play the macOS alert sound when an attention notification is raised.
+    pub sound: bool,
+}
 
 impl Global for NotificationSettings {}
 

@@ -373,7 +373,6 @@ pub struct Term {
 
 impl Term {
     /// Start `program` in `cwd` on a new PTY. The receiver wakes when the grid changes.
-    #[cfg(test)]
     pub fn launch(
         program: String,
         args: Vec<String>,

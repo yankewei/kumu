@@ -1,3 +1,7 @@
+[workspace]
+members = ["crates/kumu-core", "crates/kumu-protocol", "crates/ghostty-sys"]
+resolver = "3"
+
 [package]
 name = "kumu"
 version = "0.1.63"
@@ -6,6 +10,8 @@ license = "MIT"
 repository = "https://github.com/yankewei/kumu"
 
 [dependencies]
+kumu-core = { path = "crates/kumu-core" }
+kumu-protocol = { path = "crates/kumu-protocol" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures = "0.3"
 ghostty-sys = { path = "crates/ghostty-sys" }

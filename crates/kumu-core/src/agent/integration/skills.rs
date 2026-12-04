@@ -10,11 +10,11 @@ use super::{Status, is_under_managed, non_empty_env_path};
 pub const SKILLS: [(&str, &str); 2] = [
     (
         "kumu-panes",
-        include_str!("../../../skills/kumu-panes/SKILL.md"),
+        include_str!("../../../../../skills/kumu-panes/SKILL.md"),
     ),
     (
         "kumu-artifacts",
-        include_str!("../../../skills/kumu-artifacts/SKILL.md"),
+        include_str!("../../../../../skills/kumu-artifacts/SKILL.md"),
     ),
 ];
 
