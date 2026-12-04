@@ -15,10 +15,9 @@ use nsh_core::prelude::*;
 
 use super::assets::{asset_src, icon_svg};
 use super::theme::{
-    TOKEN_ACCENT_PILL_BG, TOKEN_LINK, kumu_color, placeholder_color, text_sm_size, text_xs_size,
+    MOTION_QUICK_MS, TOKEN_ACCENT_PILL_BG, TOKEN_LINK, kumu_color, placeholder_color, text_sm_size,
+    text_xs_size,
 };
-
-const CONTROL_COLOR_TRANSITION_MS: f32 = 120.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -76,7 +75,7 @@ fn button_frame() -> ButtonElement {
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .disabled_style(|s| s.opacity(0.45))
         .when(!reduce_motion(), |s| {
-            s.transition_colors().duration(CONTROL_COLOR_TRANSITION_MS)
+            s.transition_colors().duration(MOTION_QUICK_MS)
         })
 }
 
@@ -215,7 +214,7 @@ pub fn kumu_tab_button(label: impl Into<SharedString>, selected: bool) -> TabEle
         .active(|s| s.opacity(0.75))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .when(!reduce_motion(), |s| {
-            s.transition_colors().duration(CONTROL_COLOR_TRANSITION_MS)
+            s.transition_colors().duration(MOTION_QUICK_MS)
         })
         .hover(|s| {
             s.bg(move || {
@@ -263,7 +262,7 @@ pub fn kumu_segmented_tab(
         .active(|s| s.opacity(0.75))
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .when(!reduce_motion(), |s| {
-            s.transition_colors().duration(CONTROL_COLOR_TRANSITION_MS)
+            s.transition_colors().duration(MOTION_QUICK_MS)
         })
         .hover(move |s| {
             s.bg(move || {

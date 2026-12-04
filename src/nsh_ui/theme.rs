@@ -22,6 +22,9 @@ pub const TOKEN_SUCCESS: &str = "kumu-success";
 pub const TOKEN_ACCENT_PILL_BG: &str = "kumu-accent-pill-bg";
 pub const TOKEN_UI_SCALE: &str = "kumu-ui-scale";
 
+/// Quick desktop color transition used for hover and selection feedback.
+pub const MOTION_QUICK_MS: f32 = 120.0;
+
 fn convert_color(c: Hsla) -> nsh_platform_gpui::Hsla {
     nsh_platform_gpui::Hsla {
         h: c.h,

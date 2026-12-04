@@ -16,12 +16,12 @@ use crate::app::layout::PaneId;
 use crate::updates::UpdateStatus;
 
 impl KumuApp {
-    /// Periodically probe each root project's checked-out git branch off the UI
-    /// thread so the sidebar's main worktree row follows branch switches.
+    /// Periodically probe each checkout's current git branch off the UI thread
+    /// so both the sidebar and sessions drawer can show branch switches.
     ///
-    /// The probe only runs while the sidebar can show the result (window
-    /// focused and not collapsed); a background app must not keep spawning
-    /// `git` for every project. Expanding the sidebar refreshes immediately.
+    /// The probe only runs while the sidebar or sessions drawer can show the
+    /// result; a background app must not keep spawning `git` for every project.
+    /// Showing the sidebar refreshes immediately.
     pub(super) fn start_project_branch_watcher(&self, cx: &mut Context<Self>) {
         self.refresh_project_branches(cx);
         cx.spawn(async move |this, cx| {
@@ -29,17 +29,20 @@ impl KumuApp {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(3))
                     .await;
-                let Ok((roots, show)) = this.update(cx, |app, cx| {
-                    (app.root_project_paths(cx), app.branch_rows_visible())
+                let Ok((projects, show)) = this.update(cx, |app, cx| {
+                    (
+                        app.project_branch_paths(cx, app.sidebar_visible),
+                        app.branch_rows_visible(),
+                    )
                 }) else {
                     break;
                 };
-                if !show || roots.is_empty() {
+                if !show || projects.is_empty() {
                     continue;
                 }
                 let branches = cx
                     .background_executor()
-                    .spawn(async move { probe_project_branches(roots) })
+                    .spawn(async move { probe_project_branches(projects) })
                     .await;
                 if this
                     .update(cx, |app, cx| app.apply_project_branches(branches, cx))
@@ -52,40 +55,67 @@ impl KumuApp {
         .detach();
     }
 
-    /// Trigger an immediate background probe of root project branches (e.g.
-    /// right after adding a project).
+    /// Trigger an immediate background probe of project/worktree branches (e.g.
+    /// right after adding one).
     pub(super) fn refresh_project_branches(&self, cx: &mut Context<Self>) {
-        let roots = self.root_project_paths(cx);
-        if roots.is_empty() {
+        let projects = self.project_branch_paths(cx, true);
+        if projects.is_empty() {
             return;
         }
         cx.spawn(async move |this, cx| {
             let branches = cx
                 .background_executor()
-                .spawn(async move { probe_project_branches(roots) })
+                .spawn(async move { probe_project_branches(projects) })
                 .await;
             let _ = this.update(cx, |app, cx| app.apply_project_branches(branches, cx));
         })
         .detach();
     }
 
-    /// Whether the branch rows can be seen right now, so the periodic probe has
-    /// a consumer. The command palette reads the same snapshot, but a stale
-    /// branch for at most one interval is cheaper than probing while hidden.
+    /// Whether branch labels can be seen right now, so the periodic probe has a
+    /// consumer. A stale label for at most one interval is cheaper than probing
+    /// while the window and both surfaces are hidden.
     fn branch_rows_visible(&self) -> bool {
-        self.window_active && self.sidebar_visible
+        self.window_active
+            && (self.sidebar_visible || self.open_plugin == Some(crate::plugins::sessions::ID))
     }
 
-    fn root_project_paths(&self, cx: &Context<Self>) -> Vec<(i64, PathBuf)> {
+    fn project_branch_paths(
+        &self,
+        cx: &Context<Self>,
+        include_root_projects: bool,
+    ) -> Vec<(i64, PathBuf)> {
         let workspace = self.workspace.read(cx);
         let projects = workspace.projects();
-        projects
-            .iter()
-            .filter(|project| {
+        let mut project_ids = HashSet::new();
+
+        if include_root_projects {
+            for project in projects.iter().filter(|project| {
                 project.parent_id.is_none_or(|parent| {
                     parent == project.id || !projects.iter().any(|candidate| candidate.id == parent)
                 })
-            })
+            }) {
+                project_ids.insert(project.id);
+            }
+        }
+
+        if self.open_plugin == Some(crate::plugins::sessions::ID)
+            && let Some(selected) = self.selected
+            && let Some(root) = super::plugins_host::repository_root(projects, selected)
+        {
+            project_ids.extend(
+                projects
+                    .iter()
+                    .filter(|project| {
+                        super::plugins_host::repository_root(projects, project.id) == Some(root)
+                    })
+                    .map(|project| project.id),
+            );
+        }
+
+        projects
+            .iter()
+            .filter(|project| project_ids.contains(&project.id))
             .map(|project| (project.id, PathBuf::from(&project.path)))
             .collect()
     }
@@ -94,6 +124,10 @@ impl KumuApp {
         if self.project_branches != branches {
             self.project_branches = branches;
             cx.notify();
+            if self.open_plugin == Some(crate::plugins::sessions::ID) {
+                self.sync_plugin_project(cx);
+                self.sync_open_plugin_live(cx);
+            }
         }
     }
 
@@ -366,10 +400,10 @@ impl KumuApp {
     }
 }
 
-/// Probe the checked-out git branch for each root project path.
-fn probe_project_branches(roots: Vec<(i64, PathBuf)>) -> HashMap<i64, String> {
-    let mut branches = HashMap::with_capacity(roots.len());
-    for (id, path) in roots {
+/// Probe the checked-out git branch for each project/worktree path.
+fn probe_project_branches(projects: Vec<(i64, PathBuf)>) -> HashMap<i64, String> {
+    let mut branches = HashMap::with_capacity(projects.len());
+    for (id, path) in projects {
         if let Some(branch) = crate::git::repo_branch(&path) {
             branches.insert(id, branch);
         }

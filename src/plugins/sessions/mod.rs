@@ -2,15 +2,15 @@
 //!
 //! Combines durable rows from SQLite (`agent_sessions`) with live pane state
 //! from `PluginHost` and published artifact counts under `<project>/.kumu`.
-//! The same drawer also lists conversations from the repository's other
-//! worktrees, which stay offline unless one of their panes is running.
+//! The drawer covers every Kumu-attached worktree in the repository and groups
+//! its conversations by the branch checked out in that worktree.
 
 mod view;
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -40,10 +40,6 @@ const ICON: &str = "icons/history.svg";
 /// Pane/session changes arrive through `Plugin::sync_live` instead.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Most sibling worktrees the drawer lists, and how many of their sessions.
-const MAX_SIBLING_WORKSPACES: usize = 6;
-const MAX_SIBLING_ROWS: usize = 8;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SessionFilter {
     #[default]
@@ -68,7 +64,7 @@ impl SessionRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SessionRow {
-    /// Unique UI identity: `"<project>:<agent>:<session>"` or `"live-pane:<pane>"`.
+    /// Unique UI identity: `"<project>:<agent>:<session>"` or `"live-pane:<project>:<pane>"`.
     pub(super) key: String,
     pub(super) project_id: i64,
     pub(super) agent: String,
@@ -79,6 +75,7 @@ pub(super) struct SessionRow {
     /// The artifact key (`agent-session:<id>`); empty when there is no session.
     pub(super) session_key: String,
     pub(super) cwd: String,
+    pub(super) workspace_name: String,
     pub(super) subdir: Option<String>,
     pub(super) title: String,
     pub(super) pinned: bool,
@@ -95,8 +92,8 @@ pub(super) struct SessionRow {
     pub(super) activity: i64,
     pub(super) time_label: String,
     pub(super) resume_cmd: String,
-    /// The worktree this row belongs to when it is not the current one.
-    pub(super) workspace: Option<String>,
+    /// Branch checked out by the worktree this row belongs to.
+    pub(super) branch_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,9 +101,12 @@ pub(super) struct SessionGroup {
     /// Stable identity for folding and tests.
     pub(super) key: String,
     pub(super) title: String,
-    pub(super) collapsible: bool,
-    /// Sibling worktrees open by default only when the current one is empty.
+    /// Only the selected worktree is expanded by default in the all-sessions view.
     pub(super) default_expanded: bool,
+    /// Marks the worktree selected in Kumu's project sidebar.
+    pub(super) is_current: bool,
+    /// False for project-directory fallback labels that are not Git branches.
+    pub(super) has_branch: bool,
     pub(super) rows: Vec<SessionRow>,
 }
 
@@ -124,6 +124,7 @@ pub(super) struct SessionsSnapshot {
     pub(super) filter: SessionFilter,
     pub(super) groups: Vec<SessionGroup>,
     pub(super) counts: SessionCounts,
+    pub(super) workspace_count: usize,
     pub(super) total: usize,
     pub(super) installed_agents: Vec<InstalledAgentOption>,
 }
@@ -163,7 +164,8 @@ pub(super) fn take_mount(id: u64) -> Option<SessionsMount> {
 pub struct SessionsPanel {
     mount_id: u64,
     project: Option<PluginProject>,
-    artifacts: Vec<Artifact>,
+    artifacts: HashMap<i64, Vec<Artifact>>,
+    artifact_projects: HashSet<i64>,
     artifact_gen: u64,
     loading_artifacts: bool,
     artifacts_dirty: bool,
@@ -358,6 +360,7 @@ impl Plugin for SessionsPanel {
                             deferred_open = Some((
                                 panel.host.clone(),
                                 SessionOpenRequest::OpenArtifactsPanel {
+                                    project_id: row.project_id,
                                     session_key: row.session_key.clone(),
                                     session_title: row.title.clone(),
                                 },
@@ -397,10 +400,11 @@ impl Plugin for SessionsPanel {
         });
 
         let installed_agents = installed_agents();
-        let mut panel = Self {
+        let panel = Self {
             mount_id,
             project,
-            artifacts: Vec::new(),
+            artifacts: HashMap::new(),
+            artifact_projects: HashSet::new(),
             artifact_gen: 0,
             loading_artifacts: false,
             artifacts_dirty: false,
@@ -415,14 +419,16 @@ impl Plugin for SessionsPanel {
             _theme_sub: theme_sub,
             _actions_task: actions_task,
         };
-        panel.scan_artifacts(cx);
         // The panel is created from a `KumuApp` listener, so the app is still
         // leased: the host's session/pane queries read it and would double
         // lease it. Read them after the click returns.
         let deferred = cx.entity().downgrade();
         (**cx).defer(move |cx| {
             if let Some(panel) = deferred.upgrade() {
-                panel.update(cx, |panel, cx| panel.push_snapshot(cx));
+                panel.update(cx, |panel, cx| {
+                    panel.scan_artifacts(cx);
+                    panel.push_snapshot(cx);
+                });
             }
         });
         Self::watch(cx);
@@ -430,21 +436,51 @@ impl Plugin for SessionsPanel {
     }
 
     fn set_project(&mut self, project: Option<PluginProject>, cx: &mut Context<Self>) {
-        if self.project == project {
+        let same_identity = match (&self.project, &project) {
+            (Some(current), Some(next)) => current.id == next.id && current.path == next.path,
+            (None, None) => true,
+            _ => false,
+        };
+        if same_identity {
+            let metadata_changed = match (&self.project, &project) {
+                (Some(current), Some(next)) => {
+                    current.name != next.name || current.branch_name != next.branch_name
+                }
+                (None, None) => false,
+                _ => false,
+            };
+            if !metadata_changed {
+                return;
+            }
+            self.project = project;
+            self.last_snapshot = None;
+            self.push_snapshot(cx);
+            cx.notify();
             return;
         }
+        let artifact_scope_changed = match (&self.project, &project) {
+            (Some(current), Some(next)) => current.id != next.id || current.path != next.path,
+            (None, None) => false,
+            _ => true,
+        };
         self.project = project;
-        self.artifact_gen += 1;
-        self.artifacts.clear();
         self.last_snapshot = None;
-        self.scan_artifacts(cx);
+        if artifact_scope_changed {
+            self.artifact_gen += 1;
+            self.artifacts.clear();
+            self.scan_artifacts(cx);
+        }
         self.push_snapshot(cx);
         cx.notify();
     }
 
     /// Live pane state changed (focus, agent status, title, unseen marker).
-    /// Recompute the rows; the artifact directory is not rescanned here.
+    /// Recompute rows, rescanning artifacts only if the worktree set changed.
     fn sync_live(&mut self, cx: &mut Context<Self>) {
+        let projects = self.worktree_projects(cx);
+        if artifact_scope_changed(&self.artifact_projects, &projects) {
+            self.scan_artifacts(cx);
+        }
         self.push_snapshot(cx);
     }
 }
@@ -481,23 +517,29 @@ impl SessionsPanel {
             self.artifacts_dirty = true;
             return;
         }
-        let Some(project) = self.project.clone() else {
+        if self.project.is_none() {
             self.artifacts.clear();
+            self.artifact_projects.clear();
             return;
-        };
+        }
+        let projects = self.worktree_projects(cx);
         self.loading_artifacts = true;
         let generation = self.artifact_gen;
-        let path = project.path;
+        let paths: Vec<_> = projects
+            .into_iter()
+            .map(|project| (project.id, project.path))
+            .collect();
+        self.artifact_projects = paths.iter().map(|(id, _)| *id).collect();
         let store = artifacts::store_root();
         cx.spawn(async move |this, cx| {
-            let list = cx
+            let by_project = cx
                 .background_executor()
-                .spawn(async move { artifacts::scan(&store, &path) })
+                .spawn(async move { artifacts::scan_projects(&store, &paths) })
                 .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.loading_artifacts = false;
                 if panel.artifact_gen == generation {
-                    panel.artifacts = list;
+                    panel.artifacts = by_project;
                     panel.push_snapshot(cx);
                 }
                 if panel.artifacts_dirty {
@@ -509,6 +551,15 @@ impl SessionsPanel {
         .detach();
     }
 
+    fn worktree_projects(&self, cx: &App) -> Vec<PluginProject> {
+        let Some(project) = self.project.clone() else {
+            return Vec::new();
+        };
+        let mut projects = vec![project.clone()];
+        projects.extend(self.host.sibling_projects(project.id, cx));
+        projects
+    }
+
     fn push_snapshot(&mut self, cx: &App) {
         let Some(project) = self.project.clone() else {
             self.last_rows.clear();
@@ -518,6 +569,7 @@ impl SessionsPanel {
                 filter: self.filter,
                 groups: Vec::new(),
                 counts: SessionCounts::default(),
+                workspace_count: 0,
                 total: 0,
                 installed_agents: self.installed_agents.clone(),
             };
@@ -531,43 +583,61 @@ impl SessionsPanel {
         let current_records = self.host.project_sessions(project.id, cx);
         let current_panes = self.host.all_project_panes(project.id, cx);
         let peers = self.host.sibling_projects(project.id, cx);
-        let mut peer_data: Vec<(PluginProject, Vec<AgentSessionRecord>, Vec<PaneTarget>)> = peers
+        let current_artifacts = self
+            .artifacts
+            .get(&project.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut peer_data: Vec<WorkspaceSessionData<'_>> = peers
             .into_iter()
             .map(|peer| {
                 let records = self.host.project_sessions(peer.id, cx);
                 let panes = self.host.all_project_panes(peer.id, cx);
-                (peer, records, panes)
+                let artifacts = self
+                    .artifacts
+                    .get(&peer.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                WorkspaceSessionData {
+                    project: peer,
+                    records,
+                    panes,
+                    artifacts,
+                }
             })
             .collect();
-        peer_data.sort_by(|a, b| a.0.name.cmp(&b.0.name));
-        peer_data.truncate(MAX_SIBLING_WORKSPACES);
+        peer_data.sort_by(|a, b| {
+            a.project
+                .branch_name
+                .as_deref()
+                .unwrap_or(&a.project.name)
+                .cmp(b.project.branch_name.as_deref().unwrap_or(&b.project.name))
+        });
 
         let current = WorkspaceSessions {
             project_id: project.id,
             project_name: &project.name,
             project_root: &project.path,
+            branch_name: project.branch_name.as_deref(),
             records: &current_records,
             panes: &current_panes,
+            artifacts: current_artifacts,
         };
         let siblings: Vec<WorkspaceSessions<'_>> = peer_data
             .iter()
-            .map(|(peer, records, panes)| WorkspaceSessions {
-                project_id: peer.id,
-                project_name: &peer.name,
-                project_root: &peer.path,
-                records,
-                panes,
+            .map(|data| WorkspaceSessions {
+                project_id: data.project.id,
+                project_name: &data.project.name,
+                project_root: &data.project.path,
+                branch_name: data.project.branch_name.as_deref(),
+                records: &data.records,
+                panes: &data.panes,
+                artifacts: data.artifacts,
             })
             .collect();
 
-        let (groups, counts) = build_session_groups(
-            &current,
-            &siblings,
-            &self.artifacts,
-            self.filter,
-            &self.query,
-            Utc::now(),
-        );
+        let (groups, counts) =
+            build_session_groups(&current, &siblings, self.filter, &self.query, Utc::now());
 
         self.last_rows.clear();
         for group in &groups {
@@ -582,6 +652,7 @@ impl SessionsPanel {
             filter: self.filter,
             groups,
             counts,
+            workspace_count: peer_data.len() + 1,
             total: counts.all,
             installed_agents: self.installed_agents.clone(),
         };
@@ -712,8 +783,24 @@ pub(super) struct WorkspaceSessions<'a> {
     pub(super) project_id: i64,
     pub(super) project_name: &'a str,
     pub(super) project_root: &'a Path,
+    pub(super) branch_name: Option<&'a str>,
     pub(super) records: &'a [AgentSessionRecord],
     pub(super) panes: &'a [PaneTarget],
+    pub(super) artifacts: &'a [Artifact],
+}
+
+struct WorkspaceSessionData<'a> {
+    project: PluginProject,
+    records: Vec<AgentSessionRecord>,
+    panes: Vec<PaneTarget>,
+    artifacts: &'a [Artifact],
+}
+
+fn artifact_scope_changed(previous: &HashSet<i64>, projects: &[PluginProject]) -> bool {
+    previous.len() != projects.len()
+        || projects
+            .iter()
+            .any(|project| !previous.contains(&project.id))
 }
 
 /// Merge durable `agent_sessions` records with live project panes and published
@@ -721,99 +808,76 @@ pub(super) struct WorkspaceSessions<'a> {
 pub(super) fn build_session_groups(
     current: &WorkspaceSessions<'_>,
     siblings: &[WorkspaceSessions<'_>],
-    artifacts: &[Artifact],
     filter: SessionFilter,
     query: &str,
     now: DateTime<Utc>,
 ) -> (Vec<SessionGroup>, SessionCounts) {
-    let rows = rows_for_workspace(current, Some(artifacts), now);
-
     let mut counts = SessionCounts::default();
-    let mut pinned = Vec::new();
-    let mut open = Vec::new();
-    let mut today = Vec::new();
-    let mut earlier = Vec::new();
-    let mut current_total = 0usize;
     let q = query.trim().to_lowercase();
-
-    for (row, is_today) in rows {
-        current_total += 1;
-        if !matches_query(&row, &q) {
-            continue;
-        }
-        if row.pinned {
-            counts.pinned += 1;
-        }
-        if row.artifact_count > 0 {
-            counts.with_artifacts += 1;
-        }
-        counts.all += 1;
-        if !matches_filter(&row, filter) {
-            continue;
-        }
-        if row.pinned {
-            pinned.push(row);
-        } else if row.online {
-            open.push(row);
-        } else if is_today {
-            today.push(row);
-        } else {
-            earlier.push(row);
-        }
-    }
-
-    pinned.sort_by_key(|row| {
-        (
-            std::cmp::Reverse(row.online),
-            std::cmp::Reverse(row.activity),
-        )
-    });
-    open.sort_by_key(row_urgency);
-    today.sort_by_key(|row| std::cmp::Reverse(row.activity));
-    earlier.sort_by_key(|row| std::cmp::Reverse(row.activity));
     let mut groups = Vec::new();
-    push_group(&mut groups, "pinned", "已置顶", false, false, pinned);
-    push_group(&mut groups, "open", "当前打开", false, false, open);
-    push_group(&mut groups, "today", "今天", false, false, today);
-    push_group(&mut groups, "earlier", "更早", false, false, earlier);
+    let workspaces = std::iter::once(current).chain(siblings.iter());
+    for workspace in workspaces {
+        let mut pinned = Vec::new();
+        let mut open = Vec::new();
+        let mut today = Vec::new();
+        let mut earlier = Vec::new();
 
-    // Sibling worktrees: one collapsible group, offline rows kept in the
-    // repository's own order (pinned first, then most recently active).
-    let mut sibling_rows = Vec::new();
-    for workspace in siblings {
-        for (mut row, _) in rows_for_workspace(workspace, None, now) {
+        for (row, is_today) in rows_for_workspace(workspace, now) {
             if !matches_query(&row, &q) {
                 continue;
             }
             if row.pinned {
                 counts.pinned += 1;
             }
+            if row.artifact_count > 0 {
+                counts.with_artifacts += 1;
+            }
             counts.all += 1;
             if !matches_filter(&row, filter) {
                 continue;
             }
-            row.workspace = Some(workspace.project_name.to_string());
-            sibling_rows.push(row);
+            if row.pinned {
+                pinned.push(row);
+            } else if row.online {
+                open.push(row);
+            } else if is_today {
+                today.push(row);
+            } else {
+                earlier.push(row);
+            }
         }
-    }
-    // Order across worktrees before cutting rows: a stale session from an
-    // alphabetically earlier worktree must not push out a just-active one.
-    sibling_rows.sort_by_key(|row| {
-        (
-            std::cmp::Reverse(row.online),
-            std::cmp::Reverse(row.pinned),
-            std::cmp::Reverse(row.activity),
-        )
-    });
-    sibling_rows.truncate(MAX_SIBLING_ROWS);
-    if !sibling_rows.is_empty() {
-        groups.push(SessionGroup {
-            key: "siblings".to_string(),
-            title: "同仓库其它工作区".to_string(),
-            collapsible: true,
-            default_expanded: current_total == 0,
-            rows: sibling_rows,
+
+        pinned.sort_by_key(|row| {
+            (
+                std::cmp::Reverse(row.online),
+                std::cmp::Reverse(row.activity),
+            )
         });
+        open.sort_by_key(row_urgency);
+        today.sort_by_key(|row| std::cmp::Reverse(row.activity));
+        earlier.sort_by_key(|row| std::cmp::Reverse(row.activity));
+        let mut rows = Vec::new();
+        rows.extend(pinned);
+        rows.extend(open);
+        rows.extend(today);
+        rows.extend(earlier);
+        let is_current = workspace.project_id == current.project_id;
+        let include_empty_current = is_current && filter == SessionFilter::All && q.is_empty();
+        if rows.is_empty() && !include_empty_current {
+            continue;
+        }
+        let branch_name = workspace
+            .branch_name
+            .filter(|branch| !branch.trim().is_empty());
+        push_group(
+            &mut groups,
+            &format!("worktree:{}", workspace.project_id),
+            branch_name.unwrap_or(workspace.project_name),
+            is_current,
+            is_current,
+            branch_name.is_some(),
+            rows,
+        );
     }
 
     (groups, counts)
@@ -823,18 +887,17 @@ fn push_group(
     groups: &mut Vec<SessionGroup>,
     key: &str,
     title: &str,
-    collapsible: bool,
     default_expanded: bool,
+    is_current: bool,
+    has_branch: bool,
     rows: Vec<SessionRow>,
 ) {
-    if rows.is_empty() {
-        return;
-    }
     groups.push(SessionGroup {
         key: key.to_string(),
         title: title.to_string(),
-        collapsible,
         default_expanded,
+        is_current,
+        has_branch,
         rows,
     });
 }
@@ -853,10 +916,11 @@ fn matches_query(row: &SessionRow, query: &str) -> bool {
         || row.agent_name.to_lowercase().contains(query)
         || row.agent.to_lowercase().contains(query)
         || row.session_id.to_lowercase().contains(query)
+        || row.workspace_name.to_lowercase().contains(query)
         || row
-            .workspace
+            .branch_name
             .as_deref()
-            .is_some_and(|workspace| workspace.to_lowercase().contains(query))
+            .is_some_and(|branch| branch.to_lowercase().contains(query))
         || row
             .subdir
             .as_deref()
@@ -878,13 +942,12 @@ fn row_urgency(row: &SessionRow) -> (u8, bool, std::cmp::Reverse<i64>) {
 
 fn rows_for_workspace(
     workspace: &WorkspaceSessions<'_>,
-    artifacts: Option<&[Artifact]>,
     now: DateTime<Utc>,
 ) -> Vec<(SessionRow, bool)> {
     // Artifacts are stored per `(agent, session)`; a session id alone is not
     // an identity any more.
     let mut artifacts_by_session: HashMap<(&str, &str), Vec<PathBuf>> = HashMap::new();
-    for artifact in artifacts.unwrap_or_default() {
+    for artifact in workspace.artifacts {
         let (agent, session) = (
             artifact.meta.agent.as_str(),
             artifact.meta.session_id.as_str(),
@@ -966,6 +1029,7 @@ fn rows_for_workspace(
             // "no artifacts" filter.
             session_key: crate::artifacts::session_key(&rec.agent, &rec.agent_session_id),
             cwd: rec.cwd.clone(),
+            workspace_name: workspace.project_name.to_string(),
             subdir: relative_subdir(&rec.cwd, workspace.project_root),
             title,
             pinned: rec.pinned,
@@ -980,7 +1044,7 @@ fn rows_for_workspace(
             activity,
             time_label,
             resume_cmd: format_resume_command(&rec.agent, &rec.agent_session_id),
-            workspace: None,
+            branch_name: workspace.branch_name.map(str::to_owned),
         };
         all_rows.push((row, is_today));
     }
@@ -1000,7 +1064,7 @@ fn rows_for_workspace(
             meta_name.to_string()
         };
         let row = SessionRow {
-            key: format!("live-pane:{}", pane.pane),
+            key: format!("live-pane:{}:{}", workspace.project_id, pane.pane),
             project_id: workspace.project_id,
             agent: agent_id.to_string(),
             agent_name,
@@ -1008,6 +1072,7 @@ fn rows_for_workspace(
             session_id: String::new(),
             session_key: String::new(),
             cwd: workspace.project_root.to_string_lossy().into_owned(),
+            workspace_name: workspace.project_name.to_string(),
             subdir: None,
             title: pane.title.clone(),
             pinned: false,
@@ -1022,7 +1087,7 @@ fn rows_for_workspace(
             activity: 0,
             time_label: String::new(),
             resume_cmd: String::new(),
-            workspace: None,
+            branch_name: workspace.branch_name.map(str::to_owned),
         };
         all_rows.push((row, true));
     }

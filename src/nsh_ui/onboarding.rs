@@ -408,10 +408,9 @@ mod view {
         kumu_switch_bare, meta_text, pill, row_title, section_title,
     };
     use crate::nsh_ui::theme::{
-        TOKEN_ACCENT_PILL_BG, kumu_color, link_color, success_color, text_xs_size, warning_color,
+        MOTION_QUICK_MS, TOKEN_ACCENT_PILL_BG, kumu_color, link_color, success_color, text_xs_size,
+        warning_color,
     };
-
-    const STEPPER_TRANSITION_MS: f32 = 120.0;
 
     #[derive(Clone, Debug, PartialEq, Props)]
     pub(super) struct OnboardingRootProps {
@@ -569,7 +568,7 @@ mod view {
                     .outline_color(move || active_theme().ring)
             })
             .when(!reduce_motion(), |s| {
-                s.transition_colors().duration(STEPPER_TRANSITION_MS)
+                s.transition_colors().duration(MOTION_QUICK_MS)
             })
             .hover(move |s| {
                 s.bg(move || {
@@ -800,7 +799,7 @@ mod view {
                                     .outline_color(move || active_theme().ring)
                             })
                             .when(!reduce_motion(), |s| {
-                                s.transition_colors().duration(STEPPER_TRANSITION_MS)
+                                s.transition_colors().duration(MOTION_QUICK_MS)
                             })
                             .on_press(move || send(&tx_click, OnboardingAction::GoToStep(step)))
                             .child(dot)

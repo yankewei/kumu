@@ -39,7 +39,13 @@ impl KumuApp {
     pub(super) fn plugin_project(&self, cx: &App) -> Option<PluginProject> {
         self.selected
             .and_then(|id| self.workspace.read(cx).project(id))
-            .map(PluginProject::from)
+            .map(|project| self.plugin_project_info(project))
+    }
+
+    fn plugin_project_info(&self, project: &Project) -> PluginProject {
+        let mut info = PluginProject::from(project);
+        info.branch_name = self.project_branches.get(&project.id).cloned();
+        info
     }
 
     /// How plugins hand text to the user's terminal. A panel names the pane it
@@ -441,9 +447,13 @@ impl KumuApp {
                 self.focus_terminal(window, cx);
             }
             SessionOpenRequest::OpenArtifactsPanel {
+                project_id,
                 session_key,
                 session_title,
             } => {
+                if self.selected != Some(project_id) {
+                    self.select_project(project_id, cx);
+                }
                 let Some(spec) = crate::plugins::spec(crate::plugins::artifacts::ID) else {
                     return;
                 };
@@ -754,7 +764,7 @@ impl KumuApp {
             .filter(|candidate| {
                 candidate.id != project && repository_root(projects, candidate.id) == Some(root)
             })
-            .map(PluginProject::from)
+            .map(|candidate| self.plugin_project_info(candidate))
             .collect()
     }
 
@@ -780,10 +790,10 @@ impl KumuApp {
         });
     }
 
-    /// Scan the CLIs' own conversation files for `project` in the background.
-    /// Only the sessions drawer asks for this, at most once per
-    /// [`HISTORY_SCAN_TTL`] unless forced, and imports never overwrite
-    /// existing rows.
+    /// Scan the CLIs' own conversation files for every attached worktree in
+    /// `project`'s repository. Only the sessions drawer asks for this, at most
+    /// once per [`HISTORY_SCAN_TTL`] per worktree unless forced, and imports
+    /// never overwrite existing rows.
     pub(super) fn scan_session_history(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.open_plugin != Some(crate::plugins::sessions::ID) {
             return;
@@ -791,30 +801,52 @@ impl KumuApp {
         let Some(project) = self.plugin_project(cx) else {
             return;
         };
+        let projects = self.workspace.read(cx).projects();
+        let Some(root) = repository_root(projects, project.id) else {
+            return;
+        };
         let now = Instant::now();
-        if !force
-            && self
-                .history_scanned_at
-                .get(&project.id)
-                .is_some_and(|at| now.duration_since(*at) < HISTORY_SCAN_TTL)
-        {
+        let targets: Vec<_> = projects
+            .iter()
+            .filter(|candidate| repository_root(projects, candidate.id) == Some(root))
+            .filter(|candidate| {
+                force
+                    || self
+                        .history_scanned_at
+                        .get(&candidate.id)
+                        .is_none_or(|at| now.duration_since(*at) >= HISTORY_SCAN_TTL)
+            })
+            .map(|candidate| (candidate.id, std::path::PathBuf::from(&candidate.path)))
+            .collect();
+        if targets.is_empty() {
             return;
         }
-        self.history_scanned_at.insert(project.id, now);
-        let project_id = project.id;
-        let path = project.path.clone();
+        for (project_id, _) in &targets {
+            self.history_scanned_at.insert(*project_id, now);
+        }
         cx.spawn(async move |this, cx| {
             let found = cx
-                .background_spawn(async move { crate::agent::history_scan::scan(&path) })
+                .background_spawn(async move {
+                    targets
+                        .into_iter()
+                        .map(|(project_id, path)| {
+                            (project_id, crate::agent::history_scan::scan(&path))
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .await;
-            if found.is_empty() {
+            if found.iter().all(|(_, sessions)| sessions.is_empty()) {
                 return;
             }
             let _ = this.update(cx, |app, cx| {
-                let imported = app
-                    .workspace
-                    .read(cx)
-                    .import_agent_sessions(project_id, &found);
+                let imported: usize = found
+                    .into_iter()
+                    .map(|(project_id, sessions)| {
+                        app.workspace
+                            .read(cx)
+                            .import_agent_sessions(project_id, &sessions)
+                    })
+                    .sum();
                 if imported > 0 {
                     app.sync_open_plugin_live(cx);
                 }

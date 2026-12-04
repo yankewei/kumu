@@ -23,10 +23,14 @@ use crate::nsh_ui::components::{
     ButtonVariant, ControlTone, kumu_agent_logo, kumu_button, kumu_icon_button, kumu_input,
     kumu_segmented_tab, kumu_segmented_tabs, meta_text,
 };
-use crate::nsh_ui::theme::{link_color, success_color, text_sm_size, text_xs_size, warning_color};
+use crate::nsh_ui::theme::{
+    MOTION_QUICK_MS, link_color, success_color, text_sm_size, text_xs_size, warning_color,
+};
 
 /// Width of the trailing slot that swaps the time for row actions.
 const TRAILING_SLOT: f32 = 56.0;
+pub(super) const INITIAL_VISIBLE_ROWS: usize = 30;
+const VISIBLE_ROWS_INCREMENT: usize = 30;
 
 #[derive(Clone, Debug, PartialEq, Props)]
 pub(super) struct SessionsRootProps {
@@ -96,9 +100,6 @@ pub(super) fn escape_step(renaming: bool, pending_remove: bool, query: &str) -> 
 }
 
 fn group_is_open(group: &SessionGroup, folded: &HashMap<String, bool>) -> bool {
-    if !group.collapsible {
-        return true;
-    }
     folded
         .get(&group.key)
         .copied()
@@ -109,12 +110,19 @@ fn group_is_open(group: &SessionGroup, folded: &HashMap<String, bool>) -> bool {
 pub(super) fn visible_row_keys(
     snapshot: &SessionsSnapshot,
     folded: &HashMap<String, bool>,
+    visible_limits: &HashMap<String, usize>,
 ) -> Vec<String> {
     snapshot
         .groups
         .iter()
         .filter(|group| group_is_open(group, folded))
-        .flat_map(|group| group.rows.iter().map(|row| row.key.clone()))
+        .flat_map(|group| {
+            let limit = visible_limits
+                .get(&group.key)
+                .copied()
+                .unwrap_or(INITIAL_VISIBLE_ROWS);
+            group.rows.iter().take(limit).map(|row| row.key.clone())
+        })
         .collect()
 }
 
@@ -502,7 +510,7 @@ fn row_element(
             },
         ));
 
-    let mut sub_line = view()
+    let sub_line = view()
         .flex_row()
         .items_center()
         .gap_1p5()
@@ -510,17 +518,46 @@ fn row_element(
         .child(meta_text(row.agent_name.clone()).flex_shrink_0())
         .child(status_line(&row));
 
-    if let Some(workspace) = &row.workspace {
-        sub_line = sub_line.child(
-            meta_text(format!("· {workspace}"))
-                .min_w_0()
-                .app_class("truncate"),
-        );
+    let branch_badge = row.branch_name.as_ref().map(|branch_name| {
+        view()
+            .flex_row()
+            .flex_shrink_0()
+            .max_w(px(80.0))
+            .items_center()
+            .gap_0p5()
+            .px_1()
+            .rounded(move || active_theme().radius)
+            .border_1()
+            .border_color(move || active_theme().border)
+            .bg(move || active_theme().background)
+            .child(
+                icon_svg("icons/git-branch.svg", 10.0)
+                    .flex_shrink_0()
+                    .text_color(move || active_theme().muted_foreground),
+            )
+            .child(
+                text(branch_name.clone())
+                    .min_w_0()
+                    .app_class("truncate")
+                    .text_size(text_xs_size)
+                    .font_family(move || {
+                        active_theme()
+                            .font_mono
+                            .clone()
+                            .unwrap_or_else(|| SharedString::from(crate::fonts::TERM_FONT))
+                    })
+                    .text_color(move || active_theme().muted_foreground),
+            )
+    });
+    let mut details_line = view().flex_row().items_center().gap_1p5().min_w_0();
+    if let Some(branch_badge) = branch_badge {
+        details_line = details_line.child(branch_badge);
     }
 
     if let Some(subdir) = &row.subdir {
-        sub_line = sub_line.child(
+        details_line = details_line.child(
             text(subdir.clone())
+                .flex_1()
                 .min_w_0()
                 .app_class("truncate")
                 .text_size(text_xs_size)
@@ -537,7 +574,7 @@ fn row_element(
     if row.artifact_count > 0 {
         let tx_art = tx.clone();
         let artifact_key = key.clone();
-        sub_line = sub_line.child(
+        details_line = details_line.child(
             view()
                 .role(AccessibilityRole::Link)
                 .label("查看关联 Artifacts")
@@ -635,7 +672,7 @@ fn row_element(
     let mut outer = view()
         .flex_row()
         .w_full()
-        .min_h(px(46.0))
+        .min_h(px(56.0))
         .pl_1p5()
         .pr_1()
         .gap_2()
@@ -661,21 +698,40 @@ fn row_element(
     } else {
         outer = outer.hover(|s| s.bg(move || active_theme().accent.opacity(0.35)));
     }
+    outer = outer.when(!reduce_motion(), |s| {
+        s.transition_colors().duration(MOTION_QUICK_MS)
+    });
+
+    let row_label = match &row.branch_name {
+        Some(branch_name) => format!("{}，{}，分支 {}", row.title, row.agent_name, branch_name),
+        None => format!("{}，{}", row.title, row.agent_name),
+    };
+    let mut row_copy = view()
+        .flex_1()
+        .min_w_0()
+        .flex_col()
+        .gap_0p5()
+        .child(title_line)
+        .child(sub_line);
+    if row.branch_name.is_some() || row.subdir.is_some() || row.artifact_count > 0 {
+        row_copy = row_copy.child(details_line);
+    }
 
     outer
         .child(
             view()
                 .element_ref(&row_ref)
                 .role(AccessibilityRole::Button)
-                .label(row.title.clone())
+                .label(row_label)
                 .flex_1()
                 .min_w_0()
-                .min_h(px(44.0))
+                .min_h(px(54.0))
                 .flex_row()
                 .items_center()
                 .gap_2()
                 .rounded(move || active_theme().radius)
                 .app_class("cursor-pointer")
+                .active(|s| s.bg(move || active_theme().accent.opacity(0.55)))
                 .focus_visible(|s| {
                     s.outline(px(2.0))
                         .outline_color(move || active_theme().ring)
@@ -694,15 +750,7 @@ fn row_element(
                     );
                 })
                 .child(logo_box)
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(title_line)
-                        .child(sub_line),
-                ),
+                .child(row_copy),
         )
         .child(trailing)
         .into_element()
@@ -718,89 +766,77 @@ fn group_element(
     pending_remove: Signal<Option<String>>,
     focused_row: Signal<Option<String>>,
     folded: Signal<HashMap<String, bool>>,
+    visible_limits: Signal<HashMap<String, usize>>,
     row_refs: Rc<RefCell<HashMap<String, ElementRef>>>,
 ) -> impl IntoElement {
     let count = group.rows.len();
-    let key = group.key.clone();
+    let key = group.key;
     let title = group.title.clone();
-    let collapsible = group.collapsible;
     let default_open = group.default_expanded;
-
-    let mut header = view()
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .min_w_0()
-        .px_2()
-        .pt_2()
-        .pb_1();
-
-    if collapsible {
-        // The chevron and expanded state are rebuilt by the same signal the
-        // row list obeys, so a toggle flips the arrow and the rows together.
-        let close_key = key.clone();
-        header = header.child(dynamic(move || {
-            let open = folded
-                .get()
-                .get(&close_key)
-                .copied()
-                .unwrap_or(default_open);
-            let press_key = close_key.clone();
-            view()
-                .role(AccessibilityRole::Button)
-                .label(format!("{title}，{count} 个会话"))
-                .accessibility_state(nsh_core::AccessibilityState {
-                    expanded: Some(open),
-                    ..Default::default()
-                })
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .min_w_0()
-                .flex_1()
-                .rounded(move || active_theme().radius)
-                .focus_visible(|s| {
-                    s.outline(px(2.0))
-                        .outline_color(move || active_theme().ring)
-                })
-                .on_press(move || {
-                    let mut next = folded.get_untracked();
-                    let current = next.get(&press_key).copied().unwrap_or(default_open);
-                    next.insert(press_key.clone(), !current);
-                    folded.set(next);
-                })
-                .child(
-                    icon_svg(
-                        if open {
-                            "icons/chevron-down.svg"
-                        } else {
-                            "icons/chevron-right.svg"
-                        },
-                        12.0,
-                    )
-                    .text_color(move || active_theme().muted_foreground),
-                )
-                .child(
-                    text(title.clone())
-                        .flex_1()
-                        .min_w_0()
-                        .app_class("truncate")
-                        .text_size(text_xs_size)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || active_theme().muted_foreground),
-                )
-                .child(
-                    text(format!("{count}"))
-                        .flex_shrink_0()
-                        .text_size(text_xs_size)
-                        .text_color(move || active_theme().muted_foreground),
-                )
-                .into_element()
-        }));
-    } else {
-        header = header
+    let is_current = group.is_current;
+    let has_branch = group.has_branch;
+    let header_key = key.clone();
+    let header = dynamic(move || {
+        let open = folded
+            .get()
+            .get(&header_key)
+            .copied()
+            .unwrap_or(default_open);
+        let press_key = header_key.clone();
+        let accessible_title = if is_current {
+            format!("{title}，当前工作区，{count} 个会话")
+        } else {
+            format!("{title}，{count} 个会话")
+        };
+        let mut button = view()
+            .role(AccessibilityRole::Button)
+            .label(accessible_title)
+            .accessibility_state(nsh_core::AccessibilityState {
+                expanded: Some(open),
+                ..Default::default()
+            })
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .flex_1()
+            .rounded(move || active_theme().radius)
+            .hover(|s| s.bg(move || active_theme().accent.opacity(0.35)))
+            .active(|s| s.bg(move || active_theme().accent.opacity(0.55)))
+            .when(!reduce_motion(), |s| {
+                s.transition_colors().duration(MOTION_QUICK_MS)
+            })
+            .focus_visible(|s| {
+                s.outline(px(2.0))
+                    .outline_color(move || active_theme().ring)
+            })
+            .on_press(move || {
+                let mut next = folded.get_untracked();
+                let current = next.get(&press_key).copied().unwrap_or(default_open);
+                next.insert(press_key.clone(), !current);
+                folded.set(next);
+            })
             .child(
-                text(title)
+                icon_svg(
+                    if open {
+                        "icons/chevron-down.svg"
+                    } else {
+                        "icons/chevron-right.svg"
+                    },
+                    12.0,
+                )
+                .text_color(move || active_theme().muted_foreground),
+            );
+        if has_branch {
+            button = button.child(
+                icon_svg("icons/git-branch.svg", 11.0)
+                    .flex_shrink_0()
+                    .text_color(move || active_theme().muted_foreground),
+            );
+        }
+        button
+            .child(
+                text(title.clone())
                     .flex_1()
                     .min_w_0()
                     .app_class("truncate")
@@ -808,51 +844,66 @@ fn group_element(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || active_theme().muted_foreground),
             )
+            .child(when(is_current, || {
+                text("当前")
+                    .flex_shrink_0()
+                    .text_size(text_xs_size)
+                    .text_color(link_color)
+            }))
             .child(
                 text(format!("{count}"))
                     .flex_shrink_0()
                     .text_size(text_xs_size)
                     .text_color(move || active_theme().muted_foreground),
-            );
-    }
+            )
+            .into_element()
+    });
 
-    let mut section = view().flex_col().w_full().pb_1().child(header);
-    let group_key = group.key.clone();
-    for row in group.rows {
-        let row_key_c = row.key.clone();
-        let row_key_r = row.key.clone();
-        let refs = row_refs.clone();
-        let row_ref = *refs
-            .borrow_mut()
-            .entry(row.key.clone())
-            .or_insert_with(element_ref);
-        let tx_row = tx.clone();
-        let agents_row = installed_agents.clone();
-        let is_confirming =
-            computed(move || pending_remove.get().as_deref() == Some(row_key_c.as_str()));
-        let is_renaming = computed(move || {
-            renaming
-                .get()
-                .as_ref()
-                .is_some_and(|(k, _)| k == row_key_r.as_str())
-        });
-        let group_key_row = group_key.clone();
-        section = section.child(dynamic(move || {
-            // Only a collapsible group can be folded; the workspace groups
-            // always show their rows.
-            let open = !collapsible
-                || folded
+    let rows = group.rows;
+    let rows_count = rows.len();
+    let rows_key = key.clone();
+    let tx_rows = tx.clone();
+    let agents_rows = installed_agents;
+    let row_refs_rows = row_refs.clone();
+    let rows_element = dynamic(move || {
+        let open = folded.get().get(&rows_key).copied().unwrap_or(default_open);
+        if !open {
+            return view().into_element();
+        }
+        if rows.is_empty() {
+            return view()
+                .px_2()
+                .py_2()
+                .child(meta_text("此工作区还没有会话"))
+                .into_element();
+        }
+
+        let visible_count = visible_limits
+            .get()
+            .get(&rows_key)
+            .copied()
+            .unwrap_or(INITIAL_VISIBLE_ROWS)
+            .min(rows_count);
+        let mut list = view().flex_col().w_full();
+        for row in rows.iter().take(visible_count).cloned() {
+            let row_key_c = row.key.clone();
+            let row_key_r = row.key.clone();
+            let row_ref = *row_refs_rows
+                .borrow_mut()
+                .entry(row.key.clone())
+                .or_insert_with(element_ref);
+            let is_confirming =
+                computed(move || pending_remove.get().as_deref() == Some(row_key_c.as_str()));
+            let is_renaming = computed(move || {
+                renaming
                     .get()
-                    .get(&group_key_row)
-                    .copied()
-                    .unwrap_or(default_open);
-            if !open {
-                return view().into_element();
-            }
-            row_element(
-                row.clone(),
-                agents_row.clone(),
-                tx_row.clone(),
+                    .as_ref()
+                    .is_some_and(|(key, _)| key == row_key_r.as_str())
+            });
+            list = list.child(row_element(
+                row,
+                agents_rows.clone(),
+                tx_rows.clone(),
                 renaming,
                 rename_draft,
                 pending_remove,
@@ -860,10 +911,56 @@ fn group_element(
                 is_renaming.get(),
                 is_confirming.get(),
                 row_ref,
-            )
-        }));
-    }
-    section
+            ));
+        }
+
+        if visible_count < rows_count {
+            let remaining = rows_count - visible_count;
+            let more_key = rows_key.clone();
+            list = list.child(
+                view()
+                    .flex_row()
+                    .w_full()
+                    .justify_center()
+                    .px_2()
+                    .py_1()
+                    .child(
+                        kumu_button(
+                            format!("显示更多（还有 {remaining} 条）"),
+                            ButtonVariant::Ghost,
+                        )
+                        .on_press(move || {
+                            let mut next = visible_limits.get_untracked();
+                            let current =
+                                next.get(&more_key).copied().unwrap_or(INITIAL_VISIBLE_ROWS);
+                            next.insert(
+                                more_key.clone(),
+                                current.saturating_add(VISIBLE_ROWS_INCREMENT),
+                            );
+                            visible_limits.set(next);
+                        }),
+                    ),
+            );
+        }
+        list.into_element()
+    });
+
+    view()
+        .flex_col()
+        .w_full()
+        .pb_1()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .min_w_0()
+                .px_2()
+                .pt_2()
+                .pb_1()
+                .child(header),
+        )
+        .child(rows_element)
 }
 
 fn segmented_label(label: &str, count: usize) -> String {
@@ -955,6 +1052,7 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
     let focused_row = signal(Option::<String>::None);
     let root_ref = element_ref();
     let folded = signal(HashMap::<String, bool>::new());
+    let visible_limits = signal(HashMap::<String, usize>::new());
     let row_refs: Rc<RefCell<HashMap<String, ElementRef>>> = Rc::new(RefCell::new(HashMap::new()));
 
     if let Some(mut rx) = events_rx {
@@ -974,6 +1072,36 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
             }
         });
     }
+
+    let scope_bar = dynamic(move || {
+        let snapshot = state.get();
+        if snapshot.project_id.is_none() {
+            return view().into_element();
+        }
+        let summary = if snapshot.loaded {
+            format!(
+                "{} 个工作区 · {} 个会话",
+                snapshot.workspace_count, snapshot.total
+            )
+        } else {
+            "正在读取…".to_string()
+        };
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .pt_2()
+            .pb_1()
+            .child(
+                text("整个项目")
+                    .text_size(text_xs_size)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || active_theme().foreground),
+            )
+            .child(meta_text(summary))
+            .into_element()
+    });
 
     // Segmented filters: the first layer under the host's title bar.
     let filter_bar = {
@@ -1042,7 +1170,7 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
                             .flex_1()
                             .on_focus(move || focused_row.set(None))
                             .on_blur(move || root_ref.focus())
-                            .placeholder("搜索标题、Agent、工作区或子目录…")
+                            .placeholder("搜索标题、Agent、分支或子目录…")
                             .placeholder_color(crate::nsh_ui::theme::placeholder_color)
                             .text_size(text_xs_size)
                             .text_color(move || active_theme().foreground)
@@ -1107,6 +1235,7 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
                     pending_remove,
                     focused_row,
                     folded,
+                    visible_limits,
                     row_refs.clone(),
                 ));
             }
@@ -1175,7 +1304,11 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
             if renaming.get_untracked().is_some() {
                 return;
             }
-            let keys = visible_row_keys(&state.get_untracked(), &folded.get_untracked());
+            let keys = visible_row_keys(
+                &state.get_untracked(),
+                &folded.get_untracked(),
+                &visible_limits.get_untracked(),
+            );
             if keys.is_empty() {
                 return;
             }
@@ -1196,6 +1329,7 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
                 row_ref.focus();
             }
         })
+        .child(scope_bar)
         .child(filter_bar)
         .child(search_bar)
         .child(body)

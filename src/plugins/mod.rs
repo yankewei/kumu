@@ -169,6 +169,7 @@ pub enum SessionOpenRequest {
     /// Open the artifacts drawer filtered to one conversation. `session_key`
     /// is the artifact key (`agent-session:<id>`), not the row key.
     OpenArtifactsPanel {
+        project_id: i64,
         session_key: String,
         session_title: String,
     },
@@ -353,12 +354,22 @@ impl PluginHost {
 }
 
 /// The project a plugin panel is showing.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct PluginProject {
     pub id: i64,
     pub name: String,
     pub path: PathBuf,
+    /// Current branch for this checkout, when the host has probed Git.
+    pub branch_name: Option<String>,
 }
+
+impl PartialEq for PluginProject {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.path == other.path
+    }
+}
+
+impl Eq for PluginProject {}
 
 impl From<&Project> for PluginProject {
     fn from(project: &Project) -> Self {
@@ -366,6 +377,7 @@ impl From<&Project> for PluginProject {
             id: project.id,
             name: project.name.clone(),
             path: PathBuf::from(&project.path),
+            branch_name: None,
         }
     }
 }

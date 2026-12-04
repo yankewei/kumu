@@ -8,7 +8,7 @@
 //! The CLI is the only writer. It stages a complete directory, then renames it
 //! into place so a reader never sees a half-written artifact.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
@@ -364,27 +364,48 @@ pub fn publish(options: PublishOptions) -> Result<Artifact, ArtifactError> {
 
 /// Every readable artifact published from `project_path`, newest first.
 pub fn scan(store: &Path, project_path: &Path) -> Vec<Artifact> {
-    let wanted = canonical_project(project_path);
-    let mut artifacts: Vec<Artifact> = Vec::new();
+    scan_projects(store, &[(0, project_path.to_path_buf())])
+        .remove(&0)
+        .unwrap_or_default()
+}
+
+/// Every readable artifact for the requested projects, grouped by project id.
+/// The store is walked once regardless of how many worktrees are requested.
+pub fn scan_projects(store: &Path, projects: &[(i64, PathBuf)]) -> HashMap<i64, Vec<Artifact>> {
+    let mut project_ids_by_path: HashMap<String, Vec<i64>> = HashMap::new();
+    for (project_id, path) in projects {
+        project_ids_by_path
+            .entry(canonical_project(path))
+            .or_default()
+            .push(*project_id);
+    }
+
+    let mut artifacts_by_project: HashMap<i64, Vec<Artifact>> = HashMap::new();
     for agent in subdirs(store) {
         for session in subdirs(&agent) {
             for dir in subdirs(&session) {
-                // Filtering by project before validating the entry keeps the
-                // drawer's 2-second refresh off other projects' files.
                 let Some(meta) = load_meta(&dir).filter(meta_is_current) else {
                     continue;
                 };
-                if meta.project_path != wanted {
+                let Some(project_ids) = project_ids_by_path.get(&meta.project_path) else {
                     continue;
-                }
-                if let Some(artifact) = validate_artifact(&dir, meta) {
-                    artifacts.push(artifact);
+                };
+                let Some(artifact) = validate_artifact(&dir, meta) else {
+                    continue;
+                };
+                for project_id in project_ids {
+                    artifacts_by_project
+                        .entry(*project_id)
+                        .or_default()
+                        .push(artifact.clone());
                 }
             }
         }
     }
-    sort_newest_first(&mut artifacts);
-    artifacts
+    for artifacts in artifacts_by_project.values_mut() {
+        sort_newest_first(artifacts);
+    }
+    artifacts_by_project
 }
 
 /// Every readable artifact in the store, newest first.
@@ -1144,6 +1165,30 @@ mod tests {
             find(&store.0, artifact.id()).map(|a| a.meta),
             Some(artifact.meta)
         );
+    }
+
+    #[test]
+    fn scan_projects_groups_artifacts_by_project_path() {
+        let store = TempStore::new();
+        let mut first = options(&store.0, PublishInput::Stdin(b"# First".to_vec()));
+        first.origin = Origin::new("claude", "first-session", "/repo/first");
+        publish(first).expect("publish first project artifact");
+
+        let mut second = options(&store.0, PublishInput::Stdin(b"# Second".to_vec()));
+        second.origin = Origin::new("codex", "second-session", "/repo/second");
+        publish(second).expect("publish second project artifact");
+
+        let by_project = scan_projects(
+            &store.0,
+            &[
+                (1, PathBuf::from("/repo/first")),
+                (2, PathBuf::from("/repo/second")),
+            ],
+        );
+        assert_eq!(by_project.get(&1).map(Vec::len), Some(1));
+        assert_eq!(by_project.get(&2).map(Vec::len), Some(1));
+        assert_eq!(by_project[&1][0].meta.project_path, "/repo/first");
+        assert_eq!(by_project[&2][0].meta.project_path, "/repo/second");
     }
 
     #[test]
