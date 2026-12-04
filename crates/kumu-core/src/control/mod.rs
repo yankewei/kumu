@@ -304,6 +304,9 @@ mod tests {
             project_path: "/tmp".into(),
             agent_session_id: None,
             tab_name: "工作区 1".into(),
+            state: "idle".into(),
+            attention: None,
+            unread: false,
             cols: 120,
             rows: 38,
             exited: false,
@@ -429,6 +432,9 @@ mod tests {
                                     project_path: "/tmp/kumu".into(),
                                     agent_session_id: Some("session-1".into()),
                                     tab_name: "工作区 1".into(),
+                                    state: "idle".into(),
+                                    attention: None,
+                                    unread: false,
                                     cols: 80,
                                     rows: 24,
                                     exited: false,
@@ -461,6 +467,17 @@ mod tests {
                                 moved: Some(-15),
                             }))
                             .expect("scroll reply");
+                    }
+                    Command::Key {
+                        target,
+                        from,
+                        key,
+                        reply,
+                    } => {
+                        assert!(matches!(target, PaneTarget::Id(5)));
+                        assert_eq!(from, Some(3));
+                        assert_eq!(key, "ctrl-c");
+                        reply.send(Ok(summary(5))).expect("key reply");
                     }
                     Command::ArtifactPublished { .. } | Command::ArtifactOpen { .. } => {}
                 }
@@ -537,6 +554,17 @@ mod tests {
         )
         .expect("send");
         assert_eq!(send["submitted"], true);
+
+        let keyed = call_here(
+            &path,
+            &Request::Key {
+                pane: PaneTarget::Id(5),
+                from: Some(3),
+                key: "ctrl-c".into(),
+            },
+        )
+        .expect("key");
+        assert_eq!(keyed["id"], 5);
 
         let waited = call_here(
             &path,

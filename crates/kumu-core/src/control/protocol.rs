@@ -78,6 +78,17 @@ pub enum Request {
         #[serde(default = "submit_by_default")]
         enter: bool,
     },
+    /// Press one key in a pane. This is what the phone key bar uses; `Send`
+    /// is for text, and a TUI that needs Esc/Ctrl-C/arrows cannot use it.
+    Key {
+        pane: PaneTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<u64>,
+        /// `enter`, `escape`, `tab`, `up`, `down`, `left`, `right`, `f1`..`f12`,
+        /// or a single character. `ctrl-` and `alt-` prefixes are accepted
+        /// (`ctrl-c`, `alt-enter`).
+        key: String,
+    },
     /// Close a pane. Refuses to close the caller's own pane unless `allow_self`.
     Close {
         pane: PaneTarget,
@@ -179,9 +190,23 @@ pub struct PaneSummary {
     /// The tab that owns this pane, as the user named it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tab_name: String,
+    /// Active agent state (`running` / `waiting` / `completed` / `failed`),
+    /// or `idle` when the agent is alive and waiting for nothing.
+    #[serde(default = "idle_state")]
+    pub state: String,
+    /// Why the agent is waiting, when that is known (`permission` / `input`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<String>,
+    /// A status change the user has not looked at yet.
+    #[serde(default)]
+    pub unread: bool,
     pub cols: u16,
     pub rows: u16,
     pub exited: bool,
+}
+
+fn idle_state() -> String {
+    "idle".to_string()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -293,6 +318,12 @@ pub enum Command {
         text: String,
         enter: bool,
         reply: Sender<Result<SendResult, ControlError>>,
+    },
+    Key {
+        target: PaneTarget,
+        from: Option<u64>,
+        key: String,
+        reply: Sender<Result<PaneSummary, ControlError>>,
     },
     Close {
         target: PaneTarget,

@@ -419,6 +419,12 @@ fn ask(commands: &UnboundedSender<Command>, request: Request) -> Result<Value, C
             enter,
             reply,
         }),
+        Request::Key { pane, from, key } => exchange(commands, |reply| Command::Key {
+            target: pane,
+            from,
+            key,
+            reply,
+        }),
         Request::Close {
             pane,
             from,

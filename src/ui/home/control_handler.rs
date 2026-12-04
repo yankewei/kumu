@@ -223,6 +223,31 @@ impl KumuApp {
                     submitted: enter,
                 }));
             }
+            Command::Key {
+                target,
+                from,
+                key,
+                reply,
+            } => {
+                let answer = self.control_resolve(&target, from, cx).and_then(|pane| {
+                    let input = key_input(&key)?;
+                    let term = self
+                        .workspace
+                        .read(cx)
+                        .terminal_for_pane(pane.0)
+                        .ok_or_else(|| {
+                            ControlError::new(
+                                "paneGone",
+                                format!("pane {} is not running", pane.0),
+                            )
+                        })?;
+                    term.key(input);
+                    self.control_summary(pane, cx).ok_or_else(|| {
+                        ControlError::new("paneGone", format!("pane {} is not running", pane.0))
+                    })
+                });
+                let _ = reply.send(answer);
+            }
             Command::Close {
                 target,
                 from,
@@ -940,6 +965,7 @@ impl KumuApp {
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| snapshot.label());
         let agent_session_id = self.pane_conversation(pane).map(|(_, session)| session);
+        let entry = self.agent_status.get(&pane);
         Some(PaneSummary {
             id: pane.0,
             project,
@@ -953,6 +979,14 @@ impl KumuApp {
             project_path: workspace.project(project)?.path.clone(),
             agent_session_id,
             tab_name,
+            state: entry
+                .and_then(|entry| entry.state)
+                .map(|state| state.as_str().to_string())
+                .unwrap_or_else(|| "idle".to_string()),
+            // Permission vs. input is refined once the hook payload is wired
+            // through; until then `waiting` is all the Inbox needs.
+            attention: None,
+            unread: entry.is_some_and(|entry| entry.unseen),
             cols: snapshot
                 .cells
                 .first()
@@ -1033,4 +1067,61 @@ impl KumuApp {
                 .values()
                 .any(|tabs| tabs.panes().contains(&pane))
     }
+}
+
+/// Parse a `pane key` spec into the data the VT input encoder expects.
+///
+/// Accepted forms: `enter`, `escape`/`esc`, `tab`, `up`/`down`/`left`/`right`,
+/// `f1`..`f12`, a single character, and `ctrl-`/`alt-`/`shift-` prefixes
+/// (`ctrl-c`, `alt-enter`, `shift-tab`).
+fn key_input(spec: &str) -> Result<KeyInput, crate::control::ControlError> {
+    let mut rest = spec.trim();
+    let (mut control, mut alt, mut shift) = (false, false, false);
+    loop {
+        let Some((prefix, tail)) = rest.split_once('-') else {
+            break;
+        };
+        let flag = match prefix.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => &mut control,
+            "alt" | "opt" | "option" => &mut alt,
+            "shift" => &mut shift,
+            _ => break,
+        };
+        *flag = true;
+        rest = tail;
+    }
+    let key = match rest.to_ascii_lowercase().as_str() {
+        "" => {
+            return Err(crate::control::ControlError::new(
+                "invalidKey",
+                format!("empty key in '{spec}'"),
+            ));
+        }
+        "esc" | "escape" => "escape".to_string(),
+        "return" => "enter".to_string(),
+        "backtab" => {
+            shift = true;
+            "tab".to_string()
+        }
+        other => other.to_string(),
+    };
+    let key_char = if control {
+        None
+    } else if key.chars().count() == 1 {
+        Some(key.clone())
+    } else {
+        match key.as_str() {
+            "enter" => Some("\r".to_string()),
+            "tab" => Some("\t".to_string()),
+            "space" => Some(" ".to_string()),
+            _ => None,
+        }
+    };
+    Ok(KeyInput {
+        key,
+        key_char,
+        shift,
+        control,
+        alt,
+    })
 }
