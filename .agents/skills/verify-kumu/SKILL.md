@@ -5,7 +5,7 @@ description: "Drive a real isolated Kumu macOS desktop instance and its control 
 
 # Verify Kumu
 
-Kumu is a native macOS desktop app (Rust + GPUI + NSH + libghostty) with a built-in local Unix-socket control CLI (`kumu panes`, `kumu pane ...`, `kumu artifact ...`, `kumu integration ...`, `kumu mcp ...`) and SQLite persistence at `$HOME/.kumu/kumu.db`.
+Kumu is a native macOS desktop app (Rust + GPUI + NSH + libghostty) with a built-in local Unix-socket control CLI (`kumu panes`, `kumu pane ...`, `kumu artifact ...`, `kumu integration ...`) and SQLite persistence at `$HOME/.kumu/kumu.db`.
 
 Read [`features/README.md`](features/README.md) before driving the app, then follow the matching feature recipe.
 

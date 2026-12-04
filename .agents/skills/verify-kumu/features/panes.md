@@ -11,7 +11,7 @@ Pane control lets a user or coding agent list workspace panes, read a pane's ter
 
 ## How to get to it (user POV)
 
-- Run `kumu panes [--json]` or `kumu pane <read|scroll|split|send|wait|close> ...` from inside a Kumu terminal pane (or via the built-in MCP server).
+- Run `kumu panes [--json]` or `kumu pane <read|scroll|split|send|wait|close> ...` from inside a Kumu terminal pane.
 - Split or close panes interactively in the window with `⌘D` (split right), `⌘⇧D` (split down), and `⌘⇧W` (close pane).
 
 ## Driving it with kumu-verify.sh

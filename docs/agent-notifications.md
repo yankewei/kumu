@@ -2,7 +2,7 @@
 
 Kumu 不改写用户的 Agent 启动命令，不添加 `-c`、`--settings` 或 `--extension`，不替换 PATH、ZDOTDIR 或 shell 启动文件。
 
-在 **设置 → 服务商 → 编码 Agent** 对已安装的 Agent 点击开启，或直接运行 `kumu integration install [agent]`，会把通知处理器（Hooks / 原生扩展）、CLI 权限白名单与内嵌 Skills 一并注册到 Agent 的配置或自动发现目录，然后重新启动 Agent。之后使用普通命令、绝对路径、别名或自定义脚本启动，均不要求额外的启动参数。状态诊断可运行 `kumu integration status`；完整集成设计见 [docs/agent-integration-cli.md](agent-integration-cli.md)。
+在 **设置 → 服务商 → 编码 Agent** 对已安装的 Agent 点击开启，或直接运行 `kumu integration install [agent]`，会把通知处理器（Hooks / 原生扩展）、CLI 权限白名单与内嵌 Skills 一并注册到 Agent 的配置或自动发现目录，然后重新启动 Agent。之后使用普通命令、绝对路径、别名或自定义脚本启动，均不要求额外的启动参数。状态诊断可运行 `kumu integration status`。
 
 未安装的 Agent 只显示“未安装”，没有任何通知操作：注册文件只有对应 Agent 的进程才会加载，为一个不存在的 CLI 预写配置既不会生效，也会让状态变成没有覆盖的声明。安装 CLI 后，这一行才会出现 **开启通知**。
 
@@ -45,7 +45,8 @@ Claude Code 和 Codex 都会把 command hook 放到没有控制终端的新 sess
 
 - `KUMU_TERMINAL=1`：只有 Kumu 内的进程才发送通知；
 - `KUMU_APP_BINARY`：当前 Kumu 可执行文件，用于 hook 回调；
-- `KUMU_TTY`：该 PTY 的 slave 设备路径。
+- `KUMU_TTY`：该 PTY 的 slave 设备路径；
+- `KUMU_SESSION_TOKEN`：该 PTY 的随机令牌，用于校验 `kumu-session:` 上报确实来自本窗格。
 
 传输方式按 Agent 的官方能力区分：
 
@@ -55,11 +56,19 @@ Claude Code 和 Codex 都会把 command hook 放到没有控制终端的新 sess
 
 后代进程会继承这些环境变量。不向 hook 的标准输出写入协议内容，也不替用户回答、选择或批准操作。
 
+### OSC 7501 与 Integration／Hooks 的优先级
+
+部分 Agent 还会按终端协议 **OSC 7501** 自己上报运行状态。两类来源同时存在时按 Agent 能力仲裁：
+
+- **Codex／Claude Code／Antigravity CLI／Grok**：OSC 7501 优先。收到带 `app` 的 OSC 7501 后，Hooks 的同类状态与提醒不再覆盖它，避免状态反复和重复提醒。
+- **OpenCode／Pi／Oh My Pi**：Kumu 的原生扩展优先；只有在扩展尚未上报时才采用 OSC 7501。
+- 匿名、`app` 为空或 `state=clear` 的 OSC 7501 不会夺取窗格控制权。
+
 ### 会话 id 也走这条通道
 
 Agent 窗格需要记住“这是哪个对话”，重启后才知道带哪条 `--resume`／`resume`／`--session` 参数。会话 id 因此复用同一个 OSC 通道：
 
-- command hook 从 stdin 的事件 JSON 里读 `session_id`（Claude、Codex；Cursor／Grok 的 `conversation_id`／`thread_id` 也认），在正常通知之前先发一条 `OSC 777;notify;<agent>;kumu-session:<id>`；
+- command hook 从 stdin 的事件 JSON 里读 `session_id`（Claude、Codex；Cursor／Grok 的 `conversation_id`／`thread_id` 也认），在正常通知之前先发一条 `OSC 777;notify;<agent>;kumu-session:<token>:<id>`；`<token>` 来自该 PTY 的 `KUMU_SESSION_TOKEN`，用于拒绝来自其他终端的伪造或串台上报；
 - OpenCode 插件在根会话开始时发同样的序列；
 - Kumu 看到 body 以 `kumu-session:` 开头就把它记到窗格上，**不弹提醒**。
 
@@ -69,7 +78,7 @@ Agent 不一定从「新建 Agent 窗格」启动：手动在普通 shell 窗格
 
 侧边栏全局的「Agent 状态」、窗格标题栏的状态胶囊和页签的注意提示使用同一条 OSC 通道上的静默消息：
 
-- 状态：`OSC 777;notify;<agent>;kumu-status:<running|waiting|completed|failed|resume|idle>`；
+- 状态：`OSC 777;notify;<agent>;kumu-status:<running|waiting|completed|failed|resume|idle|exited>`；
 - 标题：`OSC 777;notify;<agent>;kumu-title:<session-title>`（权威会话标题）或 `kumu-title:prompt:<first-prompt>`（首轮提示词）。
 
 它们都不弹提醒，只更新该 PTY 所属窗格的状态与标题：
@@ -77,7 +86,7 @@ Agent 不一定从「新建 Agent 窗格」启动：手动在普通 shell 窗格
 - 存活即入列：只要 Agent 窗格存在或普通 shell 中启动的 Agent 上报了会话／状态，就会持续留在侧边栏全局列表中，点击只跨项目／跨页签跳转聚焦，**不因查看清除**；只有进程退出回 shell 或关闭窗格时移出。
 - 未查看提示：`waiting`／`failed` 在状态解除前持续显示在 Agent 行和页签。三种状态（`waiting`／`failed`／`completed`）发生在窗格未被聚焦、窗口不在前台或被覆盖层遮挡时都会记录为未查看，并点亮项目行、折叠侧边栏按钮、窗格状态胶囊和页签；切到对应页签、点击窗格或开始输入／滚动后清除。重复的状态上报不会让已经清除的标记重新出现。
 - 标题优先级：Agent 协议上报（`kumu-title:`） > 终端 OSC 0/2 标题（清洗前缀符号并过滤通用程序名／路径） > 回退到 Agent 名称；不再通过拦截终端按键猜测输入标题。
-- 状态流转：新建或重启后为空闲（窗格标题栏不显示胶囊）；提交任务（`UserPromptSubmit`／`agent_start`／`session.execution.started`／Antigravity `PreInvocation`）进入 `running`；权限或提问进入 `waiting`，确认后继续执行（`PostToolUse`／`replied`／对话框结束）发送 `resume` 从 `waiting` 回到 `running`；本轮结束为 `completed`，失败为 `failed`；用户取消中断（OpenCode `interrupted`、Pi `aborted`、OMP `ompInterrupted`、Antigravity `USER_CANCELED`）发送 `idle` 回到空闲。
+- 状态流转：新建或重启后为空闲（窗格标题栏不显示胶囊）；提交任务（`UserPromptSubmit`／`agent_start`／`session.execution.started`／Antigravity `PreInvocation`）进入 `running`；权限或提问进入 `waiting`，确认后继续执行（`PostToolUse`／`replied`／对话框结束）发送 `resume` 从 `waiting` 回到 `running`；本轮结束为 `completed`，失败为 `failed`；用户取消中断（OpenCode `interrupted`、Pi `aborted`、OMP `ompInterrupted`、Antigravity `USER_CANCELED`）发送 `idle` 回到空闲；Agent 主动退出（`SessionEnd`）发送 `exited`，立即移出侧边栏列表。
 
 状态只用于界面，不替代任务结果判断；`Stop` 仍表示本轮结束，不表示改动已验证。
 

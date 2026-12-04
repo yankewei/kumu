@@ -175,13 +175,13 @@ kumu pane wait right --timeout 100                     # 等待目标 Agent 完�
 kumu pane send right - <<'EOF'                         # 仅允许发给 Agent 窗格
 把单测也补上
 EOF
-"$KUMU_APP_BINARY" pane close right
+kumu pane close right
 
 # 发布与管理 Artifacts
-"$KUMU_APP_BINARY" artifact publish ./plan.md --title "登录页重构方案"
-"$KUMU_APP_BINARY" artifact publish ./mockup.html --title "交互原型" --open
-"$KUMU_APP_BINARY" artifact publish ./plan.md --replace <ARTIFACT_ID>
-"$KUMU_APP_BINARY" artifact list
+kumu artifact publish ./plan.md --title "登录页重构方案"
+kumu artifact publish ./mockup.html --title "交互原型" --open
+kumu artifact publish ./plan.md --replace <ARTIFACT_ID>
+kumu artifact list
 ```
 
 </details>
@@ -245,10 +245,7 @@ macOS 系统通知要求从打包后的 `Kumu.app` 启动（`cargo run` 裸二�
 
 ## 相关文档
 
-- [Agent 统一接入 CLI（Hooks + Skills）](docs/agent-integration-cli.md)
 - [Agent 通知接入原理](docs/agent-notifications.md)
-- [Artifacts 可视化产物设计](docs/artifact-rendering.md)
-- [桌面端新手引导设计](docs/onboarding-guide.md)
 - [窗格控制 Skill（`kumu-panes`）](skills/kumu-panes/SKILL.md) · [产物发布 Skill（`kumu-artifacts`）](skills/kumu-artifacts/SKILL.md)
 
 ## License
