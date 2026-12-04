@@ -688,3 +688,32 @@ fn osc133_prompt_start_clears_working_and_blocked_records_only() {
     );
     assert_eq!(vt.take_program_status(), None);
 }
+
+#[test]
+fn key_specs_encode_to_terminal_input() {
+    let mut vt = Vt::new(16, 4);
+    let bytes = |vt: &mut Vt, spec: &str| {
+        let input = parse_key_spec(spec).unwrap_or_else(|error| panic!("{spec}: {error}"));
+        vt.encode_input(&input)
+    };
+    assert_eq!(bytes(&mut vt, "a"), b"a");
+    assert_eq!(bytes(&mut vt, "A"), b"A", "case is preserved");
+    assert_eq!(bytes(&mut vt, "shift-a"), b"A");
+    assert_eq!(bytes(&mut vt, "1"), b"1");
+    assert_eq!(bytes(&mut vt, "shift-1"), b"!");
+    assert_eq!(bytes(&mut vt, "enter"), b"\r");
+    assert_eq!(bytes(&mut vt, "esc"), b"\x1b");
+    assert_eq!(bytes(&mut vt, "tab"), b"\t");
+    assert_eq!(bytes(&mut vt, "shift-tab"), b"\x1b[Z");
+    assert_eq!(bytes(&mut vt, "ctrl-c"), b"\x03");
+    assert_eq!(bytes(&mut vt, "alt-enter"), b"\x1b\r");
+    assert_eq!(bytes(&mut vt, " "), b" ");
+    assert_eq!(bytes(&mut vt, "f5"), b"\x1b[15~");
+}
+
+#[test]
+fn key_specs_reject_unknown_keys_instead_of_silently_dropping_them() {
+    for bad in ["", "中", "f13", "bogus"] {
+        assert!(parse_key_spec(bad).is_err(), "{bad:?} must be rejected");
+    }
+}

@@ -275,7 +275,10 @@ mod tests {
         ));
         assert!(matches!(
             request_from_rpc("agent.wait", json!({"pane": 7})),
-            Ok(Request::Wait { timeout_secs: 110, .. })
+            Ok(Request::Wait {
+                timeout_secs: 110,
+                ..
+            })
         ));
         assert!(request_from_rpc("nope", json!({})).is_err());
     }

@@ -39,6 +39,22 @@ pub(crate) fn resume_failed(launch: &PaneLaunch, started: Instant) -> bool {
 /// a new shell.
 pub const MAX_LIVE_TERMINALS: usize = 12;
 
+/// Why deleting a project failed.
+///
+/// The human-readable database error is also emitted as
+/// [`WorkspaceEvent::Failed`]; this type lets callers distinguish success from
+/// failure without returning `Result<_, ()>` from a library API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteProjectError(pub String);
+
+impl std::fmt::Display for DeleteProjectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DeleteProjectError {}
+
 /// What changed in the workspace, for any UI layer (GPUI or NSH) that draws it.
 #[derive(Clone, Debug)]
 pub enum WorkspaceEvent {
@@ -567,6 +583,46 @@ impl WorkspaceCore {
     /// agent. `None` when the pane has no live process to inspect.
     pub fn pane_is_shell(&self, pane: u64) -> Option<bool> {
         self.live_for_pane(pane).map(|live| live.launch.is_shell())
+    }
+
+    /// The live terminal for `pane` when it is safe to type into it.
+    ///
+    /// A shell pane must never take programme input: text there would run as a
+    /// command. `pane send` and `pane key` share this guard, so a key cannot be
+    /// used to type a command one character at a time.
+    pub fn agent_terminal(&self, pane: u64) -> Result<Term, crate::control::ControlError> {
+        use crate::control::ControlError;
+
+        let Some(live) = self.live_for_pane(pane) else {
+            return Err(ControlError::new(
+                "paneGone",
+                format!("pane {pane} is not running"),
+            ));
+        };
+        if live.launch.is_shell() {
+            return Err(ControlError::new(
+                "notAgent",
+                format!("pane {pane} is not an agent pane"),
+            ));
+        }
+        let term = live.term.clone();
+        // A spawn failure keeps the pane (the header shows why) but leaves the
+        // terminal thread gone: typing there reports success and reaches
+        // nobody.
+        let snapshot = term.snapshot();
+        if let Some(error) = &snapshot.spawn_error {
+            return Err(ControlError::new(
+                "paneGone",
+                format!("pane {pane} did not start: {error}"),
+            ));
+        }
+        if snapshot.exited {
+            return Err(ControlError::new(
+                "paneGone",
+                format!("pane {pane} has exited"),
+            ));
+        }
+        Ok(term)
     }
 
     /// Last OSC 0/2 title observed for `pane` (visible or parked).
@@ -1267,11 +1323,12 @@ impl WorkspaceCore {
         &mut self,
         project_id: i64,
         events: &mut Vec<WorkspaceEvent>,
-    ) -> Result<(), ()> {
+    ) -> Result<(), DeleteProjectError> {
         let removed = self.project_tree_ids(project_id);
         if let Err(error) = self.store.delete_project(project_id) {
-            self.emit_failed(events, "删除项目失败", error);
-            return Err(());
+            let message = error.to_string();
+            self.emit_failed(events, "删除项目失败", &message);
+            return Err(DeleteProjectError(message));
         }
         for id in removed {
             self.drop_project_terminals(id);
@@ -1328,7 +1385,7 @@ fn project_containing_path(projects: &[Project], path: &Path) -> Option<i64> {
 
 /// Whether `path` is `root` or sits below it, comparing canonical paths so a
 /// symlinked checkout is not mistaken for an unrelated directory.
-pub(crate) fn path_is_within(path: &Path, root: &Path) -> bool {
+pub fn path_is_within(path: &Path, root: &Path) -> bool {
     let normalize = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let path = normalize(path);
     let root = normalize(root);
@@ -1979,5 +2036,45 @@ mod tests {
         assert_eq!(tree.detect_agent(100, &matchers).as_deref(), Some("pi"));
         assert_eq!(tree.detect_agent(200, &matchers), None);
         assert_eq!(tree.detect_agent(300, &matchers).as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn agent_terminal_refuses_shell_panes_and_missing_panes() {
+        use crate::term::{Term, TermColors};
+
+        let mut core = WorkspaceCore::in_memory();
+        for (id, launch) in [(1, PaneLaunch::Shell), (2, PaneLaunch::new_agent("claude"))] {
+            let (term, _wake) = Term::launch(
+                "/bin/cat".into(),
+                Vec::new(),
+                std::env::temp_dir(),
+                TermColors::default(),
+            );
+            core.terms.insert(
+                id,
+                LiveTerm {
+                    term,
+                    project: 1,
+                    pane: Some(id),
+                    parked_for: None,
+                    launch,
+                    started: Instant::now(),
+                    last_notification: None,
+                    last_title: String::new(),
+                },
+            );
+            core.pane_term.insert(id, id);
+        }
+        let error = core
+            .agent_terminal(1)
+            .err()
+            .expect("a shell pane must be refused");
+        assert_eq!(error.kind, "notAgent");
+        assert!(core.agent_terminal(2).is_ok(), "an agent pane is allowed");
+        let error = core
+            .agent_terminal(99)
+            .err()
+            .expect("a missing pane must be refused");
+        assert_eq!(error.kind, "paneGone");
     }
 }

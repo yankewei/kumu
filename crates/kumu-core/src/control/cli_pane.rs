@@ -54,6 +54,7 @@ pub(super) fn pane_cli(args: &[String]) -> i32 {
         Some("scroll") => pane_scroll(&args[1..]),
         Some("split") => pane_split(&args[1..]),
         Some("send") => pane_send(&args[1..]),
+        Some("key") => pane_key(&args[1..]),
         Some("wait") => pane_wait(&args[1..]),
         Some("close") => pane_close(&args[1..]),
         Some("-h" | "--help" | "help") => {
@@ -476,6 +477,51 @@ fn pane_send(args: &[String]) -> i32 {
     }
     println!("{}", summary_line(&send.pane));
     println!("{}", if send.submitted { "sent" } else { "typed" });
+    0
+}
+
+fn pane_key(args: &[String]) -> i32 {
+    let mut target = None;
+    let mut key = None;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "-h" | "--help" if key.is_none() => {
+                println!("{USAGE}");
+                return 0;
+            }
+            other if target.is_none() && other.starts_with('-') && other != "-" => {
+                return usage_error(&format!("unknown option {other}"));
+            }
+            other if target.is_none() => target = Some(other.to_string()),
+            other if key.is_none() => key = Some(other.to_string()),
+            _ => return usage_error("give exactly one key"),
+        }
+    }
+    let Some(target) = target else {
+        return usage_error("name the pane to send a key to");
+    };
+    let Some(key) = key else {
+        return usage_error("give the key to press");
+    };
+    let value = match call(&Request::Key {
+        pane: pane_target(Some(target)),
+        from: caller_pane(),
+        key,
+    }) {
+        Ok(value) => value,
+        Err(error) => return fail(error),
+    };
+    let pane: PaneSummary = match serde_json::from_value(value) {
+        Ok(pane) => pane,
+        Err(error) => return runtime_error(&format!("unexpected reply: {error}")),
+    };
+    if json {
+        return print_json(&pane);
+    }
+    println!("{}", summary_line(&pane));
+    println!("pressed");
     0
 }
 

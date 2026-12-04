@@ -40,11 +40,18 @@ impl KumuApp {
         let remote_commands = tx.clone();
         if let Ok(port) = std::env::var("KUMU_REMOTE_PORT") {
             let port = port.parse().unwrap_or(9876);
-            let token = std::env::var("KUMU_REMOTE_TOKEN")
-                .unwrap_or_else(|_| format!("dev-{}", std::process::id()));
-            match crate::remote::start(remote_commands, port, token.clone()) {
-                Ok(port) => eprintln!("[remote] ws://127.0.0.1:{port}/?token={token}"),
-                Err(error) => eprintln!("[remote] failed to start: {error}"),
+            match std::env::var("KUMU_REMOTE_TOKEN") {
+                Ok(token) if !token.is_empty() => {
+                    match crate::remote::start(remote_commands, port, token) {
+                        // Never print the token: a Finder-launched app's stderr
+                        // is persisted under ~/Library/Logs.
+                        Ok(port) => eprintln!(
+                            "[remote] ws://127.0.0.1:{port}/ (token from KUMU_REMOTE_TOKEN)"
+                        ),
+                        Err(error) => eprintln!("[remote] failed to start: {error}"),
+                    }
+                }
+                _ => eprintln!("[remote] KUMU_REMOTE_TOKEN is required; bridge not started"),
             }
         }
         self.control = crate::control::start(tx);
@@ -244,16 +251,7 @@ impl KumuApp {
             } => {
                 let answer = self.control_resolve(&target, from, cx).and_then(|pane| {
                     let input = key_input(&key)?;
-                    let term = self
-                        .workspace
-                        .read(cx)
-                        .terminal_for_pane(pane.0)
-                        .ok_or_else(|| {
-                            ControlError::new(
-                                "paneGone",
-                                format!("pane {} is not running", pane.0),
-                            )
-                        })?;
+                    let term = self.workspace.read(cx).agent_terminal(pane.0)?;
                     term.key(input);
                     self.control_summary(pane, cx).ok_or_else(|| {
                         ControlError::new("paneGone", format!("pane {} is not running", pane.0))
@@ -877,40 +875,9 @@ impl KumuApp {
         if text.is_empty() {
             return Err(ControlError::new("emptyText", "there is no text to type"));
         }
-        let workspace = self.workspace.read(cx);
-        // Require the live PTY itself to have been started directly as an agent
-        // (not a shell pane that adopted a session), so `pane send` can never
-        // execute commands in an interactive shell.
-        if !matches!(self.launches.get(&pane), Some(PaneLaunch::Agent { .. }))
-            || workspace.pane_is_shell(pane.0) != Some(false)
-        {
-            return Err(ControlError::new(
-                "notAgent",
-                format!("pane {} is not an agent pane", pane.0),
-            ));
-        }
-        let Some(term) = workspace.terminal_for_pane(pane.0) else {
-            return Err(ControlError::new(
-                "paneGone",
-                format!("pane {} is not running", pane.0),
-            ));
-        };
-        // A spawn failure keeps the pane (the header shows why) but leaves the
-        // terminal thread gone: pasting there reports success and reaches
-        // nobody.
-        let snapshot = term.snapshot();
-        if let Some(error) = &snapshot.spawn_error {
-            return Err(ControlError::new(
-                "paneGone",
-                format!("pane {} did not start: {error}", pane.0),
-            ));
-        }
-        if snapshot.exited {
-            return Err(ControlError::new(
-                "paneGone",
-                format!("pane {} has exited", pane.0),
-            ));
-        }
+        // `agent_terminal` owns the agent-only / spawn-failure / exited guard;
+        // `pane key` uses the same one.
+        let term = self.workspace.read(cx).agent_terminal(pane.0)?;
         term.paste(text);
         if enter {
             // A bracketed paste can keep the TUI busy long enough to swallow an
@@ -1082,59 +1049,8 @@ impl KumuApp {
     }
 }
 
-/// Parse a `pane key` spec into the data the VT input encoder expects.
-///
-/// Accepted forms: `enter`, `escape`/`esc`, `tab`, `up`/`down`/`left`/`right`,
-/// `f1`..`f12`, a single character, and `ctrl-`/`alt-`/`shift-` prefixes
-/// (`ctrl-c`, `alt-enter`, `shift-tab`).
+/// Parse a `pane key` spec with the same parser the headless host and CLI use.
 fn key_input(spec: &str) -> Result<KeyInput, crate::control::ControlError> {
-    let mut rest = spec.trim();
-    let (mut control, mut alt, mut shift) = (false, false, false);
-    loop {
-        let Some((prefix, tail)) = rest.split_once('-') else {
-            break;
-        };
-        let flag = match prefix.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => &mut control,
-            "alt" | "opt" | "option" => &mut alt,
-            "shift" => &mut shift,
-            _ => break,
-        };
-        *flag = true;
-        rest = tail;
-    }
-    let key = match rest.to_ascii_lowercase().as_str() {
-        "" => {
-            return Err(crate::control::ControlError::new(
-                "invalidKey",
-                format!("empty key in '{spec}'"),
-            ));
-        }
-        "esc" | "escape" => "escape".to_string(),
-        "return" => "enter".to_string(),
-        "backtab" => {
-            shift = true;
-            "tab".to_string()
-        }
-        other => other.to_string(),
-    };
-    let key_char = if control {
-        None
-    } else if key.chars().count() == 1 {
-        Some(key.clone())
-    } else {
-        match key.as_str() {
-            "enter" => Some("\r".to_string()),
-            "tab" => Some("\t".to_string()),
-            "space" => Some(" ".to_string()),
-            _ => None,
-        }
-    };
-    Ok(KeyInput {
-        key,
-        key_char,
-        shift,
-        control,
-        alt,
-    })
+    crate::term::parse_key_spec(spec)
+        .map_err(|message| crate::control::ControlError::new("invalidKey", message))
 }

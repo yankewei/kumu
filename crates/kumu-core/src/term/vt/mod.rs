@@ -8,6 +8,7 @@ mod snapshot;
 mod tests;
 mod types;
 
+pub use input::parse_key_spec;
 pub use types::*;
 
 use std::collections::{HashMap, VecDeque};

@@ -1,46 +1,73 @@
-//! A local WebSocket bridge for the mobile client.
-//!
-//! M0 is deliberately small: loopback only, a bearer token, JSON-RPC, and the
-//! same `Command` path the Unix control socket uses. Pairing, TLS, LAN binding,
-//! and event push arrive in M1/M4.
-
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedSender;
 use serde_json::{Value, json};
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::http::StatusCode;
-use tungstenite::{Message, accept_hdr};
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::{Message, accept_hdr_with_config};
 
 use kumu_protocol::{PROTOCOL_VERSION, RpcError, RpcRequest, RpcResponse};
 
 use crate::control::{Command, ControlError};
 
+/// Same ceiling as the Unix control socket.
+const MAX_CONNECTIONS: usize = 32;
+/// One request is a pane id plus a reply; a megabyte is already generous.
+const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+/// An idle phone connection is dropped rather than held forever.
+const READ_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Bind the bridge and start accepting connections. Returns the actual port
 /// (useful when `port` is 0 in tests).
-pub fn start(
-    commands: UnboundedSender<Command>,
-    port: u16,
-    token: String,
-) -> std::io::Result<u16> {
+pub fn start(commands: UnboundedSender<Command>, port: u16, token: String) -> std::io::Result<u16> {
+    if token.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a non-empty remote token is required",
+        ));
+    }
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let port = listener.local_addr()?.port();
+    let active = Arc::new(AtomicUsize::new(0));
     std::thread::Builder::new()
         .name("kumu-remote".into())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
+                if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    drop(stream);
+                    continue;
+                }
+                let guard = ConnectionGuard(Arc::clone(&active));
                 let commands = commands.clone();
                 let token = token.clone();
                 let _ = std::thread::Builder::new()
                     .name("kumu-remote-client".into())
-                    .spawn(move || serve(stream, commands, token));
+                    .spawn(move || {
+                        let _guard = guard;
+                        serve(stream, commands, token);
+                    });
             }
         })?;
     Ok(port)
 }
 
+/// Decrements the live-connection count when a client thread ends.
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// `tungstenite` fixes the handshake callback's error type to `ErrorResponse`,
+// which is large; boxing it is not possible without changing the API.
+#[allow(clippy::result_large_err)]
 fn serve(stream: TcpStream, commands: UnboundedSender<Command>, token: String) {
     let callback = move |request: &Request, response: Response| {
         if authorized(request, &token) {
@@ -51,11 +78,14 @@ fn serve(stream: TcpStream, commands: UnboundedSender<Command>, token: String) {
             Err(response)
         }
     };
-    let mut socket = match accept_hdr(stream, callback) {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_MESSAGE_BYTES));
+    let mut socket = match accept_hdr_with_config(stream, callback, Some(config)) {
         Ok(socket) => socket,
         Err(_) => return,
     };
-    let _ = socket.get_mut().set_read_timeout(Some(Duration::from_secs(3600)));
+    let _ = socket.get_mut().set_read_timeout(Some(READ_TIMEOUT));
     loop {
         match socket.read() {
             Ok(Message::Text(text)) => {
@@ -75,18 +105,32 @@ fn serve(stream: TcpStream, commands: UnboundedSender<Command>, token: String) {
 }
 
 fn authorized(request: &Request, token: &str) -> bool {
+    let expected = token.as_bytes();
     let bearer = format!("Bearer {token}");
     let header_ok = request
         .headers()
         .get("authorization")
         .and_then(|value| value.to_str().ok())
-        == Some(bearer.as_str());
+        .is_some_and(|value| constant_time_eq(value.as_bytes(), bearer.as_bytes()));
     let query_ok = request.uri().query().is_some_and(|query| {
-        query
-            .split('&')
-            .any(|pair| pair == format!("token={token}"))
+        query.split('&').any(|pair| {
+            pair.strip_prefix("token=")
+                .is_some_and(|value| constant_time_eq(value.as_bytes(), expected))
+        })
     });
     header_ok || query_ok
+}
+
+/// Compare without leaking the matching prefix length through timing.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in a.iter().zip(b) {
+        diff |= left ^ right;
+    }
+    diff == 0
 }
 
 fn handle(commands: &UnboundedSender<Command>, text: &str) -> Option<String> {
@@ -271,9 +315,45 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_connection_without_the_token() {
+    fn rejects_a_connection_without_or_with_a_wrong_token() {
         let port = fake_host();
-        let without = connect(format!("ws://127.0.0.1:{port}/").as_str());
-        assert!(without.is_err());
+        assert!(connect(format!("ws://127.0.0.1:{port}/").as_str()).is_err());
+        assert!(connect(format!("ws://127.0.0.1:{port}/?token=wrong").as_str()).is_err());
+    }
+
+    #[test]
+    fn accepts_a_bearer_header_without_a_query_token() {
+        use tungstenite::client::IntoClientRequest;
+        use tungstenite::http::header::AUTHORIZATION;
+
+        let port = fake_host();
+        let url = format!("ws://127.0.0.1:{port}/");
+        let mut request = url.into_client_request().expect("request");
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, "Bearer dev".parse().expect("header"));
+        let (mut socket, _) = connect(request).expect("header auth");
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":1,"method":"pane.list","params":{}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("send");
+        match socket.read().expect("read") {
+            Message::Text(text) => {
+                let value: Value = serde_json::from_str(text.as_str()).expect("json");
+                assert_eq!(value["result"]["panes"][0]["id"], 1);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn token_comparison_is_exact() {
+        assert!(constant_time_eq(b"dev", b"dev"));
+        assert!(!constant_time_eq(b"dev", b"dev "));
+        assert!(!constant_time_eq(b"dev", b"de"));
+        assert!(!constant_time_eq(b"dev", b"DEV"));
     }
 }

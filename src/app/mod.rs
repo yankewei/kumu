@@ -158,6 +158,15 @@ impl Workspace {
         self.lock().pane_is_shell(pane)
     }
 
+    /// The live terminal for `pane` when it is safe to type into (agent pane,
+    /// started successfully, not exited). Shared by `pane send` and `pane key`.
+    pub fn agent_terminal(
+        &self,
+        pane: u64,
+    ) -> Result<crate::term::Term, crate::control::ControlError> {
+        self.lock().agent_terminal(pane)
+    }
+
     /// Last OSC 0/2 title observed for `pane` (visible or parked).
     pub fn pane_title(&self, pane: u64) -> Option<String> {
         self.lock().pane_title(pane)
@@ -489,7 +498,7 @@ impl Workspace {
         let mut events = Vec::new();
         let result = self.lock().delete_project(project_id, &mut events);
         self.emit_events(events, cx);
-        result
+        result.map_err(|_| ())
     }
 }
 

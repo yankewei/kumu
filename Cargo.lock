@@ -4371,7 +4371,7 @@ dependencies = [
 
 [[package]]
 name = "kumu-core"
-version = "0.1.62"
+version = "0.1.63"
 dependencies = [
  "chrono",
  "futures",
@@ -4389,7 +4389,7 @@ dependencies = [
 
 [[package]]
 name = "kumu-protocol"
-version = "0.1.62"
+version = "0.1.63"
 dependencies = [
  "kumu-core",
  "serde",

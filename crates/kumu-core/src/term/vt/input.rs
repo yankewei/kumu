@@ -4,6 +4,31 @@ use ghostty_sys::*;
 
 use super::{KeyInput, MouseAction, MouseButton, MouseInput, Vt};
 
+/// US-layout shifted character → its unshifted base.
+const SHIFTED: &[(char, char)] = &[
+    ('~', '`'),
+    ('!', '1'),
+    ('@', '2'),
+    ('#', '3'),
+    ('$', '4'),
+    ('%', '5'),
+    ('^', '6'),
+    ('&', '7'),
+    ('*', '8'),
+    ('(', '9'),
+    (')', '0'),
+    ('_', '-'),
+    ('+', '='),
+    ('{', '['),
+    ('}', ']'),
+    ('|', '\\'),
+    (':', ';'),
+    ('"', '\''),
+    ('<', ','),
+    ('>', '.'),
+    ('?', '/'),
+];
+
 /// DEC private mode 2004. The C header spells it `GHOSTTY_MODE_BRACKETED_PASTE`,
 /// but that macro is built by an inline helper bindgen does not emit.
 const MODE_BRACKETED_PASTE: GhosttyMode = 2004;
@@ -276,29 +301,6 @@ fn map_key(key: &str) -> Option<(GhosttyKey, bool, Option<char>)> {
     let (Some(c), None) = (chars.next(), chars.next()) else {
         return None;
     };
-    const SHIFTED: &[(char, char)] = &[
-        ('~', '`'),
-        ('!', '1'),
-        ('@', '2'),
-        ('#', '3'),
-        ('$', '4'),
-        ('%', '5'),
-        ('^', '6'),
-        ('&', '7'),
-        ('*', '8'),
-        ('(', '9'),
-        (')', '0'),
-        ('_', '-'),
-        ('+', '='),
-        ('{', '['),
-        ('}', ']'),
-        ('|', '\\'),
-        (':', ';'),
-        ('"', '\''),
-        ('<', ','),
-        ('>', '.'),
-        ('?', '/'),
-    ];
     let (base, shifted) = match SHIFTED.iter().find(|(shifted, _)| *shifted == c) {
         Some((_, base)) => (*base, true),
         None => (c, false),
@@ -320,4 +322,130 @@ fn map_key(key: &str) -> Option<(GhosttyKey, bool, Option<char>)> {
         _ => GHOSTTY_KEY_UNIDENTIFIED,
     };
     (code != GHOSTTY_KEY_UNIDENTIFIED).then_some((code, shifted, Some(base)))
+}
+
+/// Parse a portable key spec into the data [`Vt::encode_input`] expects.
+///
+/// Accepted forms: `enter`, `escape`/`esc`, `tab`, `backtab`, `space`,
+/// `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`,
+/// `up`/`down`/`left`/`right`, `f1`..`f12`, a single character, and
+/// `ctrl-`/`alt-`/`shift-` prefixes (`ctrl-c`, `alt-enter`, `shift-tab`).
+/// Named keys are case-insensitive; a single character keeps its case.
+pub fn parse_key_spec(spec: &str) -> Result<KeyInput, String> {
+    // A literal space is a key, not whitespace to trim away.
+    if spec == " " {
+        return Ok(KeyInput {
+            key: "space".into(),
+            key_char: Some(" ".into()),
+            shift: false,
+            control: false,
+            alt: false,
+        });
+    }
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(format!("empty key in '{spec}'"));
+    }
+    let mut rest = trimmed;
+    let (mut control, mut alt, mut shift) = (false, false, false);
+    while let Some((prefix, tail)) = rest.split_once('-') {
+        let flag = match prefix.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => &mut control,
+            "alt" | "opt" | "option" => &mut alt,
+            "shift" => &mut shift,
+            _ => break,
+        };
+        *flag = true;
+        rest = tail;
+    }
+    if rest.is_empty() {
+        return Err(format!("empty key in '{spec}'"));
+    }
+
+    let lowered = rest.to_ascii_lowercase();
+    let named = matches!(
+        lowered.as_str(),
+        "enter"
+            | "return"
+            | "esc"
+            | "escape"
+            | "tab"
+            | "backtab"
+            | "space"
+            | "backspace"
+            | "delete"
+            | "insert"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+    ) || lowered
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=12).contains(&n));
+    let key = if named {
+        match lowered.as_str() {
+            "esc" | "escape" => "escape".to_string(),
+            "return" | "enter" => "enter".to_string(),
+            "backtab" => {
+                shift = true;
+                "tab".to_string()
+            }
+            other => other.to_string(),
+        }
+    } else {
+        // Single characters keep their case (`A` is not `a`). `map_key` only
+        // knows lowercase letters, so an uppercase letter becomes the base key
+        // with Shift set and the uppercase character as its text.
+        rest.to_string()
+    };
+    let mut key = key;
+    if map_key(&key).is_none() {
+        let lowered = key.to_ascii_lowercase();
+        if lowered != key && map_key(&lowered).is_some() {
+            shift = true;
+            key = lowered;
+        }
+    }
+    if map_key(&key).is_none() {
+        return Err(format!("unknown key '{spec}'"));
+    }
+
+    let key_char = if control {
+        None
+    } else if key.chars().count() == 1 {
+        let ch = key.chars().next().expect("one char");
+        if shift {
+            Some(shifted_char(ch).to_string())
+        } else {
+            Some(key.clone())
+        }
+    } else {
+        match key.as_str() {
+            "enter" => Some("\r".to_string()),
+            "tab" => Some("\t".to_string()),
+            "space" => Some(" ".to_string()),
+            _ => None,
+        }
+    };
+    Ok(KeyInput {
+        key,
+        key_char,
+        shift,
+        control,
+        alt,
+    })
+}
+
+/// The character a US keyboard produces for `base` with Shift held.
+fn shifted_char(base: char) -> char {
+    SHIFTED
+        .iter()
+        .find(|(_, unshifted)| *unshifted == base)
+        .map(|(shifted, _)| *shifted)
+        .unwrap_or_else(|| base.to_ascii_uppercase())
 }

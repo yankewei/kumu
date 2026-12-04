@@ -64,6 +64,7 @@ usage:
   kumu pane split right|down --agent <id> [--prompt TEXT] [--json]
   kumu pane send <TARGET> <TEXT...> [--no-enter] [--json]
   kumu pane send <TARGET> -|--stdin [--no-enter] [--json]
+  kumu pane key <TARGET> <KEY> [--json]
   kumu pane wait <TARGET> [--timeout SECS] [--next] [--json]
   kumu pane close <TARGET> [--self] [--json]
   kumu artifact <publish|list|path|open|remove> ...   (see kumu artifact --help)

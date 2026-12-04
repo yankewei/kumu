@@ -17,9 +17,9 @@ Kumu receives asynchronous status signals for the same terminal pane from three 
 - **Sync commit:** `f3dfe07f392efd80860ef13d3a8c230e958720df`
 - **Covered files and functions:**
   - `src/ui/home/agents.rs`: `AgentEntry`, `resolve_program_status_agent`, `should_activate_osc7501`, `should_remove_shell_entry_on_clear`, `accepts_status`, `should_suppress_hook_attention`, `osc7501_status_signal`, `unseen_after_status`, `AgentEntry::switch_agent`, and the state-transition logic of `KumuApp::note_agent_status`, `KumuApp::note_program_status`, `KumuApp::reconcile_shell_agents`, `KumuApp::acknowledge_pane`.
-  - `src/agent/registry.rs`: `id_for`, `prefers_integration_status`.
-  - `src/agent/status.rs`: `AgentState`, `StatusSignal`, `StatusSource`.
-- **When a change touches covered code:** Check `git log f3dfe07f392efd80860ef13d3a8c230e958720df..HEAD -- src/ui/home/agents.rs src/agent/registry.rs src/agent/status.rs`. If any covered function changed, re-run the check, update `step()` in `agents_formal_verify.rs` if the control flow in `KumuApp::note_*` changed intentionally, and advance the sync commit above **only** after confirming the model still matches the code at the new commit.
+  - `crates/kumu-core/src/agent/registry.rs`: `id_for`, `prefers_integration_status`.
+  - `crates/kumu-core/src/agent/status.rs`: `AgentState`, `StatusSignal`, `StatusSource`.
+- **When a change touches covered code:** Check `git log f3dfe07f392efd80860ef13d3a8c230e958720df..HEAD -- src/ui/home/agents.rs crates/kumu-core/src/agent/registry.rs crates/kumu-core/src/agent/status.rs`. If any covered function changed, re-run the check, update `step()` in `agents_formal_verify.rs` if the control flow in `KumuApp::note_*` changed intentionally, and advance the sync commit above **only** after confirming the model still matches the code at the new commit.
 
 ## Properties verified
 

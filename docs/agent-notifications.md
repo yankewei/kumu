@@ -112,7 +112,7 @@ id 只允许字母、数字和 `-_.`，超长或含其他字符时整条丢弃�
 cargo test
 cargo build
 python3 scripts/test-agent-integration.py
-node --test src/agent/integration/adapters.test.mjs
+node --test crates/kumu-core/src/agent/integration/adapters.test.mjs
 cargo clippy --all-targets -- -D warnings
 ```
 

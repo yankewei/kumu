@@ -89,7 +89,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-          components: clippy
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -99,9 +99,9 @@ jobs:
       # Cargo.toml enables opt-level = 3 for dev dependencies so local GUI runs
       # stay smooth; CI only runs headless unit tests, so opt-level = 0 cuts
       # cold dependency compile times in half.
-      - run: cargo clippy --all-targets --locked --config 'profile.dev.package."*".opt-level=0' -- -D warnings
-      - run: cargo test --locked --config 'profile.dev.package."*".opt-level=0'
+      - run: cargo clippy --workspace --all-targets --locked --config 'profile.dev.package."*".opt-level=0' -- -D warnings
+      - run: cargo test --workspace --locked --config 'profile.dev.package."*".opt-level=0'
       - run: cargo build --locked --config 'profile.dev.package."*".opt-level=0'
       - run: python3 scripts/test-agent-integration.py
-      - run: node --test src/agent/integration/adapters.test.mjs
+      - run: node --test crates/kumu-core/src/agent/integration/adapters.test.mjs
       - run: bash -n packaging/*.sh .agents/skills/verify-kumu/scripts/kumu-verify.sh

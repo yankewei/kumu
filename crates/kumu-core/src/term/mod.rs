@@ -16,7 +16,7 @@ pub use session::Term;
 pub use vt::{
     Cell, CursorShape, Hyperlink, KeyInput, MouseAction, MouseButton, MouseInput, MouseMods,
     ProgramBlockKind, ProgramState, Rgb, SelectStep, Snapshot, TermColors, TermNotification,
-    TermProgramStatus,
+    TermProgramStatus, parse_key_spec,
 };
 
 /// The user's login shell: `$SHELL`, falling back to `/bin/sh`.
