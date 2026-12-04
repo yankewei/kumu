@@ -1159,6 +1159,66 @@ impl WorkspaceCore {
         project_for_path(&self.projects, path)
     }
 
+    /// Register the git worktree a terminal moved into as a project.
+    ///
+    /// A shell that `cd`s into a repository should not need the folder picker:
+    /// the repository root becomes a project (or a worktree below its known
+    /// main checkout) the moment a terminal works there. Non-git directories
+    /// are ignored so ordinary navigation does not fill the sidebar.
+    pub fn note_terminal_directory(
+        &mut self,
+        cwd: &str,
+        events: &mut Vec<WorkspaceEvent>,
+    ) -> Option<i64> {
+        let cwd = Path::new(cwd.trim());
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            return None;
+        }
+        let cwd = cwd.canonicalize().ok()?;
+        if let Some(id) = project_for_path(&self.projects, &cwd) {
+            return Some(id);
+        }
+        let root = match git_worktree_root(&cwd) {
+            Some(root) => root,
+            // No checkout here: a terminal below an existing project is still
+            // that project's terminal, and a plain folder creates nothing.
+            None => return project_containing_path(&self.projects, &cwd),
+        };
+        if let Some(id) = project_for_path(&self.projects, &root) {
+            return Some(id);
+        }
+        if let Some(container_id) = project_containing_path(&self.projects, &cwd) {
+            let container = self.project(container_id)?;
+            let container_path = Path::new(&container.path);
+            // A checkout above the project means the project was deliberately
+            // opened as a subdirectory. A nested checkout inside a project that
+            // is already a repository is a submodule, not a new project. Only a
+            // plain folder (a home directory, say) lets a nested checkout become
+            // its own row.
+            if !path_is_within(&root, container_path) || container_path.join(".git").exists() {
+                return Some(container_id);
+            }
+        }
+        let path = root.to_string_lossy().into_owned();
+        let name = directory_name(&root);
+        let parent =
+            worktree_parent_root(&root).and_then(|main| project_for_path(&self.projects, &main));
+        let inserted = match parent {
+            Some(parent_id) => self.store.insert_worktree(parent_id, &name, &path),
+            None => self.store.insert_project(&name, &path),
+        };
+        let id = match inserted {
+            Ok(id) => id,
+            Err(error) => {
+                self.emit_failed(events, "添加项目失败", error);
+                return None;
+            }
+        };
+        self.refresh();
+        self.emit(events, WorkspaceEvent::Changed);
+        Some(id)
+    }
+
     /// Attach a worktree that already exists on disk. Returns the project
     /// that owns the path when it was opened before, so picking it again
     /// selects the existing row instead of inserting a duplicate.
@@ -1260,6 +1320,75 @@ fn project_for_path(projects: &[Project], path: &Path) -> Option<i64> {
         .iter()
         .find(|project| normalize(Path::new(&project.path)) == wanted)
         .map(|project| project.id)
+}
+
+/// The deepest project whose directory contains `path`, if any.
+fn project_containing_path(projects: &[Project], path: &Path) -> Option<i64> {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    projects
+        .iter()
+        .filter(|project| path_is_within(&path, Path::new(&project.path)))
+        .max_by_key(|project| project.path.len())
+        .map(|project| project.id)
+}
+
+/// Whether `path` is `root` or sits below it, comparing canonical paths so a
+/// symlinked checkout is not mistaken for an unrelated directory.
+pub(crate) fn path_is_within(path: &Path, root: &Path) -> bool {
+    let normalize = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let path = normalize(path);
+    let root = normalize(root);
+    path == root || path.starts_with(&root)
+}
+
+/// The nearest ancestor of `path` that holds a `.git` entry: the checkout a
+/// terminal is working in, even when it sits in a subdirectory.
+fn git_worktree_root(path: &Path) -> Option<PathBuf> {
+    let mut current = Some(path);
+    for _ in 0..64 {
+        let dir = current?;
+        if dir.join(".git").exists() {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent().filter(|parent| *parent != dir);
+    }
+    None
+}
+
+/// The main checkout a linked worktree belongs to, when `root` is one.
+///
+/// A linked worktree has a `.git` file (`gitdir: <main>/.git/worktrees/<name>`)
+/// instead of a `.git` directory, which names the repository it came from.
+fn worktree_parent_root(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(dot_git).ok()?;
+    let gitdir = text
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))?
+        .trim();
+    let gitdir = PathBuf::from(gitdir);
+    let gitdir = if gitdir.is_absolute() {
+        gitdir
+    } else {
+        root.join(gitdir)
+    };
+    let gitdir = gitdir.canonicalize().ok()?;
+    let separator = std::path::MAIN_SEPARATOR;
+    let text = gitdir.to_string_lossy();
+    let end = text.find(&format!("{separator}.git{separator}worktrees{separator}"))?;
+    let main = PathBuf::from(&text[..end]);
+    main.canonicalize().ok()
+}
+
+/// The name a project gets from its directory.
+fn directory_name(dir: &Path) -> String {
+    dir.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| dir.to_string_lossy().into_owned())
 }
 
 /// The directory a first-run project opens in.
@@ -1523,6 +1652,135 @@ mod tests {
             path: path.into(),
             parent_id: None,
         }
+    }
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("kumu-auto-project-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        dir
+    }
+
+    #[test]
+    fn a_terminal_in_a_git_checkout_registers_its_root_once() {
+        let dir = test_dir("git-root");
+        let repo = dir.join("repo");
+        let sub = repo.join("src/deep");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut core = WorkspaceCore::in_memory();
+        let mut events = Vec::new();
+
+        let id = core
+            .note_terminal_directory(sub.to_str().unwrap(), &mut events)
+            .expect("register git root");
+        assert_eq!(core.projects().len(), 1);
+        assert_eq!(core.projects()[0].id, id);
+        assert_eq!(core.projects()[0].name, "repo");
+        assert_eq!(
+            Path::new(&core.projects()[0].path),
+            repo.canonicalize().unwrap()
+        );
+
+        let again = core
+            .note_terminal_directory(sub.to_str().unwrap(), &mut events)
+            .expect("same project");
+        assert_eq!(again, id);
+        assert_eq!(core.projects().len(), 1, "no duplicate row");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_subdirectory_of_a_known_project_adds_nothing() {
+        let dir = test_dir("known-project");
+        let repo = dir.join("repo");
+        let sub = repo.join("crates/app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut core = WorkspaceCore::in_memory();
+        let mut events = Vec::new();
+        let existing = core
+            .add_project(repo.to_str().unwrap(), &mut events)
+            .expect("add project");
+
+        let found = core
+            .note_terminal_directory(sub.to_str().unwrap(), &mut events)
+            .expect("covered by project");
+        assert_eq!(found, existing);
+        assert_eq!(core.projects().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_git_checkout_below_a_plain_project_becomes_its_own_project() {
+        let dir = test_dir("plain-container");
+        let home = dir.join("home");
+        let repo = home.join("code/repo");
+        let sub = repo.join("src");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut core = WorkspaceCore::in_memory();
+        let mut events = Vec::new();
+        let home_project = core
+            .add_project(home.to_str().unwrap(), &mut events)
+            .expect("add home-like project");
+
+        let id = core
+            .note_terminal_directory(sub.to_str().unwrap(), &mut events)
+            .expect("register nested checkout");
+        assert_ne!(id, home_project);
+        assert_eq!(core.projects().len(), 2);
+        assert_eq!(
+            Path::new(&core.project(id).unwrap().path),
+            repo.canonicalize().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_linked_worktree_is_registered_below_its_main_checkout() {
+        let dir = test_dir("linked-worktree");
+        let main = dir.join("main");
+        let gitdir = main.join(".git/worktrees/feature");
+        let worktree = dir.join("feature");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        let mut core = WorkspaceCore::in_memory();
+        let mut events = Vec::new();
+        let parent = core
+            .add_project(main.to_str().unwrap(), &mut events)
+            .expect("add main checkout");
+
+        let id = core
+            .note_terminal_directory(worktree.join("src").to_str().unwrap(), &mut events)
+            .expect("register worktree");
+        let row = core.project(id).expect("worktree row");
+        assert_eq!(row.parent_id, Some(parent));
+        assert_eq!(row.name, "feature");
+        assert_eq!(Path::new(&row.path), worktree.canonicalize().unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_non_git_directory_is_not_a_project() {
+        let dir = test_dir("plain");
+        let plain = dir.join("notes");
+        std::fs::create_dir_all(&plain).unwrap();
+        let mut core = WorkspaceCore::in_memory();
+        let mut events = Vec::new();
+
+        assert!(
+            core.note_terminal_directory(plain.to_str().unwrap(), &mut events)
+                .is_none()
+        );
+        assert!(core.projects().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

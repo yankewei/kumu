@@ -441,6 +441,14 @@ impl Workspace {
         self.lock().project_by_path(path)
     }
 
+    /// Register the git worktree a terminal is working in as a project.
+    pub fn note_terminal_directory(&mut self, cwd: &str, cx: &mut Context<Self>) -> Option<i64> {
+        let mut events = Vec::new();
+        let id = self.lock().note_terminal_directory(cwd, &mut events);
+        self.emit_events(events, cx);
+        id
+    }
+
     /// Attach a worktree that already exists on disk.
     pub fn open_worktree(
         &mut self,

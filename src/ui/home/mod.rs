@@ -673,6 +673,7 @@ impl KumuApp {
         app.start_control(window, cx);
         app.start_shell_agent_watcher(cx);
         app.start_project_branch_watcher(cx);
+        app.start_terminal_directory_watcher(cx);
         if should_auto_open_onboarding(
             app.workspace.read(cx).first_run(),
             crate::db::get_setting(crate::db::SETTING_ONBOARDING_DONE).as_deref(),

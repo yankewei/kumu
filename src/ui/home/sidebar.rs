@@ -2,7 +2,7 @@
 //! sidebar (`sidebar_nsh.rs`) and handles [`SidebarAction`] callbacks.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{App, ClipboardItem, Context, Window};
 
@@ -12,7 +12,9 @@ use super::sidebar_nsh::{
     UpdateNoticeSnapshot,
 };
 use crate::agent::AgentState;
+use crate::app::core::path_is_within;
 use crate::app::layout::PaneId;
+use crate::db::Project;
 use crate::updates::UpdateStatus;
 
 impl KumuApp {
@@ -72,6 +74,58 @@ impl KumuApp {
         .detach();
     }
 
+    /// Watch the working directory of every live terminal, so a shell that
+    /// `cd`s into a new repository adds that project to the sidebar without the
+    /// folder picker. OSC 7 is not configured in every shell, so this polls the
+    /// shell process instead of waiting for a terminal report.
+    pub(super) fn start_terminal_directory_watcher(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut last_dirs: HashSet<String> = HashSet::new();
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let Ok(dirs) = this.update(cx, |app, cx| app.live_terminal_directories(cx)) else {
+                    break;
+                };
+                let current: HashSet<String> = dirs.iter().cloned().collect();
+                if current == last_dirs {
+                    continue;
+                }
+                last_dirs = current;
+                let result = this.update(cx, |app, cx| {
+                    for dir in &dirs {
+                        app.workspace.update(cx, |workspace, cx| {
+                            workspace.note_terminal_directory(dir, cx)
+                        });
+                    }
+                    // A directory that left a visible project changes which
+                    // sidebar rows should exist even when no project was added.
+                    cx.notify();
+                });
+                if result.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The distinct working directories of the panes currently open.
+    fn live_terminal_directories(&self, cx: &Context<Self>) -> Vec<String> {
+        if !self.window_active {
+            return Vec::new();
+        }
+        let workspace = self.workspace.read(cx);
+        let mut seen = HashSet::new();
+        self.tabs_by_project
+            .values()
+            .flat_map(|tabs| tabs.panes())
+            .filter_map(|pane| workspace.pane_cwd(pane.0))
+            .filter(|dir| seen.insert(dir.clone()))
+            .collect()
+    }
+
     /// Whether branch labels can be seen right now, so the periodic probe has a
     /// consumer. A stale label for at most one interval is cheaper than probing
     /// while the window and both surfaces are hidden.
@@ -91,9 +145,20 @@ impl KumuApp {
 
         if include_root_projects {
             for project in projects.iter().filter(|project| {
-                project.parent_id.is_none_or(|parent| {
-                    parent == project.id || !projects.iter().any(|candidate| candidate.id == parent)
-                })
+                // Probe a checkout when its own row can show a branch, or when
+                // worktrees need the repository header above them. A hidden,
+                // empty standalone project needs neither.
+                (self
+                    .tabs_by_project
+                    .get(&project.id)
+                    .is_some_and(|tabs| !tabs.panes().is_empty())
+                    || projects
+                        .iter()
+                        .any(|candidate| candidate.parent_id == Some(project.id)))
+                    && project.parent_id.is_none_or(|parent| {
+                        parent == project.id
+                            || !projects.iter().any(|candidate| candidate.id == parent)
+                    })
             }) {
                 project_ids.insert(project.id);
             }
@@ -171,14 +236,39 @@ impl KumuApp {
         let workspace = self.workspace.read(cx);
         let projects = workspace.projects();
 
+        // A project row is only useful while a terminal works there. Panes
+        // keep their owning project visible; a terminal that `cd`ed into
+        // another checkout also keeps that checkout's row alive.
+        let terminal_dirs: Vec<PathBuf> = self
+            .tabs_by_project
+            .values()
+            .flat_map(|tabs| tabs.panes())
+            .filter_map(|pane| workspace.pane_cwd(pane.0))
+            .map(PathBuf::from)
+            .collect();
+        let own_terminals: HashSet<i64> = projects
+            .iter()
+            .filter(|project| {
+                self.tabs_by_project
+                    .get(&project.id)
+                    .is_some_and(|tabs| !tabs.panes().is_empty())
+                    || terminal_dirs
+                        .iter()
+                        .any(|dir| path_is_within(dir, Path::new(&project.path)))
+            })
+            .map(|project| project.id)
+            .collect();
+        let visible = visible_projects(projects, &own_terminals);
+
         // Order root repositories with their worktrees directly below them.
         let mut ordered_projects: Vec<(&crate::db::Project, bool)> =
             Vec::with_capacity(projects.len());
         let mut seen = HashSet::with_capacity(projects.len());
         let roots = projects.iter().filter(|project| {
-            project.parent_id.is_none_or(|parent| {
-                parent == project.id || !projects.iter().any(|candidate| candidate.id == parent)
-            })
+            visible.contains(&project.id)
+                && project.parent_id.is_none_or(|parent| {
+                    parent == project.id || !projects.iter().any(|candidate| candidate.id == parent)
+                })
         });
         for project in roots {
             if seen.insert(project.id) {
@@ -224,9 +314,10 @@ impl KumuApp {
         let mut project_rows: Vec<ProjectRowSnapshot> = Vec::with_capacity(projects.len() * 2);
         let mut root_seen = HashSet::with_capacity(projects.len());
         let roots = projects.iter().filter(|project| {
-            project.parent_id.is_none_or(|parent| {
-                parent == project.id || !projects.iter().any(|candidate| candidate.id == parent)
-            })
+            visible.contains(&project.id)
+                && project.parent_id.is_none_or(|parent| {
+                    parent == project.id || !projects.iter().any(|candidate| candidate.id == parent)
+                })
         });
         for project in roots {
             if !root_seen.insert(project.id) {
@@ -234,7 +325,11 @@ impl KumuApp {
             }
             let children: Vec<&crate::db::Project> = projects
                 .iter()
-                .filter(|wt| wt.parent_id == Some(project.id) && root_seen.insert(wt.id))
+                .filter(|wt| {
+                    wt.parent_id == Some(project.id)
+                        && visible.contains(&wt.id)
+                        && root_seen.insert(wt.id)
+                })
                 .collect();
 
             if let Some(branch) = self.project_branches.get(&project.id) {
@@ -250,16 +345,21 @@ impl KumuApp {
                     has_active_child,
                     unread: false,
                 });
-                project_rows.push(ProjectRowSnapshot {
-                    id: project.id,
-                    name: branch.clone(),
-                    path: project.path.clone(),
-                    kind: ProjectRowKind::MainWorktree,
-                    repo_name: Some(project.name.clone()),
-                    active: self.selected == Some(project.id),
-                    has_active_child: false,
-                    unread: is_unread(project.id),
-                });
+                // The main checkout's own row disappears with its last
+                // terminal; the repository header stays to group visible
+                // worktrees below it.
+                if own_terminals.contains(&project.id) {
+                    project_rows.push(ProjectRowSnapshot {
+                        id: project.id,
+                        name: branch.clone(),
+                        path: project.path.clone(),
+                        kind: ProjectRowKind::MainWorktree,
+                        repo_name: Some(project.name.clone()),
+                        active: self.selected == Some(project.id),
+                        has_active_child: false,
+                        unread: is_unread(project.id),
+                    });
+                }
             } else {
                 project_rows.push(ProjectRowSnapshot {
                     id: project.id,
@@ -287,7 +387,7 @@ impl KumuApp {
             }
         }
         for project in projects {
-            if root_seen.insert(project.id) {
+            if visible.contains(&project.id) && root_seen.insert(project.id) {
                 project_rows.push(ProjectRowSnapshot {
                     id: project.id,
                     name: project.name.clone(),
@@ -411,6 +511,32 @@ fn probe_project_branches(projects: Vec<(i64, PathBuf)>) -> HashMap<i64, String>
     branches
 }
 
+/// Projects that still have a terminal, plus every ancestor needed to keep a
+/// visible worktree attached to its repository header.
+fn visible_projects(projects: &[Project], own_terminals: &HashSet<i64>) -> HashSet<i64> {
+    let mut visible = own_terminals.clone();
+    for project in projects {
+        if !visible.contains(&project.id) {
+            continue;
+        }
+        let mut parent = project.parent_id;
+        for _ in 0..=projects.len() {
+            let Some(parent_id) = parent else {
+                break;
+            };
+            if parent_id == project.id {
+                break;
+            }
+            visible.insert(parent_id);
+            parent = projects
+                .iter()
+                .find(|candidate| candidate.id == parent_id)
+                .and_then(|candidate| candidate.parent_id);
+        }
+    }
+    visible
+}
+
 /// Show `path` in a Finder window without blocking the UI thread.
 fn reveal_in_finder(path: String, cx: &mut App) {
     cx.background_executor()
@@ -421,4 +547,30 @@ fn reveal_in_finder(path: String, cx: &mut App) {
                 .status();
         })
         .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_projects;
+    use crate::db::Project;
+    use std::collections::HashSet;
+
+    fn project(id: i64, parent: Option<i64>) -> Project {
+        Project {
+            id,
+            name: format!("p{id}"),
+            path: format!("/repo/{id}"),
+            parent_id: parent,
+        }
+    }
+
+    #[test]
+    fn a_visible_worktree_keeps_its_repository_header_visible() {
+        let projects = [project(1, None), project(2, Some(1)), project(3, None)];
+        let visible = visible_projects(&projects, &HashSet::from([2]));
+
+        assert!(visible.contains(&1), "repository header");
+        assert!(visible.contains(&2), "worktree with a terminal");
+        assert!(!visible.contains(&3), "unrelated empty project");
+    }
 }
