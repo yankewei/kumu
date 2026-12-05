@@ -67,18 +67,7 @@ impl ArtifactServer {
         bind_all: bool,
         auth: Option<CookieAuth>,
     ) -> Result<Self, ArtifactError> {
-        let root = fs::canonicalize(root)?;
-        let entry = fs::canonicalize(entry)?;
-        if !entry.starts_with(&root) {
-            return Err(ArtifactError(format!(
-                "{} is outside the artifact directory",
-                entry.display()
-            )));
-        }
-        let entry_path = entry
-            .strip_prefix(&root)
-            .map_err(|error| ArtifactError(error.to_string()))?;
-        let entry_path = encode_path(entry_path);
+        let (root, entry_path) = canonicalize_entry(root, entry)?;
 
         let bind_addr = if bind_all { "0.0.0.0:0" } else { "127.0.0.1:0" };
         let listener = TcpListener::bind(bind_addr)?;
@@ -162,7 +151,49 @@ impl Drop for ArtifactServer {
     }
 }
 
-fn serve(mut stream: TcpStream, root: &Path, auth: Option<&CookieAuth>) {
+/// Validate that `entry` lives inside `root` and return `(canonical_root, encoded_entry_path)`.
+pub fn canonicalize_entry(root: &Path, entry: &Path) -> Result<(PathBuf, String), ArtifactError> {
+    let root = fs::canonicalize(root)?;
+    let entry = fs::canonicalize(entry)?;
+    if !entry.starts_with(&root) {
+        return Err(ArtifactError(format!(
+            "{} is outside the artifact directory",
+            entry.display()
+        )));
+    }
+    let entry_path = entry
+        .strip_prefix(&root)
+        .map_err(|error| ArtifactError(error.to_string()))?;
+    Ok((root, encode_path(entry_path)))
+}
+
+/// Serve a single HTTP request multiplexed on the main remote bridge port under
+/// `path_prefix` (e.g. `"/artifacts/<handle_id>"`), requiring Cookie or Bearer
+/// authentication.
+pub fn serve_prefixed_http(
+    stream: TcpStream,
+    root: &Path,
+    path_prefix: &str,
+    cookie_name: &str,
+    cookie_token: &str,
+) {
+    let auth = CookieAuth {
+        name: cookie_name.to_owned(),
+        token: cookie_token.to_owned(),
+    };
+    serve_with_prefix(stream, root, Some(path_prefix), Some(&auth));
+}
+
+fn serve(stream: TcpStream, root: &Path, auth: Option<&CookieAuth>) {
+    serve_with_prefix(stream, root, None, auth);
+}
+
+fn serve_with_prefix(
+    mut stream: TcpStream,
+    root: &Path,
+    path_prefix: Option<&str>,
+    auth: Option<&CookieAuth>,
+) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
@@ -204,7 +235,21 @@ fn serve(mut stream: TcpStream, root: &Path, auth: Option<&CookieAuth>) {
         return;
     }
 
-    let Some(relative) = decode_request_path(target) else {
+    let stripped_target = if let Some(prefix) = path_prefix {
+        let path_only = target.split(['?', '#']).next().unwrap_or(target);
+        match path_only.strip_prefix(prefix) {
+            Some("") => "/",
+            Some(rest) if rest.starts_with('/') => rest,
+            _ => {
+                respond(&mut stream, 404, "text/plain", b"not found", false);
+                return;
+            }
+        }
+    } else {
+        target
+    };
+
+    let Some(relative) = decode_request_path(stripped_target) else {
         respond(&mut stream, 404, "text/plain", b"not found", false);
         return;
     };
@@ -224,7 +269,66 @@ fn serve(mut stream: TcpStream, root: &Path, auth: Option<&CookieAuth>) {
         respond(&mut stream, 404, "text/plain", b"not found", false);
         return;
     };
-    respond(&mut stream, 200, mime_type(&path), &bytes, method == "HEAD");
+    let mime = mime_type(&path);
+    // When mounted under `/artifacts/<handle>/`, root-relative references such as
+    // `src="/assets/app.js"` would otherwise resolve against the server root. Rewrite
+    // the common HTML/CSS/SVG forms so a published site keeps working unchanged.
+    let body = match path_prefix {
+        Some(prefix) if responds_with_urls(mime) => match std::str::from_utf8(&bytes) {
+            Ok(text) => rewrite_root_relative_urls(text, prefix).into_bytes(),
+            // Non-UTF-8 text is left untouched rather than risking corruption.
+            Err(_) => bytes,
+        },
+        _ => bytes,
+    };
+    respond(&mut stream, 200, mime, &body, method == "HEAD");
+}
+
+/// File types whose contents may embed root-relative URLs worth rewriting.
+fn responds_with_urls(mime: &str) -> bool {
+    mime.starts_with("text/html") || mime.starts_with("text/css") || mime.starts_with("image/svg")
+}
+
+/// Rewrite root-relative URL references (`href="/x"`, `src="/x"`, CSS `url(/x)`)
+/// so they resolve below `prefix` instead of at the server root.
+///
+/// Protocol-relative (`//host/x`) and already-prefixed (`/artifacts/<id>/x`)
+/// references are left untouched. This is intentionally a textual rewrite of the
+/// common attribute/CSS forms; URLs assembled dynamically in JavaScript or the
+/// non-first candidates of a `srcset` are not covered.
+fn rewrite_root_relative_urls(text: &str, prefix: &str) -> String {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return text.to_owned();
+    }
+    const MARKERS: [&str; 5] = ["=\"/", "='/", "url(/", "url(\"/", "url('/"];
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut rest = text;
+    loop {
+        let mut earliest: Option<(usize, usize)> = None;
+        for marker in MARKERS {
+            if let Some(pos) = rest.find(marker)
+                && earliest.is_none_or(|(best, _)| pos < best)
+            {
+                earliest = Some((pos, marker.len()));
+            }
+        }
+        let Some((pos, len)) = earliest else {
+            out.push_str(rest);
+            return out;
+        };
+        // Every marker ends with `/`, which is the start of the URL reference.
+        let slash = pos + len - 1;
+        let before = &rest[..slash];
+        let after = &rest[slash..];
+        let already_prefixed = after == prefix
+            || (after.starts_with(prefix) && after.as_bytes().get(prefix.len()) == Some(&b'/'));
+        out.push_str(before);
+        if !after.starts_with("//") && !already_prefixed {
+            out.push_str(prefix);
+        }
+        rest = after;
+    }
 }
 
 fn request_authorized(raw_request: &str, auth: &CookieAuth) -> bool {
@@ -284,6 +388,7 @@ fn respond(stream: &mut TcpStream, status: u16, mime: &str, body: &[u8], head: b
          Content-Type: {mime}\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
+         Content-Security-Policy: frame-ancestors 'self'\r\n\
          Referrer-Policy: no-referrer\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Connection: close\r\n\r\n",
@@ -423,6 +528,24 @@ mod tests {
         assert_eq!(
             decode_request_path("/assets/a%20b.css").expect("decode"),
             PathBuf::from("assets/a b.css")
+        );
+    }
+
+    #[test]
+    fn rewrites_root_relative_urls_under_the_prefix() {
+        let prefix = "/artifacts/h";
+        assert_eq!(
+            rewrite_root_relative_urls("<img src=\"/a.png\"><a href='/b'>", prefix),
+            "<img src=\"/artifacts/h/a.png\"><a href='/artifacts/h/b'>"
+        );
+        assert_eq!(
+            rewrite_root_relative_urls("body{background:url(/bg.png)}", prefix),
+            "body{background:url(/artifacts/h/bg.png)}"
+        );
+        // Protocol-relative and already-prefixed URLs must be preserved.
+        assert_eq!(
+            rewrite_root_relative_urls("src=\"//cdn/x\" href=\"/artifacts/h/y\"", prefix),
+            "src=\"//cdn/x\" href=\"/artifacts/h/y\""
         );
     }
 

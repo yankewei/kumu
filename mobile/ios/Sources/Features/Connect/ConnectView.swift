@@ -54,7 +54,7 @@ struct ConnectView: View {
                 Text("Kumu")
                     .font(.title.bold())
                     .foregroundStyle(.primary)
-                Text("局域网或 Tailscale 直连桌面端，随时响应 Agent")
+                Text("局域网直连或外网安全访问家里的 Kumu，随时响应 Agent")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -75,7 +75,7 @@ struct ConnectView: View {
                     Text(appState.lastHostName.isEmpty ? "上次连接的主机" : appState.lastHostName)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                    Text("\(appState.host):\(appState.portText)")
+                    Text(appState.savedAddressSummary)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -188,8 +188,8 @@ struct ConnectView: View {
                 Divider()
                     .padding(.top, 4)
 
-                manualRow(label: "主机") {
-                    TextField("127.0.0.1 或 Tailscale IP", text: $appState.host)
+                manualRow(label: "局域网") {
+                    TextField("192.168.x.x（选填）", text: $appState.host)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
@@ -205,10 +205,30 @@ struct ConnectView: View {
                 Divider()
 
                 manualRow(label: "Token") {
-                    SecureField("配对令牌", text: $appState.token)
+                    SecureField("局域网配对令牌", text: $appState.token)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
+
+                Divider()
+
+                manualRow(label: "外网") {
+                    TextField("https://kumu.yourdomain.com（选填）", text: $appState.remoteURLText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                }
+
+                Divider()
+
+                manualRow(label: "外网码") {
+                    SecureField("外网 Token（独立于局域网）", text: $appState.remoteToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+
+                let canSubmitManual = (appState.lanEndpoint != nil && !appState.token.isEmpty)
+                    || (appState.remoteEndpoint != nil && !appState.effectiveRemoteToken.isEmpty)
 
                 Button {
                     Haptics.lightTap()
@@ -226,14 +246,14 @@ struct ConnectView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 11)
-                    .foregroundStyle(appState.token.isEmpty ? Color.secondary : Color.white)
+                    .foregroundStyle(canSubmitManual ? Color.white : Color.secondary)
                     .background(
-                        appState.token.isEmpty ? KumuTheme.secondarySurface : KumuTheme.primaryButton,
+                        canSubmitManual ? KumuTheme.primaryButton : KumuTheme.secondarySurface,
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(appState.isConnecting || appState.token.isEmpty)
+                .disabled(appState.isConnecting || !canSubmitManual)
                 .padding(.top, 4)
             }
             .padding(.top, 8)

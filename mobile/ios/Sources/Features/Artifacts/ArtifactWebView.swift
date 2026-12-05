@@ -8,7 +8,7 @@ struct MarkdownWebView: UIViewRepresentable {
     let markdown: String
     let fontSize: Double
     let isDark: Bool
-    let baseOrigin: (url: URL, cookieName: String, cookieToken: String)?
+    let baseOrigin: (url: URL, cookieName: String, cookieToken: String, cookiePath: String, secure: Bool)?
     let onCopyCode: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -29,7 +29,7 @@ struct MarkdownWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        let key = "\(markdown.hashValue)-\(Int(fontSize))-\(isDark)-\(baseOrigin?.url.absoluteString ?? "")"
+        let key = "\(markdown.hashValue)-\(Int(fontSize))-\(isDark)-\(baseOrigin?.url.absoluteString ?? "")-\(baseOrigin?.cookieToken ?? "")"
         guard context.coordinator.lastRenderKey != key else { return }
         context.coordinator.lastRenderKey = key
         context.coordinator.allowedOriginHost = baseOrigin?.url.host
@@ -38,13 +38,16 @@ struct MarkdownWebView: UIViewRepresentable {
         let html = Self.buildHtml(markdown: markdown, fontSize: fontSize, isDark: isDark)
 
         if let baseOrigin {
-            let cookieProps: [HTTPCookiePropertyKey: Any] = [
+            var cookieProps: [HTTPCookiePropertyKey: Any] = [
                 .domain: baseOrigin.url.host ?? "127.0.0.1",
-                .path: "/",
+                .path: baseOrigin.cookiePath,
                 .name: baseOrigin.cookieName,
                 .value: baseOrigin.cookieToken,
                 .maximumAge: "3600",
             ]
+            if baseOrigin.secure || baseOrigin.url.scheme?.lowercased() == "https" {
+                cookieProps[.secure] = "TRUE"
+            }
             if let cookie = HTTPCookie(properties: cookieProps) {
                 webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) {
                     webView.loadHTMLString(html, baseURL: baseOrigin.url)
@@ -272,6 +275,8 @@ struct SandboxedHtmlWebView: UIViewRepresentable {
     let url: URL
     let cookieName: String
     let cookieToken: String
+    let cookiePath: String
+    let secure: Bool
     let reloadToken: Int
     let onBlockedExternalURL: (URL) -> Void
 
@@ -293,17 +298,22 @@ struct SandboxedHtmlWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        let loadKey = "\(url.absoluteString)-\(reloadToken)"
+        let loadKey = "\(url.absoluteString)-\(cookieToken)-\(reloadToken)"
         guard context.coordinator.lastLoadKey != loadKey else { return }
         context.coordinator.lastLoadKey = loadKey
+        context.coordinator.allowedHost = url.host ?? ""
+        context.coordinator.allowedPort = url.port
 
-        let cookieProps: [HTTPCookiePropertyKey: Any] = [
+        var cookieProps: [HTTPCookiePropertyKey: Any] = [
             .domain: url.host ?? "127.0.0.1",
-            .path: "/",
+            .path: cookiePath,
             .name: cookieName,
             .value: cookieToken,
             .maximumAge: "3600",
         ]
+        if secure || url.scheme?.lowercased() == "https" {
+            cookieProps[.secure] = "TRUE"
+        }
         if let cookie = HTTPCookie(properties: cookieProps) {
             webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) {
                 webView.load(URLRequest(url: url))
@@ -314,8 +324,8 @@ struct SandboxedHtmlWebView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        let allowedHost: String
-        let allowedPort: Int?
+        var allowedHost: String
+        var allowedPort: Int?
         let onBlockedExternalURL: (URL) -> Void
         var lastLoadKey: String?
 

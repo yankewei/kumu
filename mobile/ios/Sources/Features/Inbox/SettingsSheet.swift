@@ -29,10 +29,20 @@ struct SettingsSheet: View {
                         LabeledContent("主机", value: appState.lastHostName)
                     }
 
-                    LabeledContent("地址") {
-                        Text("\(appState.host):\(appState.portText)")
-                            .font(.footnote.monospaced())
-                            .foregroundStyle(.secondary)
+                    if let lan = appState.lanEndpoint {
+                        LabeledContent("局域网") {
+                            Text(lan.displayAddress)
+                                .font(.footnote.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let remote = appState.remoteEndpoint {
+                        LabeledContent("外网") {
+                            Text(remote.displayAddress)
+                                .font(.footnote.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
                     }
 
                     if !appState.isConnected {
@@ -127,7 +137,12 @@ struct SettingsSheet: View {
     }
 
     private var statusText: String {
-        if appState.isConnected { return "已连接" }
+        if appState.isConnected {
+            if let route = appState.activeRoute {
+                return "已连接 · \(route.displayName)"
+            }
+            return "已连接"
+        }
         if appState.isReconnecting { return "正在重连…" }
         return "已断开"
     }

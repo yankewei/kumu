@@ -8,6 +8,10 @@ public struct HostInfo: Codable, Sendable, Equatable {
     public let platform: String
 }
 
+public struct PingResult: Codable, Sendable, Equatable {
+    public let pong: Bool
+}
+
 public struct PaneSummary: Codable, Identifiable, Sendable, Equatable, Hashable {
     public let id: UInt64
     public let project: Int64
@@ -190,8 +194,11 @@ public struct ArtifactOpenResult: Codable, Sendable, Equatable {
     public let handleId: String
     public let port: UInt16
     public let entryPath: String
+    public let pathPrefix: String?
     public let cookieName: String
     public let cookieToken: String
+    public let cookiePath: String?
+    public let secure: Bool?
 }
 
 public struct ArtifactCloseResult: Codable, Sendable, Equatable {

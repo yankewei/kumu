@@ -6,7 +6,8 @@ use super::KumuApp;
 use crate::app::layout::PaneId;
 use crate::git::WorktreeEntry;
 use crate::nsh_ui::dialogs::{
-    ActiveDialog, DialogOutcome, DialogSpec, MobileConnectEndpoint, WorktreeChoice,
+    ActiveDialog, DialogOutcome, DialogSpec, MobileConnectEndpoint, MobileRemoteSettings,
+    WorktreeChoice,
 };
 use crate::theme::KumuTheme;
 use crate::ui::SettingsWindow;
@@ -53,34 +54,157 @@ impl KumuApp {
             cx.notify();
             return;
         }
+        if self.tunnel_handle.is_none()
+            && let Err(message) = self.sync_remote_tunnel()
+        {
+            self.toast_overlay
+                .push(crate::nsh_ui::toast::ToastItem::error(
+                    "remote-tunnel",
+                    message,
+                ));
+        }
         let Some(handle) = self.remote_handle.as_ref() else {
             return;
         };
         let port = handle.port();
-        let token = handle.token().to_owned();
+        let lan_token = handle.lan_token();
+        let public_token = handle.public_token();
         let bind_all = handle.bind_all();
         let active_connections = handle.active_connections();
+
+        let tunnel_mode = crate::remote::tunnel::TunnelMode::parse(
+            crate::db::get_setting(crate::db::SETTING_REMOTE_TUNNEL_MODE).as_deref(),
+        );
+        let saved_public_url =
+            crate::db::get_setting(crate::db::SETTING_REMOTE_PUBLIC_URL).unwrap_or_default();
+        let has_cf_token =
+            crate::remote::keychain::get_secret(crate::remote::keychain::ACCOUNT_CF_TUNNEL_TOKEN)
+                .is_some();
+        let cloudflared_installed = crate::remote::tunnel::find_cloudflared().is_some();
+        let auto_start =
+            crate::db::get_setting(crate::db::SETTING_REMOTE_AUTO_START).as_deref() == Some("1");
+        let prevent_sleep = Self::configured_prevent_sleep();
+
+        let active_public_url = match tunnel_mode {
+            crate::remote::tunnel::TunnelMode::Quick => {
+                self.tunnel_handle.as_ref().and_then(|t| t.public_url())
+            }
+            crate::remote::tunnel::TunnelMode::Named => {
+                crate::remote::tunnel::normalize_public_url(&saved_public_url)
+            }
+            crate::remote::tunnel::TunnelMode::Off => None,
+        };
+
+        let tunnel_status = match (tunnel_mode, self.tunnel_handle.as_ref()) {
+            (crate::remote::tunnel::TunnelMode::Off, _) => {
+                "外网状态：仅局域网（未开启外网穿透）".into()
+            }
+            (crate::remote::tunnel::TunnelMode::Named, Some(t)) => match t.state() {
+                crate::remote::tunnel::TunnelState::Running { public_url } => {
+                    format!("外网已就绪（Cloudflare 托管）· {public_url}")
+                }
+                crate::remote::tunnel::TunnelState::Starting => {
+                    "外网状态：正在连接 Cloudflare Tunnel…".into()
+                }
+                crate::remote::tunnel::TunnelState::Error(err) => format!("外网隧道异常：{err}"),
+                crate::remote::tunnel::TunnelState::Stopped => "外网状态：隧道已停止".into(),
+            },
+            (crate::remote::tunnel::TunnelMode::Named, None) => {
+                if let Some(url) = active_public_url.as_deref() {
+                    format!("外网已配置（外部代理/独立 cloudflared）· {url}")
+                } else {
+                    "外网状态：请填写公网域名后点击「保存并应用」".into()
+                }
+            }
+            (crate::remote::tunnel::TunnelMode::Quick, Some(t)) => match t.state() {
+                crate::remote::tunnel::TunnelState::Running { public_url } => {
+                    format!("临时外网已就绪 · {public_url}")
+                }
+                crate::remote::tunnel::TunnelState::Starting => {
+                    "临时外网启动中… 请稍候片刻点击「刷新状态」获取二维码".into()
+                }
+                crate::remote::tunnel::TunnelState::Error(err) => format!("临时外网异常：{err}"),
+                crate::remote::tunnel::TunnelState::Stopped => "临时外网已停止".into(),
+            },
+            (crate::remote::tunnel::TunnelMode::Quick, None) => {
+                "外网状态：点击「保存并应用」启动临时隧道".into()
+            }
+        };
+
         let addresses = crate::remote::detect_addresses();
-        let endpoints: Vec<MobileConnectEndpoint> = addresses
+        let filtered_addrs: Vec<_> = addresses
             .into_iter()
             .filter(|addr| bind_all || addr.is_loopback)
-            .filter_map(|addr| {
-                let url = crate::remote::connect_url(&addr.host, port, &token);
-                let qr_svg = crate::remote::qr_svg(&url)?;
-                Some(MobileConnectEndpoint {
-                    label: addr.label,
-                    host: addr.host,
+            .collect();
+
+        let mut endpoints: Vec<MobileConnectEndpoint> = Vec::new();
+        if let Some(pub_url) = active_public_url.as_deref() {
+            let primary_lan = filtered_addrs
+                .iter()
+                .find(|a| !a.is_loopback && a.label == "局域网")
+                .or_else(|| filtered_addrs.iter().find(|a| !a.is_loopback));
+            if let Some(primary_lan) = primary_lan {
+                let url = crate::remote::connect_url_with_remote(
+                    Some(&primary_lan.host),
+                    Some(port),
+                    Some(&lan_token),
+                    Some(pub_url),
+                    Some(&public_token),
+                );
+                if let Some(qr_svg) = crate::remote::qr_svg(&url) {
+                    endpoints.push(MobileConnectEndpoint {
+                        label: "内外网自动 (推荐)".into(),
+                        host: format!("{}:{} + {}", primary_lan.host, port, pub_url),
+                        url,
+                        qr_svg,
+                    });
+                }
+            }
+            let pub_only_url = crate::remote::connect_url_with_remote(
+                None,
+                None,
+                None,
+                Some(pub_url),
+                Some(&public_token),
+            );
+            if let Some(qr_svg) = crate::remote::qr_svg(&pub_only_url) {
+                endpoints.push(MobileConnectEndpoint {
+                    label: "仅外网".into(),
+                    host: pub_url.to_owned(),
+                    url: pub_only_url,
+                    qr_svg,
+                });
+            }
+        }
+
+        for addr in filtered_addrs {
+            let url = crate::remote::connect_url(&addr.host, port, &lan_token);
+            if let Some(qr_svg) = crate::remote::qr_svg(&url) {
+                endpoints.push(MobileConnectEndpoint {
+                    label: format!("{} ({})", addr.label, addr.host),
+                    host: format!("{}:{}", addr.host, port),
                     url,
                     qr_svg,
-                })
-            })
-            .collect();
+                });
+            }
+        }
+
+        let remote = MobileRemoteSettings {
+            tunnel_mode: tunnel_mode.as_str().to_owned(),
+            public_url: saved_public_url,
+            has_cf_token,
+            cloudflared_installed,
+            tunnel_status,
+            auto_start,
+            prevent_sleep,
+        };
 
         self.open_nsh_dialog(
             DialogSpec::MobileConnect {
                 port,
                 active_connections,
                 endpoints,
+                remote,
             },
             window,
             cx,
@@ -96,10 +220,147 @@ impl KumuApp {
                     cx.notify();
                 }
                 DialogOutcome::RotateRemoteToken => {
-                    app.remote_handle = None;
+                    let new_lan = crate::remote::generate_token();
+                    let new_pub = crate::remote::generate_token();
+                    let _ = crate::remote::keychain::set_secret(
+                        crate::remote::keychain::ACCOUNT_LAN_TOKEN,
+                        &new_lan,
+                    );
+                    let _ = crate::remote::keychain::set_secret(
+                        crate::remote::keychain::ACCOUNT_PUBLIC_TOKEN,
+                        &new_pub,
+                    );
+                    if let Some(handle) = app.remote_handle.as_ref() {
+                        handle.rotate_tokens(new_lan, new_pub);
+                    }
+                    app.toast_overlay
+                        .push(crate::nsh_ui::toast::ToastItem::info(
+                            "remote-rotate",
+                            None,
+                            "已重置局域网与外网 Token，旧连接已断开",
+                        ));
+                    app.open_mobile_connect_dialog(window, cx);
+                }
+                DialogOutcome::RefreshRemoteDialog => {
+                    app.open_mobile_connect_dialog(window, cx);
+                }
+                DialogOutcome::SaveRemoteConfig {
+                    tunnel_mode,
+                    public_url,
+                    cf_tunnel_token,
+                    clear_cf_token,
+                    auto_start,
+                    prevent_sleep,
+                } => {
+                    let mode = crate::remote::tunnel::TunnelMode::parse(Some(&tunnel_mode));
+                    let normalized_url = if mode == crate::remote::tunnel::TunnelMode::Named {
+                        match crate::remote::tunnel::normalize_public_url(&public_url) {
+                            Some(url) => url,
+                            None => {
+                                app.toast_overlay
+                                    .push(crate::nsh_ui::toast::ToastItem::error(
+                                        "remote-config",
+                                        "固定域名模式需要有效的公网域名（如 kumu.yourdomain.com）",
+                                    ));
+                                app.open_mobile_connect_dialog(window, cx);
+                                return;
+                            }
+                        }
+                    } else {
+                        public_url.trim().to_owned()
+                    };
+
+                    // Capture the previous tunnel config before persisting so an
+                    // unrelated save (e.g. toggling auto-start / prevent-sleep) does
+                    // not tear down a working quick tunnel and rotate its URL.
+                    let previous_mode = crate::remote::tunnel::TunnelMode::parse(
+                        crate::db::get_setting(crate::db::SETTING_REMOTE_TUNNEL_MODE).as_deref(),
+                    );
+                    let previous_normalized_url =
+                        if previous_mode == crate::remote::tunnel::TunnelMode::Named {
+                            crate::remote::tunnel::normalize_public_url(
+                                &crate::db::get_setting(crate::db::SETTING_REMOTE_PUBLIC_URL)
+                                    .unwrap_or_default(),
+                            )
+                        } else {
+                            None
+                        };
+                    let tunnel_config_changed = previous_mode != mode
+                        || (mode == crate::remote::tunnel::TunnelMode::Named
+                            && previous_normalized_url.as_deref() != Some(normalized_url.as_str()))
+                        || clear_cf_token
+                        || !cf_tunnel_token.trim().is_empty();
+                    let tunnel_missing_or_broken = match app.tunnel_handle.as_ref() {
+                        None => true,
+                        Some(tunnel) => matches!(
+                            tunnel.state(),
+                            crate::remote::tunnel::TunnelState::Error(_)
+                                | crate::remote::tunnel::TunnelState::Stopped
+                        ),
+                    };
+
+                    let _ = crate::db::set_setting(
+                        crate::db::SETTING_REMOTE_TUNNEL_MODE,
+                        mode.as_str(),
+                    );
+                    let _ = crate::db::set_setting(
+                        crate::db::SETTING_REMOTE_PUBLIC_URL,
+                        &normalized_url,
+                    );
+                    let _ = crate::db::set_setting(
+                        crate::db::SETTING_REMOTE_AUTO_START,
+                        if auto_start { "1" } else { "0" },
+                    );
+                    let _ = crate::db::set_setting(
+                        crate::db::SETTING_REMOTE_PREVENT_SLEEP,
+                        if prevent_sleep { "1" } else { "0" },
+                    );
+                    if clear_cf_token {
+                        crate::remote::keychain::delete_secret(
+                            crate::remote::keychain::ACCOUNT_CF_TUNNEL_TOKEN,
+                        );
+                    } else if !cf_tunnel_token.trim().is_empty()
+                        && let Err(err) = crate::remote::keychain::set_secret(
+                            crate::remote::keychain::ACCOUNT_CF_TUNNEL_TOKEN,
+                            cf_tunnel_token.trim(),
+                        )
+                    {
+                        app.toast_overlay
+                            .push(crate::nsh_ui::toast::ToastItem::error(
+                                "remote-keychain",
+                                err,
+                            ));
+                    }
+
+                    if let Some(handle) = app.remote_handle.as_mut() {
+                        handle.set_prevent_sleep(prevent_sleep);
+                    }
+                    let sync_result = if tunnel_config_changed || tunnel_missing_or_broken {
+                        app.sync_remote_tunnel()
+                    } else {
+                        // Tunnel already running with the same config: leave it alone.
+                        Ok(())
+                    };
+                    match sync_result {
+                        Ok(()) => {
+                            app.toast_overlay
+                                .push(crate::nsh_ui::toast::ToastItem::info(
+                                    "remote-config",
+                                    None,
+                                    "已保存并应用外网与常驻配置",
+                                ));
+                        }
+                        Err(err) => {
+                            app.toast_overlay
+                                .push(crate::nsh_ui::toast::ToastItem::error("remote-tunnel", err));
+                        }
+                    }
                     app.open_mobile_connect_dialog(window, cx);
                 }
                 DialogOutcome::StopRemote => {
+                    if let Some(tunnel) = app.tunnel_handle.take() {
+                        tunnel.stop();
+                    }
                     if let Some(handle) = app.remote_handle.take() {
                         handle.stop();
                     }
@@ -107,7 +368,7 @@ impl KumuApp {
                         .push(crate::nsh_ui::toast::ToastItem::info(
                             "remote-stop",
                             None,
-                            "已停止手机远程连接",
+                            "已停止手机远程连接与外网隧道",
                         ));
                     cx.notify();
                 }
@@ -116,17 +377,116 @@ impl KumuApp {
         );
     }
 
-    fn start_remote_bridge(&mut self) -> Result<(), String> {
+    fn configured_remote_port() -> u16 {
+        crate::db::get_setting(crate::db::SETTING_REMOTE_PORT)
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(9876)
+    }
+
+    fn configured_prevent_sleep() -> bool {
+        crate::db::get_setting(crate::db::SETTING_REMOTE_PREVENT_SLEEP).as_deref() != Some("0")
+    }
+
+    fn ensure_remote_tokens() -> (String, String) {
+        let lan = crate::remote::keychain::get_secret(crate::remote::keychain::ACCOUNT_LAN_TOKEN)
+            .unwrap_or_else(|| {
+                let fresh = crate::remote::generate_token();
+                let _ = crate::remote::keychain::set_secret(
+                    crate::remote::keychain::ACCOUNT_LAN_TOKEN,
+                    &fresh,
+                );
+                fresh
+            });
+        let public =
+            crate::remote::keychain::get_secret(crate::remote::keychain::ACCOUNT_PUBLIC_TOKEN)
+                .unwrap_or_else(|| {
+                    let fresh = crate::remote::generate_token();
+                    let _ = crate::remote::keychain::set_secret(
+                        crate::remote::keychain::ACCOUNT_PUBLIC_TOKEN,
+                        &fresh,
+                    );
+                    fresh
+                });
+        (lan, public)
+    }
+
+    pub(super) fn start_remote_bridge(&mut self) -> Result<(), String> {
         let Some(tx) = self.control_tx.clone() else {
             return Err("控制通道未就绪".into());
         };
-        let token = crate::remote::generate_token();
-        // Prefer port 9876 for familiarity, fall back to an ephemeral port if busy.
-        let handle = crate::remote::start_with_bind(tx.clone(), true, 9876, token.clone())
-            .or_else(|_| crate::remote::start_with_bind(tx, true, 0, token))
-            .map_err(|error| error.to_string())?;
+        let port = Self::configured_remote_port();
+        let prevent_sleep = Self::configured_prevent_sleep();
+        let (lan_token, public_token) = Self::ensure_remote_tokens();
+
+        let tunnel_mode = crate::remote::tunnel::TunnelMode::parse(
+            crate::db::get_setting(crate::db::SETTING_REMOTE_TUNNEL_MODE).as_deref(),
+        );
+        let require_fixed_port = tunnel_mode != crate::remote::tunnel::TunnelMode::Off;
+
+        let handle = match crate::remote::start_with_tokens(
+            tx.clone(),
+            true,
+            port,
+            lan_token.clone(),
+            public_token.clone(),
+            prevent_sleep,
+        ) {
+            Ok(handle) => handle,
+            Err(error) if require_fixed_port => {
+                return Err(format!(
+                    "端口 {port} 已被占用（外网隧道需要固定端口）：{error}"
+                ));
+            }
+            Err(_) => crate::remote::start_with_tokens(
+                tx,
+                true,
+                0,
+                lan_token,
+                public_token,
+                prevent_sleep,
+            )
+            .map_err(|error| error.to_string())?,
+        };
         self.remote_handle = Some(handle);
         Ok(())
+    }
+
+    pub(super) fn sync_remote_tunnel(&mut self) -> Result<(), String> {
+        if let Some(old) = self.tunnel_handle.take() {
+            old.stop();
+        }
+        let Some(handle) = self.remote_handle.as_ref() else {
+            return Ok(());
+        };
+        let mode = crate::remote::tunnel::TunnelMode::parse(
+            crate::db::get_setting(crate::db::SETTING_REMOTE_TUNNEL_MODE).as_deref(),
+        );
+        match mode {
+            crate::remote::tunnel::TunnelMode::Off => Ok(()),
+            crate::remote::tunnel::TunnelMode::Named => {
+                let raw_url = crate::db::get_setting(crate::db::SETTING_REMOTE_PUBLIC_URL)
+                    .unwrap_or_default();
+                let Some(public_url) = crate::remote::tunnel::normalize_public_url(&raw_url) else {
+                    return Ok(());
+                };
+                let Some(cf_token) = crate::remote::keychain::get_secret(
+                    crate::remote::keychain::ACCOUNT_CF_TUNNEL_TOKEN,
+                ) else {
+                    // User runs cloudflared / reverse proxy externally; nothing to spawn.
+                    return Ok(());
+                };
+                let tunnel =
+                    crate::remote::tunnel::TunnelHandle::start_named(&cf_token, public_url)?;
+                self.tunnel_handle = Some(tunnel);
+                Ok(())
+            }
+            crate::remote::tunnel::TunnelMode::Quick => {
+                let tunnel = crate::remote::tunnel::TunnelHandle::start_quick(handle.port())?;
+                self.tunnel_handle = Some(tunnel);
+                Ok(())
+            }
+        }
     }
 
     /// Add a project from a native folder picker; the picked folder's own

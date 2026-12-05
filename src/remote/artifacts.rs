@@ -1,11 +1,11 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use futures::channel::mpsc::UnboundedSender;
-use kumu_core::artifacts::{self, ArtifactKind, ArtifactServer};
+use kumu_core::artifacts::{self, ArtifactKind};
 use kumu_core::git::truncate_utf8;
 use serde_json::{Value, json};
 
@@ -18,35 +18,109 @@ use super::{generate_token, resolve_project_path};
 pub(super) const MAX_CONTENT_BYTES: usize = 1_200_000;
 const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 200;
-const MAX_OPEN_SERVERS_PER_CLIENT: usize = 8;
+const MAX_OPEN_PER_OWNER: usize = 8;
+const MAX_OPEN_TOTAL: usize = 64;
 pub(super) const ARTIFACT_COOKIE_NAME: &str = "kumu_artifact_token";
 
-/// Per-client registry of live per-artifact HTTP servers. Dropping the map
-/// stops every server when the WebSocket disconnects.
-#[derive(Default)]
-pub(super) struct OpenArtifactServers {
-    entries: VecDeque<(String, ArtifactServer)>,
+#[derive(Clone)]
+pub(super) struct ArtifactRegistration {
+    pub owner_id: u64,
+    pub root: PathBuf,
+    pub cookie_token: String,
 }
 
-impl OpenArtifactServers {
-    pub(super) fn insert(&mut self, handle_id: String, server: ArtifactServer) {
-        while self.entries.len() >= MAX_OPEN_SERVERS_PER_CLIENT {
-            self.entries.pop_front();
-        }
-        self.entries.push_back((handle_id, server));
+/// Shared registry of open artifact handles multiplexed onto the main remote
+/// bridge port under `/artifacts/<handle_id>/...`.
+///
+/// Tracks live WebSocket `owner_id`s so an in-flight async `artifact.open`
+/// finishing after its owning WebSocket disconnects cannot leave an orphan
+/// handle behind.
+#[derive(Default)]
+pub(super) struct ArtifactRegistry {
+    active_owners: HashSet<u64>,
+    entries: HashMap<String, ArtifactRegistration>,
+    owner_order: HashMap<u64, VecDeque<String>>,
+    global_order: VecDeque<String>,
+}
+
+impl ArtifactRegistry {
+    pub(super) fn register_owner(&mut self, owner_id: u64) {
+        self.active_owners.insert(owner_id);
     }
 
-    pub(super) fn remove(&mut self, handle_id: &str) -> bool {
-        if let Some(pos) = self.entries.iter().position(|(id, _)| id == handle_id) {
-            self.entries.remove(pos);
-            true
-        } else {
-            false
+    pub(super) fn close_owner(&mut self, owner_id: u64) {
+        self.active_owners.remove(&owner_id);
+        if let Some(handles) = self.owner_order.remove(&owner_id) {
+            for id in handles {
+                self.entries.remove(&id);
+            }
         }
+        self.global_order.retain(|id| self.entries.contains_key(id));
     }
 
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
+    /// Returns `false` if `owner_id` has already disconnected.
+    pub(super) fn insert(
+        &mut self,
+        owner_id: u64,
+        handle_id: String,
+        root: PathBuf,
+        cookie_token: String,
+    ) -> bool {
+        if !self.active_owners.contains(&owner_id) {
+            return false;
+        }
+        let per_owner = self.owner_order.entry(owner_id).or_default();
+        while per_owner.len() >= MAX_OPEN_PER_OWNER {
+            if let Some(evicted) = per_owner.pop_front() {
+                self.entries.remove(&evicted);
+                self.global_order.retain(|id| id != &evicted);
+            }
+        }
+        while self.entries.len() >= MAX_OPEN_TOTAL {
+            if let Some(evicted) = self.global_order.pop_front() {
+                if let Some(removed) = self.entries.remove(&evicted)
+                    && let Some(queue) = self.owner_order.get_mut(&removed.owner_id)
+                {
+                    queue.retain(|id| id != &evicted);
+                }
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(
+            handle_id.clone(),
+            ArtifactRegistration {
+                owner_id,
+                root,
+                cookie_token,
+            },
+        );
+        self.owner_order
+            .entry(owner_id)
+            .or_default()
+            .push_back(handle_id.clone());
+        self.global_order.push_back(handle_id);
+        true
+    }
+
+    pub(super) fn remove_for_owner(&mut self, owner_id: u64, handle_id: &str) -> bool {
+        let owned = self
+            .entries
+            .get(handle_id)
+            .is_some_and(|entry| entry.owner_id == owner_id);
+        if !owned {
+            return false;
+        }
+        self.entries.remove(handle_id);
+        if let Some(queue) = self.owner_order.get_mut(&owner_id) {
+            queue.retain(|id| id != handle_id);
+        }
+        self.global_order.retain(|id| id != handle_id);
+        true
+    }
+
+    pub(super) fn get(&self, handle_id: &str) -> Option<ArtifactRegistration> {
+        self.entries.get(handle_id).cloned()
     }
 }
 
@@ -163,8 +237,10 @@ pub(super) fn handle_get(store_root: &Path, params: Value) -> Result<Value, Cont
 
 pub(super) fn handle_open(
     store_root: &Path,
-    bind_all: bool,
-    servers: &Arc<Mutex<OpenArtifactServers>>,
+    server_port: u16,
+    is_proxied_https: bool,
+    owner_id: u64,
+    registry: &Arc<Mutex<ArtifactRegistry>>,
     params: Value,
 ) -> Result<Value, ControlError> {
     let id = params
@@ -177,35 +253,45 @@ pub(super) fn handle_open(
     let artifact = artifacts::find(store_root, id)
         .ok_or_else(|| ControlError::new("notFound", format!("artifact '{id}' not found")))?;
 
+    let (canonical_root, entry_path) =
+        artifacts::canonicalize_entry(&artifact.dir, &artifact.entry_path())
+            .map_err(|error| ControlError::new("internal", error.to_string()))?;
+
     let handle_id = generate_token();
     let cookie_token = generate_token();
-    let server = ArtifactServer::start_remote(
-        &artifact.dir,
-        &artifact.entry_path(),
-        bind_all,
-        ARTIFACT_COOKIE_NAME,
-        &cookie_token,
-    )
-    .map_err(|error| ControlError::new("internal", error.to_string()))?;
+    let path_prefix = format!("/artifacts/{handle_id}");
+    let cookie_path = format!("{path_prefix}/");
 
-    let port = server.port();
-    let entry_path = server.entry_path().to_string();
-
-    if let Ok(mut guard) = servers.lock() {
-        guard.insert(handle_id.clone(), server);
+    let inserted = registry
+        .lock()
+        .map(|mut guard| {
+            guard.insert(
+                owner_id,
+                handle_id.clone(),
+                canonical_root,
+                cookie_token.clone(),
+            )
+        })
+        .unwrap_or(false);
+    if !inserted {
+        return Err(ControlError::new("unavailable", "client session closed"));
     }
 
     Ok(json!({
         "handleId": handle_id,
-        "port": port,
+        "port": server_port,
         "entryPath": entry_path,
+        "pathPrefix": path_prefix,
         "cookieName": ARTIFACT_COOKIE_NAME,
         "cookieToken": cookie_token,
+        "cookiePath": cookie_path,
+        "secure": is_proxied_https,
     }))
 }
 
 pub(super) fn handle_close(
-    servers: &Arc<Mutex<OpenArtifactServers>>,
+    owner_id: u64,
+    registry: &Arc<Mutex<ArtifactRegistry>>,
     params: Value,
 ) -> Result<Value, ControlError> {
     let handle_id = params
@@ -215,9 +301,9 @@ pub(super) fn handle_close(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ControlError::new("badRequest", "missing 'handleId' parameter"))?;
 
-    let closed = servers
+    let closed = registry
         .lock()
-        .map(|mut guard| guard.remove(handle_id))
+        .map(|mut guard| guard.remove_for_owner(owner_id, handle_id))
         .unwrap_or(false);
     Ok(json!({ "closed": closed }))
 }

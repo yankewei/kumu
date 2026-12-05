@@ -32,6 +32,18 @@ pub struct MobileConnectEndpoint {
     pub qr_svg: String,
 }
 
+/// Snapshot of remote/tunnel settings shown in the Mobile Connect dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MobileRemoteSettings {
+    pub tunnel_mode: String,
+    pub public_url: String,
+    pub has_cf_token: bool,
+    pub cloudflared_installed: bool,
+    pub tunnel_status: String,
+    pub auto_start: bool,
+    pub prevent_sleep: bool,
+}
+
 /// Specification of a modal dialog rendered in Pure Rust NSH.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogSpec {
@@ -66,6 +78,7 @@ pub enum DialogSpec {
         port: u16,
         active_connections: usize,
         endpoints: Vec<MobileConnectEndpoint>,
+        remote: MobileRemoteSettings,
     },
 }
 
@@ -77,6 +90,15 @@ pub enum DialogOutcome {
     PickedWorktree(WorktreeChoice),
     CopyRemoteUrl(String),
     RotateRemoteToken,
+    RefreshRemoteDialog,
+    SaveRemoteConfig {
+        tunnel_mode: String,
+        public_url: String,
+        cf_tunnel_token: String,
+        clear_cf_token: bool,
+        auto_start: bool,
+        prevent_sleep: bool,
+    },
     StopRemote,
     Dismissed,
 }
@@ -353,11 +375,23 @@ mod view {
                 port,
                 active_connections,
                 endpoints,
+                remote,
             } => {
                 let selected = signal(0usize);
+                let tunnel_mode = signal(remote.tunnel_mode.clone());
+                let public_url = signal(remote.public_url.clone());
+                let cf_token = signal(String::new());
+                let clear_cf_token = signal(false);
+                let auto_start = signal(remote.auto_start);
+                let prevent_sleep = signal(remote.prevent_sleep);
+                let has_cf_token = remote.has_cf_token;
+                let cloudflared_installed = remote.cloudflared_installed;
+
                 let tx_stop = tx.clone();
                 let tx_rotate = tx.clone();
+                let tx_refresh = tx.clone();
                 let tx_copy = tx.clone();
+                let tx_save = tx.clone();
                 let tx_done = tx.clone();
                 let endpoints_for_tabs = endpoints.clone();
                 let endpoints_for_qr = endpoints.clone();
@@ -379,9 +413,10 @@ mod view {
                         } else {
                             ButtonVariant::Outline
                         };
-                        let label = format!("{} ({})", ep.label, ep.host);
-                        row = row
-                            .child(kumu_button(label, variant).on_press(move || selected.set(idx)));
+                        row = row.child(
+                            kumu_button(ep.label.clone(), variant)
+                                .on_press(move || selected.set(idx)),
+                        );
                     }
                     row.into_element()
                 });
@@ -397,7 +432,7 @@ mod view {
                     view()
                         .flex_col()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .w_full()
                         .child(
                             view()
@@ -407,12 +442,12 @@ mod view {
                                 .border_color(move || active_theme().border)
                                 .child(
                                     svg(ImageSrc::svg_markup(ep.qr_svg.as_str()))
-                                        .w(px(196.0))
-                                        .h(px(196.0)),
+                                        .w(px(176.0))
+                                        .h(px(176.0)),
                                 ),
                         )
                         .child(
-                            text(format!("{}:{}", ep.host, port))
+                            text(ep.host.clone())
                                 .text_size(px(12.0))
                                 .text_color(move || active_theme().muted_foreground)
                                 .font_family(move || {
@@ -424,9 +459,155 @@ mod view {
                         .into_element()
                 });
 
+                let mode_row = dynamic(move || {
+                    let current = tunnel_mode.get();
+                    let mode_btn = |key: &'static str, label: &'static str| {
+                        let variant = if current == key {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Outline
+                        };
+                        kumu_button(label, variant).on_press(move || tunnel_mode.set(key.into()))
+                    };
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(mode_btn("off", "仅局域网"))
+                        .child(mode_btn("named", "固定域名 (Cloudflare)"))
+                        .child(mode_btn("quick", "临时外网"))
+                        .into_element()
+                });
+
+                let tunnel_fields = dynamic(move || {
+                    let mode = tunnel_mode.get();
+                    if mode == "named" {
+                        let token_placeholder = if has_cf_token && !clear_cf_token.get() {
+                            "已保存到 Keychain（留空保持不变，输入新值可覆盖）"
+                        } else {
+                            "选填：Cloudflare Tunnel Token（若已独立运行 cloudflared 可留空）"
+                        };
+                        let mut col = view()
+                            .flex_col()
+                            .gap_2()
+                            .w_full()
+                            .child(
+                                kumu_input("公网域名，如 kumu.yourdomain.com 或 https://...")
+                                    .w_full()
+                                    .value(move || public_url.get())
+                                    .on_change(move |v: &str| public_url.set(v.to_owned())),
+                            )
+                            .child(
+                                kumu_input(token_placeholder)
+                                    .w_full()
+                                    .value(move || cf_token.get())
+                                    .on_change(move |v: &str| cf_token.set(v.to_owned())),
+                            );
+                        if has_cf_token && !clear_cf_token.get() {
+                            col = col.child(
+                                view().flex_row().justify_between().items_center().child(
+                                    meta_text("Tunnel Token 将通过环境变量传入 cloudflared，不落明文数据库。"),
+                                ).child(
+                                    kumu_button("清除 Token", ButtonVariant::Ghost)
+                                        .on_press(move || clear_cf_token.set(true)),
+                                ),
+                            );
+                        } else if !cloudflared_installed {
+                            col = col.child(meta_text(
+                                "未检测到 cloudflared：若需 Kumu 托管隧道，请先执行 brew install cloudflared。",
+                            ));
+                        } else {
+                            col = col.child(meta_text(
+                                "在 Cloudflare Zero Trust 将该域名指向 http://127.0.0.1:9876，配对一次长期有效。",
+                            ));
+                        }
+                        col.into_element()
+                    } else if mode == "quick" {
+                        let hint = if cloudflared_installed {
+                            "保存后将通过 cloudflared 自动申请临时 trycloudflare.com 地址（重启会变化）。"
+                        } else {
+                            "未检测到 cloudflared，请先执行 brew install cloudflared。"
+                        };
+                        meta_text(hint).into_element()
+                    } else {
+                        meta_text("仅在局域网或 Tailscale 私网内可连。").into_element()
+                    }
+                });
+
+                let toggles_row = dynamic(move || {
+                    let auto_on = auto_start.get();
+                    let sleep_on = prevent_sleep.get();
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            kumu_button(
+                                if auto_on {
+                                    "✓ 启动时自动开启"
+                                } else {
+                                    "启动时自动开启"
+                                },
+                                if auto_on {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Outline
+                                },
+                            )
+                            .on_press(move || auto_start.set(!auto_on)),
+                        )
+                        .child(
+                            kumu_button(
+                                if sleep_on {
+                                    "✓ 防止空闲休眠"
+                                } else {
+                                    "防止空闲休眠"
+                                },
+                                if sleep_on {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Outline
+                                },
+                            )
+                            .on_press(move || prevent_sleep.set(!sleep_on)),
+                        )
+                        .into_element()
+                });
+
+                let save_row = view()
+                    .flex_row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(meta_text("防休眠允许熄屏省电，但合盖仍会休眠。"))
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap_1p5()
+                            .child(kumu_button("刷新状态", ButtonVariant::Ghost).on_press(
+                                move || send(&tx_refresh, DialogOutcome::RefreshRemoteDialog),
+                            ))
+                            .child(kumu_button("保存并应用", ButtonVariant::Primary).on_press(
+                                move || {
+                                    send(
+                                        &tx_save,
+                                        DialogOutcome::SaveRemoteConfig {
+                                            tunnel_mode: tunnel_mode.get_untracked(),
+                                            public_url: public_url.get_untracked(),
+                                            cf_tunnel_token: cf_token.get_untracked(),
+                                            clear_cf_token: clear_cf_token.get_untracked(),
+                                            auto_start: auto_start.get_untracked(),
+                                            prevent_sleep: prevent_sleep.get_untracked(),
+                                        },
+                                    )
+                                },
+                            )),
+                    );
+
                 view()
                     .flex_col()
-                    .w(px(420.0))
+                    .w(px(480.0))
+                    .max_h(px(640.0))
                     .p_5()
                     .gap_3()
                     .rounded(px(10.0))
@@ -435,11 +616,32 @@ mod view {
                     .border_color(move || active_theme().border)
                     .child(section_title("手机连接"))
                     .child(meta_text(status_line))
-                    .child(tabs_row)
-                    .child(qr_block)
-                    .child(meta_text(
-                        "用 iPhone 相机或 Kumu Mobile 扫一扫即可直连，无需中转服务器。",
-                    ))
+                    .child(meta_text(remote.tunnel_status))
+                    .child(
+                        scroll().flex_1().w_full().child(
+                            view()
+                                .flex_col()
+                                .w_full()
+                                .gap_3()
+                                .child(tabs_row)
+                                .child(qr_block)
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .w_full()
+                                        .gap_2()
+                                        .p_3()
+                                        .rounded(px(8.0))
+                                        .border_1()
+                                        .border_color(move || active_theme().border)
+                                        .child(row_title("外网访问与常驻设置"))
+                                        .child(mode_row)
+                                        .child(tunnel_fields)
+                                        .child(toggles_row)
+                                        .child(save_row),
+                                ),
+                        ),
+                    )
                     .child(
                         view()
                             .mt_1()
@@ -455,9 +657,13 @@ mod view {
                                 view()
                                     .flex_row()
                                     .gap_2()
-                                    .child(kumu_button("刷新", ButtonVariant::Outline).on_press(
-                                        move || send(&tx_rotate, DialogOutcome::RotateRemoteToken),
-                                    ))
+                                    .child(
+                                        kumu_button("重置 Token", ButtonVariant::Outline).on_press(
+                                            move || {
+                                                send(&tx_rotate, DialogOutcome::RotateRemoteToken)
+                                            },
+                                        ),
+                                    )
                                     .child(
                                         kumu_button("复制链接", ButtonVariant::Outline).on_press(
                                             move || {

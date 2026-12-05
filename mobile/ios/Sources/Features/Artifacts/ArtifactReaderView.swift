@@ -82,6 +82,10 @@ struct ArtifactReaderView: View {
         .task {
             await loadArtifact()
         }
+        .onChange(of: appState.reconnectGeneration) { _, _ in
+            guard !isDismissed else { return }
+            Task { await loadArtifact() }
+        }
         .onDisappear {
             isDismissed = true
             closeRemoteHandleIfNeeded()
@@ -186,6 +190,8 @@ struct ArtifactReaderView: View {
                                 url: url,
                                 cookieName: handle.cookieName,
                                 cookieToken: handle.cookieToken,
+                                cookiePath: handle.cookiePath ?? "/",
+                                secure: handle.secure ?? (url.scheme?.lowercased() == "https"),
                                 reloadToken: htmlReloadToken,
                                 onBlockedExternalURL: { external in
                                     pendingExternalURL = external
@@ -209,21 +215,36 @@ struct ArtifactReaderView: View {
         }
     }
 
-    private var trimmedHost: String {
-        appState.host.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func resolvedArtifactURL(for handle: ArtifactOpenResult) -> URL? {
+        if let prefix = handle.pathPrefix, !prefix.isEmpty,
+           let base = appState.activeEndpoint?.httpBaseURL {
+            let trimmedBase = base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let cleanPrefix = prefix.hasPrefix("/") ? prefix : "/\(prefix)"
+            let cleanEntry = handle.entryPath.hasPrefix("/") ? String(handle.entryPath.dropFirst()) : handle.entryPath
+            return URL(string: "\(trimmedBase)\(cleanPrefix)/\(cleanEntry)")
+        }
+        let trimmedHost = appState.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty else { return nil }
+        return URL(string: "http://\(trimmedHost):\(handle.port)/\(handle.entryPath)")
     }
 
     private var htmlEntryURL: URL? {
         guard let handle = openHandle else { return nil }
-        return URL(string: "http://\(trimmedHost):\(handle.port)/\(handle.entryPath)")
+        return resolvedArtifactURL(for: handle)
     }
 
-    private var markdownBaseOrigin: (url: URL, cookieName: String, cookieToken: String)? {
+    private var markdownBaseOrigin: (url: URL, cookieName: String, cookieToken: String, cookiePath: String, secure: Bool)? {
         guard let handle = openHandle,
-              let url = URL(string: "http://\(trimmedHost):\(handle.port)/\(handle.entryPath)") else {
+              let url = resolvedArtifactURL(for: handle) else {
             return nil
         }
-        return (url, handle.cookieName, handle.cookieToken)
+        return (
+            url,
+            handle.cookieName,
+            handle.cookieToken,
+            handle.cookiePath ?? "/",
+            handle.secure ?? (url.scheme?.lowercased() == "https")
+        )
     }
 
     private func loadArtifact() async {

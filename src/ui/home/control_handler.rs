@@ -58,6 +58,14 @@ impl KumuApp {
                 }
                 _ => eprintln!("[remote] KUMU_REMOTE_TOKEN is required; bridge not started"),
             }
+        } else if crate::db::get_setting(crate::db::SETTING_REMOTE_AUTO_START).as_deref()
+            == Some("1")
+        {
+            if let Err(message) = self.start_remote_bridge() {
+                eprintln!("[remote] auto-start failed: {message}");
+            } else if let Err(message) = self.sync_remote_tunnel() {
+                eprintln!("[remote] tunnel auto-start failed: {message}");
+            }
         }
         self.control = crate::control::start(tx);
         if self.control.is_none() {

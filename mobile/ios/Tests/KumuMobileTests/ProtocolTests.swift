@@ -60,6 +60,20 @@ final class ProtocolTests: XCTestCase {
         let deep = ConnectLink.parse("kumu://connect?h=100.64.0.8&p=9876&t=abc123")
         XCTAssertEqual(deep, ConnectLink(host: "100.64.0.8", port: 9876, token: "abc123"))
 
+        let dual = ConnectLink.parse(
+            "kumu://connect?h=192.168.1.10&p=9876&t=lan123&r=https%3A%2F%2Fkumu.example.com&rt=pub456"
+        )
+        XCTAssertEqual(dual?.lanEndpoint?.webSocketURL?.absoluteString, "ws://192.168.1.10:9876/")
+        XCTAssertEqual(dual?.lanToken, "lan123")
+        XCTAssertEqual(dual?.remoteEndpoint?.webSocketURL?.absoluteString, "wss://kumu.example.com/")
+        XCTAssertEqual(dual?.remoteEndpoint?.httpBaseURL?.absoluteString, "https://kumu.example.com")
+        XCTAssertEqual(dual?.remoteToken, "pub456")
+
+        let wss = ConnectLink.parse("wss://kumu.example.com/?token=pub789")
+        XCTAssertNil(wss?.lanEndpoint)
+        XCTAssertEqual(wss?.remoteEndpoint?.webSocketURL?.absoluteString, "wss://kumu.example.com/")
+        XCTAssertEqual(wss?.remoteToken, "pub789")
+
         let ws = ConnectLink.parse("ws://127.0.0.1:9876/?token=dev")
         XCTAssertEqual(ws, ConnectLink(host: "127.0.0.1", port: 9876, token: "dev"))
 

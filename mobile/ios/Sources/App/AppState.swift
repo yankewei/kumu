@@ -1,5 +1,18 @@
 import Foundation
+import Network
 import Observation
+
+enum ConnectionRoute: String, Equatable, Sendable {
+    case lan
+    case remote
+
+    var displayName: String {
+        switch self {
+        case .lan: return "局域网"
+        case .remote: return "远程"
+        }
+    }
+}
 
 @MainActor
 @Observable
@@ -13,6 +26,14 @@ final class AppState {
         didSet { UserDefaults.standard.set(portText, forKey: "kumu.port") }
     }
     var token: String = ""
+
+    var remoteURLText: String {
+        didSet { UserDefaults.standard.set(remoteURLText, forKey: "kumu.remoteURL") }
+    }
+    var remoteToken: String = ""
+
+    var activeRoute: ConnectionRoute?
+    var activeEndpoint: KumuEndpoint?
 
     var lastHostName: String {
         didSet { UserDefaults.standard.set(lastHostName, forKey: "kumu.lastHostName") }
@@ -40,7 +61,7 @@ final class AppState {
     /// so transient background disconnects show a reconnect banner instead of kicking back to ConnectView.
     var isInWorkspace = false
     var isReconnecting = false
-    /// Incremented after every successful reconnect so open terminals automatically re-attach.
+    /// Incremented after every successful reconnect so open terminals and artifacts automatically refresh.
     var reconnectGeneration: Int = 0
 
     var hostInfo: HostInfo?
@@ -56,14 +77,23 @@ final class AppState {
     private var reconnectTask: Task<Void, Never>?
     private var terminalCallbacks: [UInt64: @MainActor (BinaryFrame) -> Void] = [:]
 
+    private let pathMonitor = NWPathMonitor()
+    private let pathQueue = DispatchQueue(label: "one.kumu.mobile.path-monitor")
+    private var isCellularNetwork = false
+    private var lastPathSignature: String?
+
     init() {
-        self.host = UserDefaults.standard.string(forKey: "kumu.host") ?? "127.0.0.1"
+        self.host = UserDefaults.standard.string(forKey: "kumu.host") ?? ""
         self.portText = UserDefaults.standard.string(forKey: "kumu.port") ?? "9876"
+        self.remoteURLText = UserDefaults.standard.string(forKey: "kumu.remoteURL") ?? ""
         self.lastHostName = UserDefaults.standard.string(forKey: "kumu.lastHostName") ?? ""
         self.hasSavedPairing = UserDefaults.standard.bool(forKey: "kumu.hasSavedPairing")
 
         if let savedToken = KeychainStore.loadToken(), !savedToken.isEmpty {
             self.token = savedToken
+        }
+        if let savedRemoteToken = KeychainStore.loadRemoteToken(), !savedRemoteToken.isEmpty {
+            self.remoteToken = savedRemoteToken
         }
 
         let storedMode = UserDefaults.standard.string(forKey: "kumu.appearanceMode") ?? AppearanceMode.system.rawValue
@@ -71,6 +101,40 @@ final class AppState {
 
         let storedFont = UserDefaults.standard.double(forKey: "kumu.terminalFontSize")
         self.terminalFontSize = storedFont >= 9 ? min(20, storedFont) : 12
+
+        startPathMonitor()
+    }
+
+    var lanEndpoint: KumuEndpoint? {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty,
+              let port = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              port > 0, port <= 65535 else {
+            return nil
+        }
+        return KumuEndpoint(scheme: "ws", host: trimmedHost, port: port)
+    }
+
+    var remoteEndpoint: KumuEndpoint? {
+        KumuEndpoint.parseURL(remoteURLText, defaultSecure: true)
+    }
+
+    /// The desktop issues a separate public token for outer-network traffic, so a
+    /// missing remote token must not silently fall back to the LAN token: the
+    /// server rejects LAN credentials on proxied requests.
+    var effectiveRemoteToken: String {
+        remoteToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var savedAddressSummary: String {
+        var parts: [String] = []
+        if let lan = lanEndpoint {
+            parts.append(lan.displayAddress)
+        }
+        if let remote = remoteEndpoint {
+            parts.append(remote.displayAddress)
+        }
+        return parts.joined(separator: " · ")
     }
 
     var sortedPanes: [PaneSummary] {
@@ -82,39 +146,17 @@ final class AppState {
     }
 
     var canQuickReconnect: Bool {
-        hasSavedPairing && !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !token.isEmpty
+        let hasLan = lanEndpoint != nil && !token.isEmpty
+        let hasRemote = remoteEndpoint != nil && !effectiveRemoteToken.isEmpty
+        return hasSavedPairing && (hasLan || hasRemote)
     }
 
     func connect() async {
-        guard !isConnecting else { return }
-        let port = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        isConnecting = true
-        connectionError = nil
-        defer { isConnecting = false }
-
-        await installClientHandlers()
-
-        do {
-            let info = try await client.connect(host: host, port: port, token: token)
-            self.hostInfo = info
-            self.lastHostName = info.name
-            self.hasSavedPairing = true
-            KeychainStore.saveToken(token)
-            self.isConnected = true
-            self.isInWorkspace = true
-            self.isReconnecting = false
-            self.lastError = nil
-            Haptics.success()
-            await refreshPanes()
-            startPolling()
-        } catch {
-            self.isConnected = false
-            self.hostInfo = nil
-            self.connectionError = error.localizedDescription
-            Haptics.error()
-        }
+        await connectSmart(
+            lan: lanEndpoint.flatMap { token.isEmpty ? nil : ($0, token) },
+            remote: remoteEndpoint.flatMap { effectiveRemoteToken.isEmpty ? nil : ($0, effectiveRemoteToken) },
+            persistOnSuccess: true
+        )
     }
 
     func connect(with rawLink: String) async {
@@ -123,10 +165,104 @@ final class AppState {
             Haptics.error()
             return
         }
-        self.host = parsed.host
-        self.portText = String(parsed.port)
-        self.token = parsed.token
-        await connect()
+        let candidateLan: (KumuEndpoint, String)? = {
+            if let ep = parsed.lanEndpoint, let tok = parsed.lanToken, !tok.isEmpty {
+                return (ep, tok)
+            }
+            return nil
+        }()
+        let candidateRemote: (KumuEndpoint, String)? = {
+            if let ep = parsed.remoteEndpoint, let tok = parsed.remoteToken, !tok.isEmpty {
+                return (ep, tok)
+            }
+            return nil
+        }()
+        let succeeded = await connectSmart(
+            lan: candidateLan,
+            remote: candidateRemote,
+            persistOnSuccess: false
+        )
+        // Only overwrite saved pairing credentials after a verified connection.
+        if succeeded {
+            if let (ep, tok) = candidateLan {
+                self.host = ep.host
+                self.portText = String(ep.port ?? 9876)
+                self.token = tok
+                KeychainStore.saveToken(tok)
+            } else if candidateRemote != nil {
+                self.host = ""
+                self.token = ""
+                KeychainStore.deleteToken()
+            }
+            if let (ep, tok) = candidateRemote {
+                self.remoteURLText = ep.httpBaseURL?.absoluteString ?? ep.displayAddress
+                self.remoteToken = tok
+                KeychainStore.saveRemoteToken(tok)
+            } else if candidateLan != nil {
+                self.remoteURLText = ""
+                self.remoteToken = ""
+                KeychainStore.deleteRemoteToken()
+            }
+            self.hasSavedPairing = true
+        }
+    }
+
+    @discardableResult
+    private func connectSmart(
+        lan: (KumuEndpoint, String)?,
+        remote: (KumuEndpoint, String)?,
+        persistOnSuccess: Bool
+    ) async -> Bool {
+        guard !isConnecting else { return false }
+        guard lan != nil || remote != nil else {
+            connectionError = "请先填写主机地址与访问令牌。"
+            Haptics.error()
+            return false
+        }
+
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isConnecting = true
+        connectionError = nil
+        defer { isConnecting = false }
+
+        await installClientHandlers()
+
+        let candidates = orderedCandidates(lan: lan, remote: remote)
+        var lastErr: Error?
+
+        for (route, endpoint, tok, timeout) in candidates {
+            do {
+                let info = try await client.connect(endpoint: endpoint, token: tok, timeoutSeconds: timeout)
+                self.hostInfo = info
+                self.lastHostName = info.name
+                self.activeRoute = route
+                self.activeEndpoint = endpoint
+                if persistOnSuccess {
+                    self.hasSavedPairing = true
+                    if !token.isEmpty { KeychainStore.saveToken(token) }
+                    if !remoteToken.isEmpty { KeychainStore.saveRemoteToken(remoteToken) }
+                }
+                self.isConnected = true
+                self.isInWorkspace = true
+                self.isReconnecting = false
+                self.lastError = nil
+                Haptics.success()
+                await refreshPanes()
+                startPolling()
+                return true
+            } catch {
+                lastErr = error
+            }
+        }
+
+        self.isConnected = false
+        self.hostInfo = nil
+        self.activeRoute = nil
+        self.activeEndpoint = nil
+        self.connectionError = lastErr?.localizedDescription ?? "无法连接到桌面端 Kumu。"
+        Haptics.error()
+        return false
     }
 
     func reconnectNow() async {
@@ -139,25 +275,38 @@ final class AppState {
             isConnecting = false
         }
 
-        let port = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         await installClientHandlers()
 
-        do {
-            let info = try await client.connect(host: host, port: port, token: token)
-            self.hostInfo = info
-            self.lastHostName = info.name
-            self.isConnected = true
-            self.isReconnecting = false
-            self.connectionError = nil
-            self.lastError = nil
-            self.reconnectGeneration += 1
-            await refreshPanes()
-            startPolling()
-        } catch {
-            self.isConnected = false
-            self.isReconnecting = false
-            self.lastError = "重连失败：\(error.localizedDescription)"
+        let lan: (KumuEndpoint, String)? = lanEndpoint.flatMap { token.isEmpty ? nil : ($0, token) }
+        let remote: (KumuEndpoint, String)? = remoteEndpoint.flatMap { effectiveRemoteToken.isEmpty ? nil : ($0, effectiveRemoteToken) }
+        let candidates = orderedCandidates(lan: lan, remote: remote)
+
+        var lastErr: Error?
+        for (route, endpoint, tok, timeout) in candidates {
+            do {
+                let info = try await client.connect(endpoint: endpoint, token: tok, timeoutSeconds: timeout)
+                self.hostInfo = info
+                self.lastHostName = info.name
+                self.activeRoute = route
+                self.activeEndpoint = endpoint
+                self.isConnected = true
+                self.isReconnecting = false
+                self.connectionError = nil
+                self.lastError = nil
+                self.reconnectGeneration += 1
+                await refreshPanes()
+                startPolling()
+                return
+            } catch {
+                lastErr = error
+            }
         }
+
+        self.isConnected = false
+        self.isReconnecting = false
+        self.activeRoute = nil
+        self.activeEndpoint = nil
+        self.lastError = "重连失败：\(lastErr?.localizedDescription ?? "桌面端不可达")"
     }
 
     func handleSceneDidBecomeActive() {
@@ -165,7 +314,15 @@ final class AppState {
         if !isConnected {
             Task { await reconnectNow() }
         } else {
-            Task { await refreshPanes() }
+            Task {
+                do {
+                    try await client.ping(timeoutSeconds: 3)
+                    await refreshPanes()
+                } catch {
+                    await client.disconnect()
+                    handleDisconnect(reason: "连接已失效，正在重连")
+                }
+            }
         }
     }
 
@@ -179,6 +336,8 @@ final class AppState {
         isConnected = false
         isInWorkspace = false
         isReconnecting = false
+        activeRoute = nil
+        activeEndpoint = nil
         hostInfo = nil
         panes = []
         projects = []
@@ -188,8 +347,12 @@ final class AppState {
         if forgetPairing {
             hasSavedPairing = false
             lastHostName = ""
+            host = ""
+            remoteURLText = ""
             token = ""
+            remoteToken = ""
             KeychainStore.deleteToken()
+            KeychainStore.deleteRemoteToken()
         }
     }
 
@@ -267,6 +430,54 @@ final class AppState {
         terminalCallbacks.removeValue(forKey: paneId)
     }
 
+    private func orderedCandidates(
+        lan: (KumuEndpoint, String)?,
+        remote: (KumuEndpoint, String)?
+    ) -> [(ConnectionRoute, KumuEndpoint, String, Double)] {
+        var list: [(ConnectionRoute, KumuEndpoint, String, Double)] = []
+        if isCellularNetwork {
+            if let (ep, tok) = remote {
+                list.append((.remote, ep, tok, 8))
+            }
+            if let (ep, tok) = lan {
+                list.append((.lan, ep, tok, 3))
+            }
+        } else {
+            // On Wi-Fi: prefer LAN with a fast timeout when a remote fallback exists.
+            let lanTimeout: Double = remote != nil ? 2.2 : 6.0
+            if let (ep, tok) = lan {
+                list.append((.lan, ep, tok, lanTimeout))
+            }
+            if let (ep, tok) = remote {
+                list.append((.remote, ep, tok, 8))
+            }
+        }
+        return list
+    }
+
+    private func startPathMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let cellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+            let wifi = path.usesInterfaceType(.wifi)
+            let signature = "\(path.status == .satisfied)-\(wifi)-\(cellular)"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let changed = self.lastPathSignature != nil && self.lastPathSignature != signature
+                self.lastPathSignature = signature
+                self.isCellularNetwork = cellular
+                guard changed, self.isInWorkspace, path.status == .satisfied else { return }
+                if !self.isConnected {
+                    await self.reconnectNow()
+                } else if cellular && self.activeRoute == .lan && self.remoteEndpoint != nil {
+                    // Switched from Wi-Fi to cellular while on LAN; proactively pivot to remote.
+                    await self.client.disconnect()
+                    self.handleDisconnect(reason: "网络已切换至蜂窝数据")
+                }
+            }
+        }
+        pathMonitor.start(queue: pathQueue)
+    }
+
     private func installClientHandlers() async {
         await client.setFrameHandler { [weak self] frame in
             Task { @MainActor [weak self] in
@@ -284,7 +495,8 @@ final class AppState {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
+                let interval: Duration = self?.activeRoute == .remote ? .seconds(4) : .seconds(2)
+                try? await Task.sleep(for: interval)
                 guard !Task.isCancelled else { break }
                 await self?.refreshPanes()
             }
@@ -296,6 +508,7 @@ final class AppState {
         pollTask = nil
         isConnected = false
         hostInfo = nil
+        activeRoute = nil
 
         if isInWorkspace {
             lastError = "与桌面端断开连接"
@@ -308,7 +521,7 @@ final class AppState {
     private func scheduleAutoReconnect() {
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
-            let delays: [Duration] = [.seconds(1), .seconds(2), .seconds(4)]
+            let delays: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(8)]
             for delay in delays {
                 guard !Task.isCancelled else { return }
                 try? await Task.sleep(for: delay)

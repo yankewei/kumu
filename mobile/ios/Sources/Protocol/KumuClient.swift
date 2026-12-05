@@ -46,14 +46,15 @@ public actor KumuClient {
         self.disconnectHandler = handler
     }
 
-    public func connect(host: String, port: Int, token: String) async throws -> HostInfo {
+    public func connect(host: String, port: Int, token: String, timeoutSeconds: Double = 8) async throws -> HostInfo {
+        let endpoint = KumuEndpoint(scheme: "ws", host: host, port: port)
+        return try await connect(endpoint: endpoint, token: token, timeoutSeconds: timeoutSeconds)
+    }
+
+    public func connect(endpoint: KumuEndpoint, token: String, timeoutSeconds: Double = 8) async throws -> HostInfo {
         disconnect()
 
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty, port > 0, port <= 65535 else {
-            throw KumuClientError.invalidURL
-        }
-        guard let url = URL(string: "ws://\(trimmedHost):\(port)/") else {
+        guard let url = endpoint.webSocketURL else {
             throw KumuClientError.invalidURL
         }
 
@@ -62,6 +63,8 @@ public actor KumuClient {
 
         let config = URLSessionConfiguration.default
         config.waitsForConnectivity = false
+        // Keep session idle timeout generous; initial connection timeout is enforced by hostInfo(timeoutSeconds:).
+        config.timeoutIntervalForRequest = 60
         let urlSession = URLSession(configuration: config)
         let ws = urlSession.webSocketTask(with: request)
         ws.maximumMessageSize = 4 * 1024 * 1024
@@ -74,7 +77,7 @@ public actor KumuClient {
         }
 
         do {
-            return try await hostInfo()
+            return try await hostInfo(timeoutSeconds: timeoutSeconds)
         } catch {
             disconnect()
             throw error
@@ -95,8 +98,12 @@ public actor KumuClient {
         }
     }
 
-    public func hostInfo() async throws -> HostInfo {
-        try await call(method: "host.info", params: EmptyParams())
+    public func hostInfo(timeoutSeconds: Double = 10) async throws -> HostInfo {
+        try await call(method: "host.info", params: EmptyParams(), timeoutSeconds: timeoutSeconds)
+    }
+
+    public func ping(timeoutSeconds: Double = 3) async throws {
+        let _: PingResult = try await call(method: "rpc.ping", params: EmptyParams(), timeoutSeconds: timeoutSeconds)
     }
 
     public func paneList() async throws -> [PaneSummary] {

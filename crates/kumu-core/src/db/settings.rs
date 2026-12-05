@@ -78,6 +78,21 @@ pub const SETTING_SIDEBAR_VISIBLE: &str = "sidebar_visible";
 /// (keyed as `agent_args:<agent_id>`).
 pub const SETTING_AGENT_ARGS_PREFIX: &str = "agent_args:";
 
+/// Persisted TCP port for the mobile remote bridge (default `"9876"`).
+pub const SETTING_REMOTE_PORT: &str = "remote_port";
+
+/// Whether the mobile remote bridge starts automatically on launch (`"1"` enables).
+pub const SETTING_REMOTE_AUTO_START: &str = "remote_auto_start";
+
+/// Whether the desktop prevents idle system sleep while the remote bridge is active (`"0"` disables).
+pub const SETTING_REMOTE_PREVENT_SLEEP: &str = "remote_prevent_sleep";
+
+/// Public HTTPS/WSS URL exposed via Cloudflare Tunnel or a custom reverse proxy.
+pub const SETTING_REMOTE_PUBLIC_URL: &str = "remote_public_url";
+
+/// Cloudflare Tunnel mode: `"off"`, `"named"`, or `"quick"`.
+pub const SETTING_REMOTE_TUNNEL_MODE: &str = "remote_tunnel_mode";
+
 /// Build the setting key storing extra CLI arguments for `agent_id`.
 pub fn agent_args_key(agent_id: &str) -> String {
     format!("{SETTING_AGENT_ARGS_PREFIX}{agent_id}")

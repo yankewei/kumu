@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 mod serve;
-pub use serve::ArtifactServer;
+pub use serve::{ArtifactServer, canonicalize_entry, serve_prefixed_http};
 
 /// Directory below `~/.kumu` holding one directory per agent.
 pub const STORE_DIR: &str = "artifacts";

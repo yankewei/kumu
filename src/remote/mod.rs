@@ -1,12 +1,15 @@
 mod artifacts;
 mod git;
+pub mod keychain;
+pub mod sleep;
+pub mod tunnel;
 
 use std::collections::HashMap;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
@@ -25,6 +28,10 @@ use crate::control::{AttachedPane, Command, ControlError};
 
 /// Same ceiling as the Unix control socket.
 const MAX_CONNECTIONS: usize = 32;
+/// Handshake / initial HTTP head timeout so slowloris connections cannot occupy slots.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Maximum bytes peeked to classify HTTP vs WebSocket on the shared port.
+const PEEK_HEAD_LIMIT: usize = 8 * 1024;
 /// Allows large Markdown artifacts and unified diffs (capped at 1.2 MB raw)
 /// plus JSON escaping and envelope overhead.
 const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -43,14 +50,60 @@ const OUTGOING_QUEUE_CAPACITY: usize = 256;
 /// How long an attach / input control command waits for the UI thread.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Live handle for a running remote WebSocket bridge. Dropping or calling
+struct AuthState {
+    lan_token: String,
+    public_token: String,
+    generation: u64,
+}
+
+#[derive(Clone)]
+struct SharedAuth(Arc<RwLock<AuthState>>);
+
+impl SharedAuth {
+    fn new(lan_token: String, public_token: String) -> Self {
+        Self(Arc::new(RwLock::new(AuthState {
+            lan_token,
+            public_token,
+            generation: 1,
+        })))
+    }
+
+    fn lan_token(&self) -> String {
+        self.0
+            .read()
+            .map(|g| g.lan_token.clone())
+            .unwrap_or_default()
+    }
+
+    fn public_token(&self) -> String {
+        self.0
+            .read()
+            .map(|g| g.public_token.clone())
+            .unwrap_or_default()
+    }
+
+    fn generation(&self) -> u64 {
+        self.0.read().map(|g| g.generation).unwrap_or(0)
+    }
+
+    fn rotate(&self, lan_token: String, public_token: String) {
+        if let Ok(mut guard) = self.0.write() {
+            guard.lan_token = lan_token;
+            guard.public_token = public_token;
+            guard.generation = guard.generation.wrapping_add(1);
+        }
+    }
+}
+
+/// Live handle for a running remote WebSocket + HTTP bridge. Dropping or calling
 /// [`RemoteHandle::stop`] closes the listener and drops active client sessions.
 pub struct RemoteHandle {
     port: u16,
-    token: String,
+    auth: SharedAuth,
     bind_all: bool,
     stop: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
+    sleep_assertion: Option<sleep::SleepAssertion>,
 }
 
 impl RemoteHandle {
@@ -58,8 +111,28 @@ impl RemoteHandle {
         self.port
     }
 
-    pub fn token(&self) -> &str {
-        &self.token
+    pub fn lan_token(&self) -> String {
+        self.auth.lan_token()
+    }
+
+    pub fn public_token(&self) -> String {
+        self.auth.public_token()
+    }
+
+    pub fn rotate_tokens(&self, lan_token: String, public_token: String) {
+        self.auth.rotate(lan_token, public_token);
+    }
+
+    pub fn set_prevent_sleep(&mut self, enable: bool) {
+        if enable {
+            if self.sleep_assertion.is_none() {
+                self.sleep_assertion = Some(sleep::SleepAssertion::acquire(
+                    "Kumu mobile remote bridge is active",
+                ));
+            }
+        } else {
+            self.sleep_assertion = None;
+        }
     }
 
     pub fn bind_all(&self) -> bool {
@@ -84,6 +157,7 @@ impl RemoteHandle {
 impl Drop for RemoteHandle {
     fn drop(&mut self) {
         self.stop();
+        self.sleep_assertion = None;
     }
 }
 
@@ -122,9 +196,51 @@ pub fn generate_token() -> String {
     out
 }
 
-/// Build the deep link encoded into the pairing QR code.
+/// Build the deep link encoded into the pairing QR code (LAN-only form).
 pub fn connect_url(host: &str, port: u16, token: &str) -> String {
     format!("kumu://connect?h={host}&p={port}&t={token}")
+}
+
+/// Build a pairing deep link that can carry both a LAN endpoint (`h`/`p`/`t`)
+/// and a public remote endpoint (`r`/`rt`), or either one alone.
+pub fn connect_url_with_remote(
+    lan_host: Option<&str>,
+    lan_port: Option<u16>,
+    lan_token: Option<&str>,
+    remote_url: Option<&str>,
+    remote_token: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if let (Some(h), Some(p), Some(t)) = (lan_host, lan_port, lan_token)
+        && !h.trim().is_empty()
+        && p > 0
+        && !t.is_empty()
+    {
+        parts.push(format!("h={}", percent_encode_query(h.trim())));
+        parts.push(format!("p={p}"));
+        parts.push(format!("t={}", percent_encode_query(t)));
+    }
+    if let (Some(r), Some(rt)) = (remote_url, remote_token)
+        && !r.trim().is_empty()
+        && !rt.is_empty()
+    {
+        parts.push(format!("r={}", percent_encode_query(r.trim())));
+        parts.push(format!("rt={}", percent_encode_query(rt)));
+    }
+    format!("kumu://connect?{}", parts.join("&"))
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 /// Render a high-contrast SVG QR code for the pairing deep link.
@@ -214,18 +330,33 @@ pub fn start(commands: UnboundedSender<Command>, port: u16, token: String) -> st
 }
 
 /// Bind the bridge on `0.0.0.0` (when `bind_all`) or `127.0.0.1` and return a
-/// stoppable [`RemoteHandle`].
+/// stoppable [`RemoteHandle`]. Uses the same token for LAN and public requests.
 pub fn start_with_bind(
     commands: UnboundedSender<Command>,
     bind_all: bool,
     port: u16,
     token: String,
 ) -> std::io::Result<RemoteHandle> {
+    start_with_tokens(commands, bind_all, port, token.clone(), token, false)
+}
+
+/// Bind the bridge with separate LAN and public tokens plus optional idle-sleep
+/// prevention.
+pub fn start_with_tokens(
+    commands: UnboundedSender<Command>,
+    bind_all: bool,
+    port: u16,
+    lan_token: String,
+    public_token: String,
+    prevent_sleep: bool,
+) -> std::io::Result<RemoteHandle> {
     start_with_store(
         commands,
         bind_all,
         port,
-        token,
+        lan_token,
+        public_token,
+        prevent_sleep,
         kumu_core::artifacts::store_root(),
     )
 }
@@ -234,13 +365,15 @@ fn start_with_store(
     commands: UnboundedSender<Command>,
     bind_all: bool,
     port: u16,
-    token: String,
+    lan_token: String,
+    public_token: String,
+    prevent_sleep: bool,
     store_root: PathBuf,
 ) -> std::io::Result<RemoteHandle> {
-    if token.is_empty() {
+    if lan_token.is_empty() || public_token.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "a non-empty remote token is required",
+            "non-empty remote tokens are required",
         ));
     }
     let bind_ip = if bind_all { "0.0.0.0" } else { "127.0.0.1" };
@@ -248,9 +381,15 @@ fn start_with_store(
     let port = listener.local_addr()?.port();
     let active = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
+    let auth = SharedAuth::new(lan_token, public_token);
+    let registry = Arc::new(Mutex::new(artifacts::ArtifactRegistry::default()));
+    let next_owner = Arc::new(AtomicU64::new(1));
+
     let thread_active = Arc::clone(&active);
     let thread_stop = Arc::clone(&stop);
-    let thread_token = token.clone();
+    let thread_auth = auth.clone();
+    let thread_registry = Arc::clone(&registry);
+    let thread_next_owner = Arc::clone(&next_owner);
     let store_root = Arc::new(store_root);
     std::thread::Builder::new()
         .name("kumu-remote".into())
@@ -267,23 +406,37 @@ fn start_with_store(
                 }
                 let guard = ConnectionGuard(Arc::clone(&thread_active));
                 let commands = commands.clone();
-                let token = thread_token.clone();
+                let client_auth = thread_auth.clone();
                 let client_stop = Arc::clone(&thread_stop);
                 let client_store = Arc::clone(&store_root);
+                let client_registry = Arc::clone(&thread_registry);
+                let owner_id = thread_next_owner.fetch_add(1, Ordering::Relaxed);
                 let _ = std::thread::Builder::new()
                     .name("kumu-remote-client".into())
                     .spawn(move || {
                         let _guard = guard;
-                        serve(stream, commands, token, client_stop, bind_all, client_store);
+                        handle_tcp_connection(
+                            stream,
+                            port,
+                            owner_id,
+                            commands,
+                            client_auth,
+                            client_stop,
+                            client_store,
+                            client_registry,
+                        );
                     });
             }
         })?;
+    let sleep_assertion = prevent_sleep
+        .then(|| sleep::SleepAssertion::acquire("Kumu mobile remote bridge is active"));
     Ok(RemoteHandle {
         port,
-        token,
+        auth,
         bind_all,
         stop,
         active,
+        sleep_assertion,
     })
 }
 
@@ -341,19 +494,169 @@ pub(super) fn resolve_project_path(
         .ok_or_else(|| ControlError::new("notFound", format!("project {project_id} not found")))
 }
 
+enum IncomingRoute {
+    WebSocket,
+    Health,
+    Artifact(String),
+    NotFound,
+}
+
+fn peek_http_head(stream: &TcpStream) -> Option<String> {
+    let mut buf = vec![0u8; PEEK_HEAD_LIMIT];
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    loop {
+        match stream.peek(&mut buf) {
+            Ok(0) => return None,
+            Ok(n) => {
+                let slice = &buf[..n];
+                if slice.windows(4).any(|w| w == b"\r\n\r\n") || n == PEEK_HEAD_LIMIT {
+                    return Some(String::from_utf8_lossy(slice).into_owned());
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn classify_http_head(head: &str) -> IncomingRoute {
+    let Some(first_line) = head.lines().next() else {
+        return IncomingRoute::NotFound;
+    };
+    let mut parts = first_line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        return IncomingRoute::NotFound;
+    };
+    let is_upgrade_ws = head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("upgrade")
+                && value.trim().eq_ignore_ascii_case("websocket")
+        })
+    });
+    if is_upgrade_ws {
+        return IncomingRoute::WebSocket;
+    }
+    let path = target.split(['?', '#']).next().unwrap_or(target);
+    if matches!(method, "GET" | "HEAD") && path == "/health" {
+        return IncomingRoute::Health;
+    }
+    if matches!(method, "GET" | "HEAD")
+        && let Some(rest) = path.strip_prefix("/artifacts/")
+    {
+        let handle_id = rest.split('/').next().unwrap_or("");
+        if !handle_id.is_empty() {
+            return IncomingRoute::Artifact(handle_id.to_owned());
+        }
+    }
+    IncomingRoute::NotFound
+}
+
+fn write_simple_http(stream: &mut TcpStream, status_line: &str, body: &[u8]) {
+    let header = if body.is_empty() {
+        format!("HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    } else {
+        format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+    };
+    let _ = stream.write_all(header.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_tcp_connection(
+    mut stream: TcpStream,
+    server_port: u16,
+    owner_id: u64,
+    commands: UnboundedSender<Command>,
+    auth: SharedAuth,
+    server_stop: Arc<AtomicBool>,
+    store_root: Arc<PathBuf>,
+    registry: Arc<Mutex<artifacts::ArtifactRegistry>>,
+) {
+    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+
+    let Some(head) = peek_http_head(&stream) else {
+        return;
+    };
+    match classify_http_head(&head) {
+        IncomingRoute::WebSocket => serve_websocket(
+            stream,
+            server_port,
+            owner_id,
+            commands,
+            auth,
+            server_stop,
+            store_root,
+            registry,
+        ),
+        IncomingRoute::Health => {
+            let mut drain = [0u8; 1024];
+            let _ = stream.read(&mut drain);
+            write_simple_http(&mut stream, "204 No Content", b"");
+        }
+        IncomingRoute::Artifact(handle_id) => {
+            let entry = registry.lock().ok().and_then(|guard| guard.get(&handle_id));
+            if let Some(entry) = entry {
+                let prefix = format!("/artifacts/{handle_id}");
+                kumu_core::artifacts::serve_prefixed_http(
+                    stream,
+                    &entry.root,
+                    &prefix,
+                    artifacts::ARTIFACT_COOKIE_NAME,
+                    &entry.cookie_token,
+                );
+            } else {
+                let mut drain = [0u8; 1024];
+                let _ = stream.read(&mut drain);
+                write_simple_http(&mut stream, "404 Not Found", b"not found");
+            }
+        }
+        IncomingRoute::NotFound => {
+            let mut drain = [0u8; 1024];
+            let _ = stream.read(&mut drain);
+            write_simple_http(&mut stream, "404 Not Found", b"not found");
+        }
+    }
+}
+
 // `tungstenite` fixes the handshake callback's error type to `ErrorResponse`,
 // which is large; boxing it is not possible without changing the API.
-#[allow(clippy::result_large_err)]
-fn serve(
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+fn serve_websocket(
     stream: TcpStream,
+    server_port: u16,
+    owner_id: u64,
     commands: UnboundedSender<Command>,
-    token: String,
+    auth: SharedAuth,
     server_stop: Arc<AtomicBool>,
-    bind_all: bool,
     store_root: Arc<PathBuf>,
+    registry: Arc<Mutex<artifacts::ArtifactRegistry>>,
 ) {
+    let session_generation = auth.generation();
+    let is_proxied_https = Arc::new(AtomicBool::new(false));
+    let handshake_auth = auth.clone();
+    let handshake_https = Arc::clone(&is_proxied_https);
     let callback = move |request: &Request, response: Response| {
-        if authorized(request, &token) {
+        let proxied = is_proxied_request(request);
+        if is_https_request(request) {
+            handshake_https.store(true, Ordering::Release);
+        }
+        if authorized(request, &handshake_auth, proxied) {
             Ok(response)
         } else {
             let mut response = ErrorResponse::new(Some("unauthorized".to_string()));
@@ -372,7 +675,9 @@ fn serve(
     let _ = socket.get_mut().set_write_timeout(Some(WRITE_TIMEOUT));
     let (out_tx, out_rx) = mpsc::sync_channel::<Message>(OUTGOING_QUEUE_CAPACITY);
     let client_abort = Arc::new(AtomicBool::new(false));
-    let open_servers = Arc::new(Mutex::new(artifacts::OpenArtifactServers::default()));
+    if let Ok(mut guard) = registry.lock() {
+        guard.register_owner(owner_id);
+    }
     let mut attached: HashMap<u64, AttachedSession> = HashMap::new();
     let mut last_activity = Instant::now();
 
@@ -385,7 +690,8 @@ fn serve(
         let worker_abort = Arc::clone(&client_abort);
         let worker_stop = Arc::clone(&server_stop);
         let worker_store = Arc::clone(&store_root);
-        let worker_servers = Arc::clone(&open_servers);
+        let worker_registry = Arc::clone(&registry);
+        let worker_https = is_proxied_https.load(Ordering::Acquire);
         let _ = std::thread::Builder::new()
             .name("kumu-remote-io".into())
             .spawn(move || {
@@ -396,8 +702,10 @@ fn serve(
                     let result = dispatch_async_io(
                         &worker_commands,
                         &worker_store,
-                        bind_all,
-                        &worker_servers,
+                        server_port,
+                        worker_https,
+                        owner_id,
+                        &worker_registry,
                         &job.method,
                         job.params,
                     );
@@ -410,7 +718,10 @@ fn serve(
     }
 
     loop {
-        if server_stop.load(Ordering::Acquire) || client_abort.load(Ordering::Acquire) {
+        if server_stop.load(Ordering::Acquire)
+            || client_abort.load(Ordering::Acquire)
+            || auth.generation() != session_generation
+        {
             let _ = socket.close(None);
             break;
         }
@@ -419,8 +730,8 @@ fn serve(
             flushed_any = true;
             if socket.send(msg).is_err() {
                 drop(job_tx);
-                if let Ok(mut guard) = open_servers.lock() {
-                    guard.clear();
+                if let Ok(mut guard) = registry.lock() {
+                    guard.close_owner(owner_id);
                 }
                 detach_all(&commands, &mut attached);
                 return;
@@ -466,25 +777,35 @@ fn serve(
         }
     }
     drop(job_tx);
-    if let Ok(mut guard) = open_servers.lock() {
-        guard.clear();
+    if let Ok(mut guard) = registry.lock() {
+        guard.close_owner(owner_id);
     }
     detach_all(&commands, &mut attached);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_async_io(
     commands: &UnboundedSender<Command>,
     store_root: &Path,
-    bind_all: bool,
-    open_servers: &Arc<Mutex<artifacts::OpenArtifactServers>>,
+    server_port: u16,
+    is_proxied_https: bool,
+    owner_id: u64,
+    registry: &Arc<Mutex<artifacts::ArtifactRegistry>>,
     method: &str,
     params: Value,
 ) -> Result<Value, ControlError> {
     match method {
         "artifact.list" => artifacts::handle_list(commands, store_root, params),
         "artifact.get" => artifacts::handle_get(store_root, params),
-        "artifact.open" => artifacts::handle_open(store_root, bind_all, open_servers, params),
-        "artifact.close" => artifacts::handle_close(open_servers, params),
+        "artifact.open" => artifacts::handle_open(
+            store_root,
+            server_port,
+            is_proxied_https,
+            owner_id,
+            registry,
+            params,
+        ),
+        "artifact.close" => artifacts::handle_close(owner_id, registry, params),
         "git.changes" => git::handle_changes(commands, params),
         "git.diff" => git::handle_diff(commands, params),
         "git.log" => git::handle_log(commands, params),
@@ -563,21 +884,53 @@ fn handle_binary(commands: &UnboundedSender<Command>, bytes: &[u8]) {
     }
 }
 
-fn authorized(request: &Request, token: &str) -> bool {
-    let expected = token.as_bytes();
-    let bearer = format!("Bearer {token}");
+fn is_proxied_request(request: &Request) -> bool {
+    let headers = request.headers();
+    headers.contains_key("cf-connecting-ip")
+        || headers.contains_key("cf-ray")
+        || headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-forwarded-proto")
+}
+
+fn is_https_request(request: &Request) -> bool {
+    let headers = request.headers();
+    headers.contains_key("cf-connecting-ip")
+        || headers.contains_key("cf-ray")
+        || headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+}
+
+fn authorized(request: &Request, auth: &SharedAuth, proxied: bool) -> bool {
+    let expected = if proxied {
+        auth.public_token()
+    } else {
+        auth.lan_token()
+    };
+    if expected.is_empty() {
+        return false;
+    }
+    let bearer = format!("Bearer {expected}");
     let header_ok = request
         .headers()
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| constant_time_eq(value.as_bytes(), bearer.as_bytes()));
-    let query_ok = request.uri().query().is_some_and(|query| {
+    if header_ok {
+        return true;
+    }
+    // Never accept query-string tokens on proxied/public traffic so tokens do
+    // not leak into reverse-proxy / CDN access logs.
+    if proxied {
+        return false;
+    }
+    request.uri().query().is_some_and(|query| {
         query.split('&').any(|pair| {
             pair.strip_prefix("token=")
-                .is_some_and(|value| constant_time_eq(value.as_bytes(), expected))
+                .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
         })
-    });
-    header_ok || query_ok
+    })
 }
 
 /// Compare without leaking the matching prefix length through timing.
@@ -1274,8 +1627,32 @@ mod tests {
             });
         });
 
-        let handle = start_with_store(tx, false, 0, "dev".into(), store.clone()).expect("start");
+        let handle = start_with_store(
+            tx,
+            false,
+            0,
+            "dev".into(),
+            "pub-dev".into(),
+            false,
+            store.clone(),
+        )
+        .expect("start");
         let url = format!("ws://127.0.0.1:{}/?token=dev", handle.port());
+
+        // /health returns 204 without leaking version/pid.
+        {
+            let mut health = TcpStream::connect(("127.0.0.1", handle.port())).expect("health");
+            write!(
+                health,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                handle.port()
+            )
+            .unwrap();
+            let mut reader = BufReader::new(health);
+            let mut status = String::new();
+            reader.read_line(&mut status).unwrap();
+            assert!(status.contains("204"), "health status: {status}");
+        }
 
         // artifact.list deduplicates session vs project artifacts.
         let listed = call(
@@ -1309,7 +1686,9 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         };
         let art_port = opened["result"]["port"].as_u64().unwrap() as u16;
+        assert_eq!(art_port, handle.port());
         let entry_path = opened["result"]["entryPath"].as_str().unwrap();
+        let path_prefix = opened["result"]["pathPrefix"].as_str().unwrap();
         let cookie_name = opened["result"]["cookieName"].as_str().unwrap();
         let cookie_token = opened["result"]["cookieToken"].as_str().unwrap();
         let handle_id = opened["result"]["handleId"].as_str().unwrap();
@@ -1317,7 +1696,7 @@ mod tests {
         let mut http = TcpStream::connect(("127.0.0.1", art_port)).expect("connect artifact");
         write!(
             http,
-            "GET /{entry_path} HTTP/1.1\r\nHost: 127.0.0.1:{art_port}\r\nCookie: {cookie_name}={cookie_token}\r\n\r\n"
+            "GET {path_prefix}/{entry_path} HTTP/1.1\r\nHost: 127.0.0.1:{art_port}\r\nCookie: {cookie_name}={cookie_token}\r\n\r\n"
         )
         .unwrap();
         let mut reader = BufReader::new(http);
@@ -1381,5 +1760,83 @@ mod tests {
 
         handle.stop();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn isolates_public_and_lan_tokens_and_rotates_in_place() {
+        use tungstenite::client::IntoClientRequest;
+        use tungstenite::http::header::AUTHORIZATION;
+
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        std::thread::spawn(move || {
+            futures::executor::block_on(async move { while rx.next().await.is_some() {} });
+        });
+
+        let handle = start_with_tokens(
+            tx,
+            false,
+            0,
+            "lan-secret".into(),
+            "pub-secret".into(),
+            false,
+        )
+        .expect("start");
+        let base_url = format!("ws://127.0.0.1:{}/", handle.port());
+
+        // Proxied request with LAN token is rejected.
+        let mut req_lan_on_pub = base_url.clone().into_client_request().unwrap();
+        req_lan_on_pub
+            .headers_mut()
+            .insert(AUTHORIZATION, "Bearer lan-secret".parse().unwrap());
+        req_lan_on_pub
+            .headers_mut()
+            .insert("cf-connecting-ip", "203.0.113.10".parse().unwrap());
+        assert!(connect(req_lan_on_pub).is_err());
+
+        // Proxied request with query token is rejected even with the public token.
+        let mut req_query_on_pub = format!("{base_url}?token=pub-secret")
+            .into_client_request()
+            .unwrap();
+        req_query_on_pub
+            .headers_mut()
+            .insert("cf-connecting-ip", "203.0.113.10".parse().unwrap());
+        assert!(connect(req_query_on_pub).is_err());
+
+        // Proxied request with public Bearer token succeeds.
+        let mut req_pub = base_url.clone().into_client_request().unwrap();
+        req_pub
+            .headers_mut()
+            .insert(AUTHORIZATION, "Bearer pub-secret".parse().unwrap());
+        req_pub
+            .headers_mut()
+            .insert("cf-connecting-ip", "203.0.113.10".parse().unwrap());
+        let (mut socket, _) = connect(req_pub).expect("public bearer auth");
+
+        // In-place token rotation disconnects existing session and accepts the new token on the same port.
+        handle.rotate_tokens("lan-new".into(), "pub-new".into());
+        let _ = socket.read();
+
+        let mut req_new = base_url.into_client_request().unwrap();
+        req_new
+            .headers_mut()
+            .insert(AUTHORIZATION, "Bearer pub-new".parse().unwrap());
+        req_new
+            .headers_mut()
+            .insert("cf-connecting-ip", "203.0.113.10".parse().unwrap());
+        assert!(connect(req_new).is_ok());
+
+        let combined = connect_url_with_remote(
+            Some("192.168.1.10"),
+            Some(9876),
+            Some("lan-new"),
+            Some("https://kumu.example.com"),
+            Some("pub-new"),
+        );
+        assert_eq!(
+            combined,
+            "kumu://connect?h=192.168.1.10&p=9876&t=lan-new&r=https%3A%2F%2Fkumu.example.com&rt=pub-new"
+        );
+
+        handle.stop();
     }
 }

@@ -55,7 +55,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSImage",
     "NSRunningApplication",
 ] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSError", "NSFileManager", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSError", "NSFileManager", "NSProcessInfo", "NSString", "NSURL"] }
 libc = "0.2"
 
 # Dependencies are optimized even in dev builds: unoptimized GPUI layout, text
