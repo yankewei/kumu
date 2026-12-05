@@ -21,7 +21,8 @@ targets:
       - package: SwiftTerm
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: one.kumu.mobile
+        DEVELOPMENT_TEAM: 3BUD4GCZCQ
+        PRODUCT_BUNDLE_IDENTIFIER: com.yankewei.kumu-mobile
         PRODUCT_NAME: KumuMobile
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
