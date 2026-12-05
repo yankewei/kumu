@@ -433,6 +433,7 @@ impl KumuApp {
             agents: agent_rows,
             agents_collapsed: self.agents_collapsed,
             update_notice,
+            remote_active: self.remote_handle.is_some(),
         }
     }
 
@@ -482,6 +483,9 @@ impl KumuApp {
             }
             SidebarAction::OpenSettings(show_updates) => {
                 self.open_settings(show_updates, cx);
+            }
+            SidebarAction::OpenMobileConnect => {
+                self.open_mobile_connect_dialog(window, cx);
             }
         }
     }

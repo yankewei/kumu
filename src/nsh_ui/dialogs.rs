@@ -23,6 +23,15 @@ pub struct WorktreeChoice {
     pub open_project_id: Option<i64>,
 }
 
+/// One selectable host endpoint shown in the Mobile Connect QR dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MobileConnectEndpoint {
+    pub label: String,
+    pub host: String,
+    pub url: String,
+    pub qr_svg: String,
+}
+
 /// Specification of a modal dialog rendered in Pure Rust NSH.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DialogSpec {
@@ -53,6 +62,11 @@ pub enum DialogSpec {
         description: String,
         items: Vec<WorktreeChoice>,
     },
+    MobileConnect {
+        port: u16,
+        active_connections: usize,
+        endpoints: Vec<MobileConnectEndpoint>,
+    },
 }
 
 /// Outcome returned when the user submits, picks an item, or dismisses the dialog.
@@ -61,6 +75,9 @@ pub enum DialogOutcome {
     SubmittedText(String),
     Confirmed,
     PickedWorktree(WorktreeChoice),
+    CopyRemoteUrl(String),
+    RotateRemoteToken,
+    StopRemote,
     Dismissed,
 }
 
@@ -74,7 +91,7 @@ static MOUNTS: MountRegistry<DialogMount> = MountRegistry::new();
 mod view {
     use futures::channel::mpsc::UnboundedSender;
     use nsh_base::{dialog, theme as active_theme};
-    use nsh_core::element::{AccessibilityRole, scroll};
+    use nsh_core::element::{AccessibilityRole, ImageSrc, scroll, svg};
     use nsh_core::prelude::*;
 
     use super::{DialogOutcome, DialogSpec, MOUNTS};
@@ -112,6 +129,7 @@ mod view {
             DialogSpec::TextInput { title, .. } | DialogSpec::WorktreePicker { title, .. } => {
                 (AccessibilityRole::Dialog, title.clone())
             }
+            DialogSpec::MobileConnect { .. } => (AccessibilityRole::Dialog, "手机连接".to_owned()),
             DialogSpec::Confirm { title, .. } | DialogSpec::Message { title, .. } => {
                 (AccessibilityRole::AlertDialog, title.clone())
             }
@@ -328,6 +346,140 @@ mod view {
                             kumu_button("关闭", ButtonVariant::Outline)
                                 .on_press(move || send(&tx_close, DialogOutcome::Dismissed)),
                         ),
+                    )
+                    .into_element()
+            }
+            DialogSpec::MobileConnect {
+                port,
+                active_connections,
+                endpoints,
+            } => {
+                let selected = signal(0usize);
+                let tx_stop = tx.clone();
+                let tx_rotate = tx.clone();
+                let tx_copy = tx.clone();
+                let tx_done = tx.clone();
+                let endpoints_for_tabs = endpoints.clone();
+                let endpoints_for_qr = endpoints.clone();
+                let endpoints_for_copy = endpoints.clone();
+
+                let status_line = if active_connections > 0 {
+                    format!("运行中 · 端口 {port} · {active_connections} 台设备已连接")
+                } else {
+                    format!("运行中 · 端口 {port} · 等待手机扫码连接")
+                };
+
+                let tabs_row = dynamic(move || {
+                    let active_idx = selected.get();
+                    let mut row = view().flex_row().flex_wrap().gap_1p5();
+                    for (idx, ep) in endpoints_for_tabs.iter().enumerate() {
+                        let is_active = idx == active_idx;
+                        let variant = if is_active {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Outline
+                        };
+                        let label = format!("{} ({})", ep.label, ep.host);
+                        row = row
+                            .child(kumu_button(label, variant).on_press(move || selected.set(idx)));
+                    }
+                    row.into_element()
+                });
+
+                let qr_block = dynamic(move || {
+                    let idx = selected.get();
+                    let Some(ep) = endpoints_for_qr
+                        .get(idx)
+                        .or_else(|| endpoints_for_qr.first())
+                    else {
+                        return meta_text("未检测到可用网络地址").into_element();
+                    };
+                    view()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .child(
+                            view()
+                                .p_2()
+                                .rounded(px(10.0))
+                                .border_1()
+                                .border_color(move || active_theme().border)
+                                .child(
+                                    svg(ImageSrc::svg_markup(ep.qr_svg.as_str()))
+                                        .w(px(196.0))
+                                        .h(px(196.0)),
+                                ),
+                        )
+                        .child(
+                            text(format!("{}:{}", ep.host, port))
+                                .text_size(px(12.0))
+                                .text_color(move || active_theme().muted_foreground)
+                                .font_family(move || {
+                                    active_theme().font_mono.clone().unwrap_or_else(|| {
+                                        SharedString::from(crate::theme::SYSTEM_FONT_FAMILY)
+                                    })
+                                }),
+                        )
+                        .into_element()
+                });
+
+                view()
+                    .flex_col()
+                    .w(px(420.0))
+                    .p_5()
+                    .gap_3()
+                    .rounded(px(10.0))
+                    .bg(move || active_theme().popover)
+                    .border_1()
+                    .border_color(move || active_theme().border)
+                    .child(section_title("手机连接"))
+                    .child(meta_text(status_line))
+                    .child(tabs_row)
+                    .child(qr_block)
+                    .child(meta_text(
+                        "用 iPhone 相机或 Kumu Mobile 扫一扫即可直连，无需中转服务器。",
+                    ))
+                    .child(
+                        view()
+                            .mt_1()
+                            .flex_row()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                kumu_button("停止服务", ButtonVariant::Danger)
+                                    .on_press(move || send(&tx_stop, DialogOutcome::StopRemote)),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(kumu_button("刷新", ButtonVariant::Outline).on_press(
+                                        move || send(&tx_rotate, DialogOutcome::RotateRemoteToken),
+                                    ))
+                                    .child(
+                                        kumu_button("复制链接", ButtonVariant::Outline).on_press(
+                                            move || {
+                                                let idx = selected.get_untracked();
+                                                if let Some(ep) = endpoints_for_copy
+                                                    .get(idx)
+                                                    .or_else(|| endpoints_for_copy.first())
+                                                {
+                                                    send(
+                                                        &tx_copy,
+                                                        DialogOutcome::CopyRemoteUrl(
+                                                            ep.url.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                            },
+                                        ),
+                                    )
+                                    .child(kumu_button("完成", ButtonVariant::Primary).on_press(
+                                        move || send(&tx_done, DialogOutcome::Dismissed),
+                                    )),
+                            ),
                     )
                     .into_element()
             }

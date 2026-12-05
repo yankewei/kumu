@@ -177,6 +177,11 @@ pub struct KumuApp {
     /// The local control socket a program inside a pane reads its neighbours
     /// through. Lives exactly as long as this window.
     control: Option<crate::control::ControlHandle>,
+    /// Sender for control commands shared by the Unix socket and remote WS bridge.
+    control_tx: Option<futures::channel::mpsc::UnboundedSender<crate::control::Command>>,
+    /// Active mobile remote WebSocket bridge started via the QR pairing dialog
+    /// or `KUMU_REMOTE_PORT`/`KUMU_REMOTE_TOKEN`.
+    remote_handle: Option<crate::remote::RemoteHandle>,
 }
 
 impl KumuApp {
@@ -666,6 +671,8 @@ impl KumuApp {
             _onboarding_req_sub: onboarding_req_sub,
             _notification_settings_sub: notification_settings_sub,
             control: None,
+            control_tx: None,
+            remote_handle: None,
         };
         if !app.restore_workspace(saved_workspace.as_deref(), cx) {
             app.start_default(cx);

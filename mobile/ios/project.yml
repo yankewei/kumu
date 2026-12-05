@@ -1,0 +1,56 @@
+name: KumuMobile
+options:
+  bundleIdPrefix: one.kumu
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+packages:
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm.git
+    from: 1.2.0
+
+targets:
+  KumuMobile:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    dependencies:
+      - package: SwiftTerm
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: one.kumu.mobile
+        PRODUCT_NAME: KumuMobile
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_CFBundleDisplayName: Kumu
+    info:
+      path: Info.plist
+      properties:
+        NSCameraUsageDescription: "Scan the QR code shown in Kumu Desktop to connect."
+        NSLocalNetworkUsageDescription: "Connect directly to Kumu Desktop over your local Wi-Fi or Tailscale network."
+        CFBundleURLTypes:
+          - CFBundleURLName: one.kumu.mobile
+            CFBundleURLSchemes:
+              - kumu
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+
+  KumuMobileTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/KumuMobileTests
+    dependencies:
+      - target: KumuMobile
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: YES

@@ -5,7 +5,9 @@ use gpui::{AnyView, App, AppContext, Context, PathPromptOptions, Window, WindowB
 use super::KumuApp;
 use crate::app::layout::PaneId;
 use crate::git::WorktreeEntry;
-use crate::nsh_ui::dialogs::{ActiveDialog, DialogOutcome, DialogSpec, WorktreeChoice};
+use crate::nsh_ui::dialogs::{
+    ActiveDialog, DialogOutcome, DialogSpec, MobileConnectEndpoint, WorktreeChoice,
+};
 use crate::theme::KumuTheme;
 use crate::ui::SettingsWindow;
 
@@ -31,6 +33,100 @@ impl KumuApp {
             },
         ));
         cx.notify();
+    }
+
+    /// Start (if needed) the remote WebSocket bridge and show the QR pairing
+    /// dialog so iOS KumuMobile can scan or paste a deep link to connect.
+    pub(super) fn open_mobile_connect_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_handle.is_none()
+            && let Err(message) = self.start_remote_bridge()
+        {
+            self.toast_overlay
+                .push(crate::nsh_ui::toast::ToastItem::error(
+                    "remote-start",
+                    format!("无法启动手机连接服务：{message}"),
+                ));
+            cx.notify();
+            return;
+        }
+        let Some(handle) = self.remote_handle.as_ref() else {
+            return;
+        };
+        let port = handle.port();
+        let token = handle.token().to_owned();
+        let bind_all = handle.bind_all();
+        let active_connections = handle.active_connections();
+        let addresses = crate::remote::detect_addresses();
+        let endpoints: Vec<MobileConnectEndpoint> = addresses
+            .into_iter()
+            .filter(|addr| bind_all || addr.is_loopback)
+            .filter_map(|addr| {
+                let url = crate::remote::connect_url(&addr.host, port, &token);
+                let qr_svg = crate::remote::qr_svg(&url)?;
+                Some(MobileConnectEndpoint {
+                    label: addr.label,
+                    host: addr.host,
+                    url,
+                    qr_svg,
+                })
+            })
+            .collect();
+
+        self.open_nsh_dialog(
+            DialogSpec::MobileConnect {
+                port,
+                active_connections,
+                endpoints,
+            },
+            window,
+            cx,
+            move |app, outcome, window, cx| match outcome {
+                DialogOutcome::CopyRemoteUrl(url) => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+                    app.toast_overlay
+                        .push(crate::nsh_ui::toast::ToastItem::info(
+                            "remote-copy",
+                            None,
+                            "已复制手机连接链接",
+                        ));
+                    cx.notify();
+                }
+                DialogOutcome::RotateRemoteToken => {
+                    app.remote_handle = None;
+                    app.open_mobile_connect_dialog(window, cx);
+                }
+                DialogOutcome::StopRemote => {
+                    if let Some(handle) = app.remote_handle.take() {
+                        handle.stop();
+                    }
+                    app.toast_overlay
+                        .push(crate::nsh_ui::toast::ToastItem::info(
+                            "remote-stop",
+                            None,
+                            "已停止手机远程连接",
+                        ));
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+    }
+
+    fn start_remote_bridge(&mut self) -> Result<(), String> {
+        let Some(tx) = self.control_tx.clone() else {
+            return Err("控制通道未就绪".into());
+        };
+        let token = crate::remote::generate_token();
+        // Prefer port 9876 for familiarity, fall back to an ephemeral port if busy.
+        let handle = crate::remote::start_with_bind(tx.clone(), true, 9876, token.clone())
+            .or_else(|_| crate::remote::start_with_bind(tx, true, 0, token))
+            .map_err(|error| error.to_string())?;
+        self.remote_handle = Some(handle);
+        Ok(())
     }
 
     /// Add a project from a native folder picker; the picked folder's own

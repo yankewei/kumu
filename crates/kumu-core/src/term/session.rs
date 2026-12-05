@@ -85,11 +85,26 @@ pub struct ScrollOutcome {
     pub wait_redraw: bool,
 }
 
+/// Bounded capacity of each remote PTY byte-stream subscriber queue.
+/// A slow remote client is dropped rather than applying backpressure to the
+/// local desktop terminal.
+const PTY_SUBSCRIBER_QUEUE: usize = 256;
+
+/// Live attachment to a pane's raw PTY byte stream, seeded with an ANSI
+/// redraw snapshot of the current screen.
+pub struct PtySubscription {
+    pub cols: u16,
+    pub rows: u16,
+    pub initial_ansi: Vec<u8>,
+    pub rx: mpsc::Receiver<Vec<u8>>,
+}
+
 struct Live {
     screen: Mutex<Snapshot>,
     notifications: Mutex<VecDeque<TermNotification>>,
     program_statuses: Mutex<VecDeque<TermProgramStatus>>,
     clipboard: Mutex<Option<String>>,
+    pty_subscribers: Mutex<Vec<SyncSender<Vec<u8>>>>,
     queued: AtomicBool,
     /// Monotonic counter bumped on every published snapshot, used by control
     /// requests to observe TUI redraws even on hidden/parked panes.
@@ -114,6 +129,20 @@ impl Live {
     fn wake_for_effect(&self) {
         self.queued.store(true, Ordering::SeqCst);
         let _ = self.wake.unbounded_send(());
+    }
+
+    fn broadcast_pty(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut subs = self
+            .pty_subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if subs.is_empty() {
+            return;
+        }
+        subs.retain(|tx| tx.try_send(bytes.to_vec()).is_ok());
     }
 }
 
@@ -321,6 +350,9 @@ enum Msg {
         history: usize,
         reply: Sender<Option<String>>,
     },
+    SubscribePty {
+        reply: Sender<PtySubscription>,
+    },
     /// Scroll the viewport (primary screen) or send arrows / mouse wheel.
     Scroll {
         lines: isize,
@@ -407,6 +439,7 @@ impl Term {
             notifications: Mutex::new(VecDeque::new()),
             program_statuses: Mutex::new(VecDeque::new()),
             clipboard: Mutex::new(None),
+            pty_subscribers: Mutex::new(Vec::new()),
             queued: AtomicBool::new(false),
             frame_rev: AtomicU64::new(0),
             pid: AtomicU64::new(0),
@@ -457,6 +490,36 @@ impl Term {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Subscribe to raw PTY output bytes for remote terminal rendering.
+    /// Executed atomically on the terminal thread (snapshot then register) so
+    /// no PTY chunk is ever duplicated in both `initial_ansi` and `rx` or lost
+    /// between them.
+    pub fn subscribe_pty(&self) -> PtySubscription {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.inbox
+            .send_control(Msg::SubscribePty { reply: reply_tx });
+        if let Ok(sub) = reply_rx.recv_timeout(CONTENT_TIMEOUT) {
+            return sub;
+        }
+        // Fallback when the terminal thread has already exited: return the
+        // last published screen with a closed stream.
+        let snapshot = self.snapshot();
+        let cols = snapshot
+            .cells
+            .first()
+            .map(|row| row.len() as u16)
+            .unwrap_or(80);
+        let rows = snapshot.rows;
+        let initial_ansi = snapshot.to_ansi();
+        let (_, rx) = mpsc::sync_channel(1);
+        PtySubscription {
+            cols,
+            rows,
+            initial_ansi,
+            rx,
+        }
     }
 
     /// The per-pane token that authenticates `kumu-session:` reports from this
@@ -978,6 +1041,7 @@ impl Running {
                 NextWork::PtyBatch(chunks) => {
                     let started = Instant::now();
                     for chunk in chunks {
+                        self.live.broadcast_pty(&chunk);
                         self.vt.write(&chunk);
                         self.flush_replies();
                         if started.elapsed() >= MAX_BATCH_TIME {
@@ -1110,6 +1174,28 @@ impl Running {
                 }
                 NextWork::Control(Msg::Content { history, reply }) => {
                     let _ = reply.send(Some(self.vt.content_text(history)));
+                }
+                NextWork::Control(Msg::SubscribePty { reply }) => {
+                    let snapshot = self.vt.snapshot(&self.command, &self.cwd, self.exited);
+                    let cols = snapshot
+                        .cells
+                        .first()
+                        .map(|row| row.len() as u16)
+                        .unwrap_or(80);
+                    let rows = snapshot.rows;
+                    let initial_ansi = snapshot.to_ansi();
+                    let (tx, rx) = mpsc::sync_channel(PTY_SUBSCRIBER_QUEUE);
+                    self.live
+                        .pty_subscribers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(tx);
+                    let _ = reply.send(PtySubscription {
+                        cols,
+                        rows,
+                        initial_ansi,
+                        rx,
+                    });
                 }
                 NextWork::Control(Msg::Scroll {
                     lines,

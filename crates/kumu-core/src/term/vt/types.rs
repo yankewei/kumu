@@ -201,6 +201,106 @@ impl Snapshot {
         self.command.clone()
     }
 
+    /// Encode the visible screen as an ANSI/VT redraw sequence so a remote
+    /// terminal emulator can render the current state on attach before live
+    /// PTY bytes start streaming.
+    pub fn to_ansi(&self) -> Vec<u8> {
+        use std::fmt::Write as _;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Style {
+            fg: Rgb,
+            bg: Option<Rgb>,
+            bold: bool,
+            italic: bool,
+            faint: bool,
+            underline: bool,
+            strike: bool,
+        }
+
+        let mut out = String::with_capacity(self.cells.len() * 64);
+        // Hide cursor, reset SGR, clear screen, move to home.
+        out.push_str("\x1b[?25l\x1b[0m\x1b[2J\x1b[H");
+
+        for (row_idx, row) in self.cells.iter().enumerate() {
+            if row_idx > 0 {
+                out.push_str("\x1b[0m\r\n");
+            }
+            // Trim trailing blank cells that carry no background fill so narrow
+            // viewports don't wrap trailing whitespace unnecessarily.
+            let last_meaningful = row
+                .iter()
+                .rposition(|cell| !cell.text.is_empty() || cell.bg.is_some());
+            let Some(end_idx) = last_meaningful else {
+                continue;
+            };
+
+            let mut current: Option<Style> = None;
+            let mut skip_wide_tail = false;
+
+            for cell in &row[..=end_idx] {
+                if skip_wide_tail {
+                    skip_wide_tail = false;
+                    if cell.text.is_empty() {
+                        continue;
+                    }
+                }
+                let style = Style {
+                    fg: cell.fg,
+                    bg: cell.bg,
+                    bold: cell.bold,
+                    italic: cell.italic,
+                    faint: cell.faint,
+                    underline: cell.underline,
+                    strike: cell.strike,
+                };
+                if current != Some(style) {
+                    out.push_str("\x1b[0");
+                    if style.bold {
+                        out.push_str(";1");
+                    }
+                    if style.faint {
+                        out.push_str(";2");
+                    }
+                    if style.italic {
+                        out.push_str(";3");
+                    }
+                    if style.underline {
+                        out.push_str(";4");
+                    }
+                    if style.strike {
+                        out.push_str(";9");
+                    }
+                    if style.fg != self.fg {
+                        let _ = write!(out, ";38;2;{};{};{}", style.fg.0, style.fg.1, style.fg.2);
+                    }
+                    if let Some(bg) = style.bg {
+                        let _ = write!(out, ";48;2;{};{};{}", bg.0, bg.1, bg.2);
+                    }
+                    out.push('m');
+                    current = Some(style);
+                }
+
+                if cell.text.is_empty() {
+                    out.push(' ');
+                } else {
+                    out.push_str(&cell.text);
+                }
+                if cell.wide {
+                    skip_wide_tail = true;
+                }
+            }
+        }
+
+        out.push_str("\x1b[0m");
+        if let Some(cursor) = self.cursor {
+            let _ = write!(out, "\x1b[{};{}H\x1b[?25h", cursor.y + 1, cursor.x + 1);
+        } else if let Some((x, y)) = self.cursor_cell {
+            let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+        }
+        out.into_bytes()
+    }
+
     pub fn blank(command: &str, cwd: &str) -> Self {
         let colors = TermColors::default();
         Self::blank_with(command, cwd, colors.fg, colors.bg)
@@ -317,4 +417,38 @@ pub struct TermProgramStatus {
     pub title: String,
     pub progress: Option<u8>,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_to_ansi_encodes_colors_wide_chars_and_cursor() {
+        let mut snap = Snapshot::blank("claude", "/tmp");
+        let green = Rgb(0x6a, 0xc4, 0x6a);
+        let highlight = Rgb(0x3a, 0x5f, 0x8a);
+        let mut c1 = blank_cell(green);
+        c1.text = "Y".into();
+        c1.bold = true;
+        c1.bg = Some(highlight);
+        let mut wide = blank_cell(snap.fg);
+        wide.text = "中".into();
+        wide.wide = true;
+        let tail = blank_cell(snap.fg);
+        let trailing = blank_cell(snap.fg);
+        snap.cells = vec![Arc::new(vec![c1, wide, tail, trailing])];
+        snap.cursor = Some(Cursor {
+            x: 3,
+            y: 0,
+            shape: CursorShape::Block,
+            color: snap.fg,
+        });
+
+        let ansi = String::from_utf8(snap.to_ansi()).expect("utf8");
+        assert!(ansi.starts_with("\x1b[?25l\x1b[0m\x1b[2J\x1b[H"));
+        assert!(ansi.contains("\x1b[0;1;38;2;106;196;106;48;2;58;95;138mY"));
+        assert!(ansi.contains("中"));
+        assert!(ansi.ends_with("\x1b[0m\x1b[1;4H\x1b[?25h"));
+    }
 }

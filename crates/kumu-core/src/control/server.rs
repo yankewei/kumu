@@ -417,12 +417,14 @@ pub fn ask(commands: &UnboundedSender<Command>, request: Request) -> Result<Valu
             from,
             text,
             enter,
+            allow_shell: false,
             reply,
         }),
         Request::Key { pane, from, key } => exchange(commands, |reply| Command::Key {
             target: pane,
             from,
             key,
+            allow_shell: false,
             reply,
         }),
         Request::Close {

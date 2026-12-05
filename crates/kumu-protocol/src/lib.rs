@@ -19,6 +19,32 @@ use serde::{Deserialize, Serialize};
 /// Bumped whenever a client-visible shape changes incompatibly.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Binary frame header: `[kind: u8][pane_id: u64 big-endian][payload...]`.
+pub const BINARY_HEADER_LEN: usize = 9;
+/// Server → Client: ANSI redraw snapshot sent immediately on `pane.attach`.
+pub const FRAME_SNAPSHOT: u8 = 0x01;
+/// Server → Client: live raw PTY output bytes.
+pub const FRAME_OUTPUT: u8 = 0x02;
+/// Client → Server: raw keyboard / VT input bytes for an agent pane.
+pub const FRAME_INPUT: u8 = 0x03;
+
+pub fn encode_binary_frame(kind: u8, pane_id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(BINARY_HEADER_LEN + payload.len());
+    buf.push(kind);
+    buf.extend_from_slice(&pane_id.to_be_bytes());
+    buf.extend_from_slice(payload);
+    buf
+}
+
+pub fn decode_binary_frame(bytes: &[u8]) -> Option<(u8, u64, &[u8])> {
+    if bytes.len() < BINARY_HEADER_LEN {
+        return None;
+    }
+    let kind = bytes[0];
+    let pane_id = u64::from_be_bytes(bytes[1..BINARY_HEADER_LEN].try_into().ok()?);
+    Some((kind, pane_id, &bytes[BINARY_HEADER_LEN..]))
+}
+
 /// One JSON-RPC request. `id` is absent for notifications.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RpcRequest {
@@ -265,5 +291,16 @@ mod tests {
             })
         ));
         assert!(request_from_rpc("nope", json!({})).is_err());
+    }
+
+    #[test]
+    fn binary_frame_round_trip() {
+        let encoded = encode_binary_frame(FRAME_OUTPUT, 42, b"\x1b[32mhi\x1b[0m");
+        assert_eq!(encoded.len(), BINARY_HEADER_LEN + 11);
+        let (kind, pane_id, payload) = decode_binary_frame(&encoded).expect("decode");
+        assert_eq!(kind, FRAME_OUTPUT);
+        assert_eq!(pane_id, 42);
+        assert_eq!(payload, b"\x1b[32mhi\x1b[0m");
+        assert!(decode_binary_frame(&encoded[..8]).is_none());
     }
 }

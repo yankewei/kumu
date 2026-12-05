@@ -589,8 +589,9 @@ impl WorkspaceCore {
     ///
     /// A shell pane must never take programme input: text there would run as a
     /// command. `pane send` and `pane key` share this guard, so a key cannot be
-    /// used to type a command one character at a time.
-    pub fn agent_terminal(&self, pane: u64) -> Result<Term, crate::control::ControlError> {
+    /// Live terminal for `pane` (agent or shell), used by authenticated remote
+    /// user control where the user intentionally interacts with shell panes.
+    pub fn live_terminal(&self, pane: u64) -> Result<Term, crate::control::ControlError> {
         use crate::control::ControlError;
 
         let Some(live) = self.live_for_pane(pane) else {
@@ -599,12 +600,6 @@ impl WorkspaceCore {
                 format!("pane {pane} is not running"),
             ));
         };
-        if live.launch.is_shell() {
-            return Err(ControlError::new(
-                "notAgent",
-                format!("pane {pane} is not an agent pane"),
-            ));
-        }
         let term = live.term.clone();
         // A spawn failure keeps the pane (the header shows why) but leaves the
         // terminal thread gone: typing there reports success and reaches
@@ -623,6 +618,25 @@ impl WorkspaceCore {
             ));
         }
         Ok(term)
+    }
+
+    /// used to type a command one character at a time.
+    pub fn agent_terminal(&self, pane: u64) -> Result<Term, crate::control::ControlError> {
+        use crate::control::ControlError;
+
+        let Some(live) = self.live_for_pane(pane) else {
+            return Err(ControlError::new(
+                "paneGone",
+                format!("pane {pane} is not running"),
+            ));
+        };
+        if live.launch.is_shell() {
+            return Err(ControlError::new(
+                "notAgent",
+                format!("pane {pane} is not an agent pane"),
+            ));
+        }
+        self.live_terminal(pane)
     }
 
     /// Last OSC 0/2 title observed for `pane` (visible or parked).

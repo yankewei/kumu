@@ -29,8 +29,9 @@ use std::time::Duration;
 
 pub use cli::run_cli;
 pub use protocol::{
-    ArtifactNotifyResult, CloseResult, Command, ControlError, PaneContent, PaneSummary, PaneTarget,
-    Request, RequestLine, ScrollDirection, ScrollResult, SendResult, SplitResult, WaitResult,
+    ArtifactNotifyResult, AttachedPane, CloseResult, Command, ControlError, PaneContent,
+    PaneSummary, PaneTarget, ProjectSummary, Request, RequestLine, ResizeResult, ScrollDirection,
+    ScrollResult, SendResult, SplitResult, WaitResult,
 };
 pub use server::{ControlHandle, ask, start};
 
@@ -380,6 +381,7 @@ mod tests {
                         text,
                         enter,
                         reply,
+                        ..
                     } => {
                         assert!(matches!(&target, PaneTarget::Id(5)), "{target:?}");
                         assert_eq!(from, Some(3));
@@ -473,13 +475,20 @@ mod tests {
                         from,
                         key,
                         reply,
+                        ..
                     } => {
                         assert!(matches!(target, PaneTarget::Id(5)));
                         assert_eq!(from, Some(3));
                         assert_eq!(key, "ctrl-c");
                         reply.send(Ok(summary(5))).expect("key reply");
                     }
-                    Command::ArtifactPublished { .. } | Command::ArtifactOpen { .. } => {}
+                    Command::ArtifactPublished { .. }
+                    | Command::ArtifactOpen { .. }
+                    | Command::Attach { .. }
+                    | Command::Input { .. }
+                    | Command::Resize { .. }
+                    | Command::Projects { .. }
+                    | Command::NewTerminal { .. } => {}
                 }
             }
         });

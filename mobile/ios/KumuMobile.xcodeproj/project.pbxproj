@@ -1,0 +1,531 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		09C7B8F8BAE50648FC4CF1CE /* QRScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3A2B429FADEEC2D9398ADEF /* QRScannerView.swift */; };
+		19B51124A2E0599958136F07 /* KumuMobileApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFDB6B7CBF0FF240FA1ED0B6 /* KumuMobileApp.swift */; };
+		3CA7E5C99BD370D20DBC427A /* RpcModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2749EFF76DE03C44E532964F /* RpcModels.swift */; };
+		5CCBE0F4A751A66C5126B689 /* TerminalPaneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B684C5DD5C588AC659374EE1 /* TerminalPaneView.swift */; };
+		62E0DA6E891A17A752EA61FA /* KumuClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6034C3457742269C53EABE2 /* KumuClient.swift */; };
+		634EEDC587F2877B40D36774 /* SwiftTermView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1989C6B359994BABCE30BE00 /* SwiftTermView.swift */; };
+		6BCF01643E9DD45671A9BAAB /* InboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF5CAFC861CDB773ACA90FB8 /* InboxView.swift */; };
+		82542633546D25B248B07C77 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78A05B1B9701A7F443D58E42 /* AppState.swift */; };
+		C53D29AAB2F5FEC35BD7088A /* ProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3ADDBBEAF79C8E0429781B99 /* ProtocolTests.swift */; };
+		CE0994348C2B8A26C7F4F635 /* ConnectLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7470C1290D82DCE717449A19 /* ConnectLink.swift */; };
+		D13FA251DE56DDE74110BD1E /* ConnectView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B75C77F18D4267278EE540C0 /* ConnectView.swift */; };
+		D40C3F9446EBA8F4D8CA729A /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = C298BA7E7627040B3D02AEB6 /* SwiftTerm */; };
+		DD0AAF963554BBA8C7B602A6 /* BinaryFrame.swift in Sources */ = {isa = PBXBuildFile; fileRef = 001A5D3CFB6248C5CD81F724 /* BinaryFrame.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		C50E7FA466EF4885A6473ED5 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = E5F5E44EAC703E40367F4D31 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 48EFF578189F85C089A3A190;
+			remoteInfo = KumuMobile;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		001A5D3CFB6248C5CD81F724 /* BinaryFrame.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BinaryFrame.swift; sourceTree = "<group>"; };
+		1989C6B359994BABCE30BE00 /* SwiftTermView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftTermView.swift; sourceTree = "<group>"; };
+		2749EFF76DE03C44E532964F /* RpcModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RpcModels.swift; sourceTree = "<group>"; };
+		3ADDBBEAF79C8E0429781B99 /* ProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtocolTests.swift; sourceTree = "<group>"; };
+		52513A650FCD79848A6691F8 /* KumuMobile.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = KumuMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		7470C1290D82DCE717449A19 /* ConnectLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectLink.swift; sourceTree = "<group>"; };
+		78A05B1B9701A7F443D58E42 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
+		B684C5DD5C588AC659374EE1 /* TerminalPaneView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalPaneView.swift; sourceTree = "<group>"; };
+		B75C77F18D4267278EE540C0 /* ConnectView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectView.swift; sourceTree = "<group>"; };
+		D3A2B429FADEEC2D9398ADEF /* QRScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerView.swift; sourceTree = "<group>"; };
+		D3AE34EE22A9C13F380E1F92 /* KumuMobileTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = KumuMobileTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		D6034C3457742269C53EABE2 /* KumuClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KumuClient.swift; sourceTree = "<group>"; };
+		FF5CAFC861CDB773ACA90FB8 /* InboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxView.swift; sourceTree = "<group>"; };
+		FFDB6B7CBF0FF240FA1ED0B6 /* KumuMobileApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KumuMobileApp.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		677025B1B8AFEA0576296A43 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D40C3F9446EBA8F4D8CA729A /* SwiftTerm in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		0AC1DF136242976959A128BC /* Inbox */ = {
+			isa = PBXGroup;
+			children = (
+				FF5CAFC861CDB773ACA90FB8 /* InboxView.swift */,
+			);
+			path = Inbox;
+			sourceTree = "<group>";
+		};
+		41375C9A22A5B77DB727554E /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				52513A650FCD79848A6691F8 /* KumuMobile.app */,
+				D3AE34EE22A9C13F380E1F92 /* KumuMobileTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		5E454B3C6391980ED7797B8B /* Terminal */ = {
+			isa = PBXGroup;
+			children = (
+				1989C6B359994BABCE30BE00 /* SwiftTermView.swift */,
+				B684C5DD5C588AC659374EE1 /* TerminalPaneView.swift */,
+			);
+			path = Terminal;
+			sourceTree = "<group>";
+		};
+		65BEAEC1E5566410FDC74137 /* Features */ = {
+			isa = PBXGroup;
+			children = (
+				E6623810852E400B15F9B0C7 /* Connect */,
+				0AC1DF136242976959A128BC /* Inbox */,
+				5E454B3C6391980ED7797B8B /* Terminal */,
+			);
+			path = Features;
+			sourceTree = "<group>";
+		};
+		80C53DEE6F6FEF77C0A135D7 /* KumuMobileTests */ = {
+			isa = PBXGroup;
+			children = (
+				3ADDBBEAF79C8E0429781B99 /* ProtocolTests.swift */,
+			);
+			path = KumuMobileTests;
+			sourceTree = "<group>";
+		};
+		92A616F0903956E7F96088BF = {
+			isa = PBXGroup;
+			children = (
+				FBA97B9F37143E5B86DB8826 /* Sources */,
+				AF97BF13B3EA1310434FCED9 /* Tests */,
+				41375C9A22A5B77DB727554E /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A36236F52AAE161ED04463CD /* Protocol */ = {
+			isa = PBXGroup;
+			children = (
+				001A5D3CFB6248C5CD81F724 /* BinaryFrame.swift */,
+				7470C1290D82DCE717449A19 /* ConnectLink.swift */,
+				D6034C3457742269C53EABE2 /* KumuClient.swift */,
+				2749EFF76DE03C44E532964F /* RpcModels.swift */,
+			);
+			path = Protocol;
+			sourceTree = "<group>";
+		};
+		AF97BF13B3EA1310434FCED9 /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				80C53DEE6F6FEF77C0A135D7 /* KumuMobileTests */,
+			);
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		C9754FA01C9BEA10EF8205E2 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				78A05B1B9701A7F443D58E42 /* AppState.swift */,
+				FFDB6B7CBF0FF240FA1ED0B6 /* KumuMobileApp.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		E6623810852E400B15F9B0C7 /* Connect */ = {
+			isa = PBXGroup;
+			children = (
+				B75C77F18D4267278EE540C0 /* ConnectView.swift */,
+				D3A2B429FADEEC2D9398ADEF /* QRScannerView.swift */,
+			);
+			path = Connect;
+			sourceTree = "<group>";
+		};
+		FBA97B9F37143E5B86DB8826 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				C9754FA01C9BEA10EF8205E2 /* App */,
+				65BEAEC1E5566410FDC74137 /* Features */,
+				A36236F52AAE161ED04463CD /* Protocol */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		48EFF578189F85C089A3A190 /* KumuMobile */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 9A76F27745872BADAB055192 /* Build configuration list for PBXNativeTarget "KumuMobile" */;
+			buildPhases = (
+				FE1D0C7BAD6ABF2A2C2302F5 /* Sources */,
+				677025B1B8AFEA0576296A43 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = KumuMobile;
+			packageProductDependencies = (
+				C298BA7E7627040B3D02AEB6 /* SwiftTerm */,
+			);
+			productName = KumuMobile;
+			productReference = 52513A650FCD79848A6691F8 /* KumuMobile.app */;
+			productType = "com.apple.product-type.application";
+		};
+		BCE2ED488DF656D8E8813115 /* KumuMobileTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 3EE7F4C7FC055255843671C6 /* Build configuration list for PBXNativeTarget "KumuMobileTests" */;
+			buildPhases = (
+				027293C1D7F0EFFA692BEF93 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				ACCA2A2D2512D02FCB14DF2F /* PBXTargetDependency */,
+			);
+			name = KumuMobileTests;
+			packageProductDependencies = (
+			);
+			productName = KumuMobileTests;
+			productReference = D3AE34EE22A9C13F380E1F92 /* KumuMobileTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		E5F5E44EAC703E40367F4D31 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+				};
+			};
+			buildConfigurationList = 45764B65C74E6638474F0BD1 /* Build configuration list for PBXProject "KumuMobile" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 92A616F0903956E7F96088BF;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				2E3158EFAC89397286E8AF8E /* XCRemoteSwiftPackageReference "SwiftTerm" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 41375C9A22A5B77DB727554E /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				48EFF578189F85C089A3A190 /* KumuMobile */,
+				BCE2ED488DF656D8E8813115 /* KumuMobileTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		027293C1D7F0EFFA692BEF93 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C53D29AAB2F5FEC35BD7088A /* ProtocolTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FE1D0C7BAD6ABF2A2C2302F5 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				82542633546D25B248B07C77 /* AppState.swift in Sources */,
+				DD0AAF963554BBA8C7B602A6 /* BinaryFrame.swift in Sources */,
+				CE0994348C2B8A26C7F4F635 /* ConnectLink.swift in Sources */,
+				D13FA251DE56DDE74110BD1E /* ConnectView.swift in Sources */,
+				6BCF01643E9DD45671A9BAAB /* InboxView.swift in Sources */,
+				62E0DA6E891A17A752EA61FA /* KumuClient.swift in Sources */,
+				19B51124A2E0599958136F07 /* KumuMobileApp.swift in Sources */,
+				09C7B8F8BAE50648FC4CF1CE /* QRScannerView.swift in Sources */,
+				3CA7E5C99BD370D20DBC427A /* RpcModels.swift in Sources */,
+				634EEDC587F2877B40D36774 /* SwiftTermView.swift in Sources */,
+				5CCBE0F4A751A66C5126B689 /* TerminalPaneView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		ACCA2A2D2512D02FCB14DF2F /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 48EFF578189F85C089A3A190 /* KumuMobile */;
+			targetProxy = C50E7FA466EF4885A6473ED5 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		1B0BC85B406B13454CD5AA3E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		630F8F18B346FEF6F92D78C0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = one.kumu.KumuMobileTests;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/KumuMobile.app/KumuMobile";
+			};
+			name = Debug;
+		};
+		801038F690AFF956FDB4B201 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = one.kumu.KumuMobileTests;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/KumuMobile.app/KumuMobile";
+			};
+			name = Release;
+		};
+		86FDEE569632FD03C15425A0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		AFFE8F134630A71F41EC8C3F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Kumu;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = one.kumu.mobile;
+				PRODUCT_NAME = KumuMobile;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		F94D700F93B78725575ABB1B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Kumu;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = one.kumu.mobile;
+				PRODUCT_NAME = KumuMobile;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.9;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		3EE7F4C7FC055255843671C6 /* Build configuration list for PBXNativeTarget "KumuMobileTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				630F8F18B346FEF6F92D78C0 /* Debug */,
+				801038F690AFF956FDB4B201 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		45764B65C74E6638474F0BD1 /* Build configuration list for PBXProject "KumuMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1B0BC85B406B13454CD5AA3E /* Debug */,
+				86FDEE569632FD03C15425A0 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		9A76F27745872BADAB055192 /* Build configuration list for PBXNativeTarget "KumuMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F94D700F93B78725575ABB1B /* Debug */,
+				AFFE8F134630A71F41EC8C3F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		2E3158EFAC89397286E8AF8E /* XCRemoteSwiftPackageReference "SwiftTerm" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/migueldeicaza/SwiftTerm.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.2.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		C298BA7E7627040B3D02AEB6 /* SwiftTerm */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2E3158EFAC89397286E8AF8E /* XCRemoteSwiftPackageReference "SwiftTerm" */;
+			productName = SwiftTerm;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = E5F5E44EAC703E40367F4D31 /* Project object */;
+}

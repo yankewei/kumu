@@ -34,6 +34,7 @@ impl KumuApp {
             }
         })
         .detach();
+        self.control_tx = Some(tx.clone());
         // The remote bridge is off unless explicitly asked for. It speaks the
         // same `Command` channel as the Unix socket, so the app keeps one
         // command table while the mobile transport is being built.
@@ -42,12 +43,16 @@ impl KumuApp {
             let port = port.parse().unwrap_or(9876);
             match std::env::var("KUMU_REMOTE_TOKEN") {
                 Ok(token) if !token.is_empty() => {
-                    match crate::remote::start(remote_commands, port, token) {
+                    match crate::remote::start_with_bind(remote_commands, false, port, token) {
                         // Never print the token: a Finder-launched app's stderr
                         // is persisted under ~/Library/Logs.
-                        Ok(port) => eprintln!(
-                            "[remote] ws://127.0.0.1:{port}/ (token from KUMU_REMOTE_TOKEN)"
-                        ),
+                        Ok(handle) => {
+                            eprintln!(
+                                "[remote] ws://127.0.0.1:{}/ (token from KUMU_REMOTE_TOKEN)",
+                                handle.port()
+                            );
+                            self.remote_handle = Some(handle);
+                        }
                         Err(error) => eprintln!("[remote] failed to start: {error}"),
                     }
                 }
@@ -233,11 +238,12 @@ impl KumuApp {
                 from,
                 text,
                 enter,
+                allow_shell,
                 reply,
             } => {
                 let answer = self
                     .control_resolve(&target, from, cx)
-                    .and_then(|pane| self.control_deliver(pane, &text, enter, cx));
+                    .and_then(|pane| self.control_deliver(pane, &text, enter, allow_shell, cx));
                 let _ = reply.send(answer.map(|pane| SendResult {
                     pane,
                     submitted: enter,
@@ -247,14 +253,120 @@ impl KumuApp {
                 target,
                 from,
                 key,
+                allow_shell,
                 reply,
             } => {
                 let answer = self.control_resolve(&target, from, cx).and_then(|pane| {
                     let input = key_input(&key)?;
-                    let term = self.workspace.read(cx).agent_terminal(pane.0)?;
+                    let term = if allow_shell {
+                        self.workspace.read(cx).live_terminal(pane.0)?
+                    } else {
+                        self.workspace.read(cx).agent_terminal(pane.0)?
+                    };
                     term.key(input);
                     self.control_summary(pane, cx).ok_or_else(|| {
                         ControlError::new("paneGone", format!("pane {} is not running", pane.0))
+                    })
+                });
+                let _ = reply.send(answer);
+            }
+            Command::Projects { reply } => {
+                let selected = self.selected;
+                let projects = self
+                    .workspace
+                    .read(cx)
+                    .projects()
+                    .iter()
+                    .map(|p| crate::control::ProjectSummary {
+                        id: p.id,
+                        name: p.name.clone(),
+                        path: p.path.clone(),
+                        selected: selected == Some(p.id),
+                    })
+                    .collect();
+                let _ = reply.send(Ok(projects));
+            }
+            Command::NewTerminal { project, reply } => {
+                if let Some(project_id) = project
+                    && self.workspace.read(cx).project(project_id).is_none()
+                {
+                    let _ = reply.send(Err(ControlError::new(
+                        "unknownProject",
+                        format!("project {project_id} does not exist"),
+                    )));
+                    return;
+                }
+                self.add_terminal(project, cx);
+                cx.notify();
+                let answer = self.control_summary(self.focused, cx).ok_or_else(|| {
+                    ControlError::new("createFailed", "could not create a new terminal pane")
+                });
+                let _ = reply.send(answer);
+            }
+            Command::Attach { target, reply } => {
+                let answer = self.control_resolve(&target, None, cx).and_then(|pane| {
+                    let term = self.workspace.read(cx).terminal_for_pane(pane.0);
+                    let (Some(term), Some(summary)) = (term, self.control_summary(pane, cx)) else {
+                        return Err(ControlError::new(
+                            "paneGone",
+                            format!("pane {} is not running", pane.0),
+                        ));
+                    };
+                    let sub = term.subscribe_pty();
+                    Ok(crate::control::AttachedPane {
+                        pane: summary,
+                        cols: sub.cols,
+                        rows: sub.rows,
+                        initial_ansi: sub.initial_ansi,
+                        rx: sub.rx,
+                    })
+                });
+                let _ = reply.send(answer);
+            }
+            Command::Input {
+                target,
+                bytes,
+                reply,
+            } => {
+                let answer = self.control_resolve(&target, None, cx).and_then(|pane| {
+                    let term = self.workspace.read(cx).live_terminal(pane.0)?;
+                    if !bytes.is_empty() {
+                        term.write(bytes);
+                    }
+                    self.control_summary(pane, cx).ok_or_else(|| {
+                        ControlError::new("paneGone", format!("pane {} is not running", pane.0))
+                    })
+                });
+                let _ = reply.send(answer);
+            }
+            Command::Resize {
+                target,
+                cols,
+                rows,
+                clamp,
+                reply,
+            } => {
+                let answer = self.control_resolve(&target, None, cx).and_then(|pane| {
+                    let term = self
+                        .workspace
+                        .read(cx)
+                        .terminal_for_pane(pane.0)
+                        .ok_or_else(|| {
+                            ControlError::new("paneGone", format!("pane {} is not running", pane.0))
+                        })?;
+                    let (cols, rows) = if clamp {
+                        (cols.clamp(20, 300), rows.clamp(5, 120))
+                    } else {
+                        (cols.max(1), rows.max(1))
+                    };
+                    term.resize(cols, rows, 0, 0);
+                    let summary = self.control_summary(pane, cx).ok_or_else(|| {
+                        ControlError::new("paneGone", format!("pane {} is not running", pane.0))
+                    })?;
+                    Ok(crate::control::ResizeResult {
+                        pane: summary,
+                        cols,
+                        rows,
                     })
                 });
                 let _ = reply.send(answer);
@@ -597,7 +709,9 @@ impl KumuApp {
             if cancelled.load(Ordering::Acquire) {
                 return;
             }
-            let sent = this.update(cx, |app, cx| app.control_deliver(added, &prompt, true, cx));
+            let sent = this.update(cx, |app, cx| {
+                app.control_deliver(added, &prompt, true, false, cx)
+            });
             let answer = match sent {
                 Ok(answer) => answer.map(|pane| SplitResult { pane }),
                 Err(_) => Err(ControlError::new("unavailable", "kumu is not running")),
@@ -868,6 +982,7 @@ impl KumuApp {
         pane: PaneId,
         text: &str,
         enter: bool,
+        allow_shell: bool,
         cx: &mut Context<Self>,
     ) -> Result<crate::control::PaneSummary, crate::control::ControlError> {
         use crate::control::ControlError;
@@ -875,9 +990,11 @@ impl KumuApp {
         if text.is_empty() {
             return Err(ControlError::new("emptyText", "there is no text to type"));
         }
-        // `agent_terminal` owns the agent-only / spawn-failure / exited guard;
-        // `pane key` uses the same one.
-        let term = self.workspace.read(cx).agent_terminal(pane.0)?;
+        let term = if allow_shell {
+            self.workspace.read(cx).live_terminal(pane.0)?
+        } else {
+            self.workspace.read(cx).agent_terminal(pane.0)?
+        };
         term.paste(text);
         if enter {
             // A bracketed paste can keep the TUI busy long enough to swallow an

@@ -267,6 +267,34 @@ pub struct ArtifactNotifyResult {
     pub opened: bool,
 }
 
+/// One workspace project returned to remote clients for creating new terminals.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub id: i64,
+    pub name: String,
+    pub path: String,
+    pub selected: bool,
+}
+
+/// Effective dimensions after a remote `pane.resize`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResizeResult {
+    pub pane: PaneSummary,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Live PTY stream handle returned to a remote client on `pane.attach`.
+pub struct AttachedPane {
+    pub pane: PaneSummary,
+    pub cols: u16,
+    pub rows: u16,
+    pub initial_ansi: Vec<u8>,
+    pub rx: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ControlError {
     pub kind: &'static str,
@@ -317,13 +345,45 @@ pub enum Command {
         from: Option<u64>,
         text: String,
         enter: bool,
+        allow_shell: bool,
         reply: Sender<Result<SendResult, ControlError>>,
     },
     Key {
         target: PaneTarget,
         from: Option<u64>,
         key: String,
+        allow_shell: bool,
         reply: Sender<Result<PaneSummary, ControlError>>,
+    },
+    /// List open workspace projects (for remote terminal creation).
+    Projects {
+        reply: Sender<Result<Vec<ProjectSummary>, ControlError>>,
+    },
+    /// Create a new shell terminal pane in `project` (or the selected project).
+    NewTerminal {
+        project: Option<i64>,
+        reply: Sender<Result<PaneSummary, ControlError>>,
+    },
+    /// Attach to a pane's raw PTY output byte stream (initial ANSI snapshot + live chunks).
+    Attach {
+        target: PaneTarget,
+        reply: Sender<Result<AttachedPane, ControlError>>,
+    },
+    /// Write raw terminal input bytes (UTF-8 text or VT escape sequences) to an agent pane.
+    Input {
+        target: PaneTarget,
+        bytes: Vec<u8>,
+        reply: Sender<Result<PaneSummary, ControlError>>,
+    },
+    /// Resize a pane's PTY to match an attached remote viewport (and restore on detach).
+    Resize {
+        target: PaneTarget,
+        cols: u16,
+        rows: u16,
+        /// Clamp remote viewport requests to safe bounds; `false` for internal
+        /// detach restore so wide desktop terminals recover their original width.
+        clamp: bool,
+        reply: Sender<Result<ResizeResult, ControlError>>,
     },
     Close {
         target: PaneTarget,

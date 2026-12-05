@@ -160,6 +160,13 @@ impl Workspace {
 
     /// The live terminal for `pane` when it is safe to type into (agent pane,
     /// started successfully, not exited). Shared by `pane send` and `pane key`.
+    pub fn live_terminal(
+        &self,
+        pane: u64,
+    ) -> Result<crate::term::Term, crate::control::ControlError> {
+        self.lock().live_terminal(pane)
+    }
+
     pub fn agent_terminal(
         &self,
         pane: u64,

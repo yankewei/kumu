@@ -56,6 +56,7 @@ pub(super) struct SidebarSnapshot {
     pub(super) agents: Vec<AgentRowSnapshot>,
     pub(super) agents_collapsed: bool,
     pub(super) update_notice: Option<UpdateNoticeSnapshot>,
+    pub(super) remote_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +74,7 @@ pub(super) enum SidebarAction {
     ToggleAgentsCollapsed,
     RevealAgent(PaneId),
     OpenSettings(bool),
+    OpenMobileConnect,
 }
 
 pub(super) mod view {
@@ -812,6 +814,8 @@ pub(super) mod view {
                 );
             }
 
+            let remote_active = snap.remote_active;
+            let tx_mobile = tx_set.clone();
             col.child(
                 view()
                     .flex_row()
@@ -823,6 +827,22 @@ pub(super) mod view {
                             .text_color(move || active_theme().muted_foreground),
                         ControlTone::Sidebar,
                         move || send(&tx_set, SidebarAction::OpenSettings(false)),
+                    ))
+                    .child(kumu_icon_button(
+                        if remote_active {
+                            "手机连接（运行中）"
+                        } else {
+                            "手机连接"
+                        },
+                        icon_svg("icons/smartphone.svg", 14.0).text_color(move || {
+                            if remote_active {
+                                link_color()
+                            } else {
+                                active_theme().muted_foreground
+                            }
+                        }),
+                        ControlTone::Sidebar,
+                        move || send(&tx_mobile, SidebarAction::OpenMobileConnect),
                     )),
             )
         });
@@ -915,6 +935,7 @@ mod tests {
             agents: vec![],
             agents_collapsed: false,
             update_notice: None,
+            remote_active: false,
         };
         let mount_id = MOUNTS.register(SidebarMount {
             initial,
@@ -977,6 +998,7 @@ mod tests {
                 }],
                 agents_collapsed: false,
                 update_notice: None,
+                remote_active: false,
             })
             .expect("push agent snapshot");
 
