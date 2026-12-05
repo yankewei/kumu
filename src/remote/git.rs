@@ -88,8 +88,8 @@ pub(super) fn handle_changes(
         }));
     };
 
-    let changes = git::changes(&project_path)
-        .map_err(|error| ControlError::new("internal", error))?;
+    let changes =
+        git::changes(&project_path).map_err(|error| ControlError::new("internal", error))?;
     let total_staged = changes.staged.len();
     let total_unstaged = changes.unstaged.len();
     let truncated = total_staged > limit || total_unstaged > limit;
@@ -136,12 +136,15 @@ pub(super) fn handle_diff(
         .unwrap_or(false);
 
     if !is_safe_repo_rel_path(path) {
-        return Err(ControlError::new("badRequest", "invalid relative file path"));
+        return Err(ControlError::new(
+            "badRequest",
+            "invalid relative file path",
+        ));
     }
 
     let project_path = resolve_project_path(commands, project_id)?;
-    let changes = git::changes(&project_path)
-        .map_err(|error| ControlError::new("internal", error))?;
+    let changes =
+        git::changes(&project_path).map_err(|error| ControlError::new("internal", error))?;
     let list = if staged {
         &changes.staged
     } else {
@@ -151,10 +154,7 @@ pub(super) fn handle_diff(
         .iter()
         .find(|entry| entry.path == path)
         .ok_or_else(|| {
-            ControlError::new(
-                "notFound",
-                format!("no matching change found for '{path}'"),
-            )
+            ControlError::new("notFound", format!("no matching change found for '{path}'"))
         })?;
 
     let patch = git::change_diff(&project_path, change)

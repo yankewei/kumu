@@ -54,7 +54,9 @@ impl ArtifactServer {
         let name = cookie_name.into();
         let token = cookie_token.into();
         if name.is_empty() || token.is_empty() {
-            return Err(ArtifactError::new("cookie name and token must be non-empty"));
+            return Err(ArtifactError::new(
+                "cookie name and token must be non-empty",
+            ));
         }
         Self::start_inner(root, entry, bind_all, Some(CookieAuth { name, token }))
     }
@@ -487,7 +489,10 @@ mod tests {
         let mut stream = TcpStream::connect(address).expect("connect");
         match extra_header {
             Some(header) => {
-                write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\n{header}\r\n\r\n")
+                write!(
+                    stream,
+                    "GET {path} HTTP/1.1\r\nHost: {address}\r\n{header}\r\n\r\n"
+                )
             }
             None => write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n"),
         }
@@ -543,7 +548,12 @@ mod tests {
 
         assert_eq!(get_with_header(&origin, "/index.html", None).0, 401);
         assert_eq!(
-            get_with_header(&origin, "/index.html", Some("Cookie: kumu_artifact_token=wrong")).0,
+            get_with_header(
+                &origin,
+                "/index.html",
+                Some("Cookie: kumu_artifact_token=wrong")
+            )
+            .0,
             401
         );
         let (status, body) = get_with_header(

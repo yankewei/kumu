@@ -1229,7 +1229,9 @@ mod tests {
                 "sess-1",
                 repo_canon.to_string_lossy().as_ref(),
             ),
-            input: kumu_core::artifacts::PublishInput::Stdin(b"# Plan\n\xe4\xb8\xad\xe6\x96\x87".to_vec()),
+            input: kumu_core::artifacts::PublishInput::Stdin(
+                b"# Plan\n\xe4\xb8\xad\xe6\x96\x87".to_vec(),
+            ),
             title: Some("Session Plan".into()),
             kind: Some(kumu_core::artifacts::ArtifactKind::Markdown),
             entry: None,
@@ -1370,7 +1372,12 @@ mod tests {
             &url,
             json!({"jsonrpc":"2.0","id":9,"method":"git.commitDiff","params":{"project":1,"hash":commit_hash}}),
         );
-        assert!(cdiff["result"]["patch"].as_str().unwrap().contains("+line1"));
+        assert!(
+            cdiff["result"]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+line1")
+        );
 
         handle.stop();
         let _ = std::fs::remove_dir_all(&base);
