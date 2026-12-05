@@ -1,11 +1,21 @@
+[workspace]
+members = ["crates/kumu-core", "crates/kumu-protocol", "crates/ghostty-sys"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.63"
+
 [package]
 name = "kumu"
-version = "0.1.63"
+version.workspace = true
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/yankewei/kumu"
+default-run = "kumu"
 
 [dependencies]
+kumu-core = { path = "crates/kumu-core" }
+kumu-protocol = { path = "crates/kumu-protocol" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures = "0.3"
 ghostty-sys = { path = "crates/ghostty-sys" }
@@ -21,6 +31,7 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 rust-embed = { version = "8", features = ["include-exclude"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151" }
+tungstenite = "0.28"
 sha2 = "0.10"
 jsonc-parser = { version = "0.34.0", features = ["cst", "serde_json"] }
 merman = { version = "0.9.0", default-features = false, features = ["svg", "layout-cytoscape", "all-diagrams"] }

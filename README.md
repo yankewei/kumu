@@ -170,6 +170,7 @@ kumu integration uninstall        # 卸载全部已接入项
 kumu panes                                             # 列出所有窗格
 kumu pane read right --history 200 --tail 60           # 读取右侧窗格内容
 kumu pane scroll up right                              # 滚动全屏 TUI（如 OpenCode / Claude）
+kumu pane key right ctrl-c                             # 发送单个按键（Esc/Ctrl-C/方向键）
 kumu pane split right --agent codex --prompt "review 当前改动"
 kumu pane wait right --timeout 100                     # 等待目标 Agent 完成或等待输入
 kumu pane send right - <<'EOF'                         # 仅允许发给 Agent 窗格

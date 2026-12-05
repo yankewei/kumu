@@ -1,0 +1,31 @@
+[package]
+name = "kumu-core"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures = "0.3"
+ghostty-sys = { path = "../ghostty-sys" }
+jsonc-parser = { version = "0.34.0", features = ["cst", "serde_json"] }
+portable-pty = "=0.9.0"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSData",
+    "NSError",
+    "NSFileManager",
+    "NSString",
+    "NSURL",
+] }

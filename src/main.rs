@@ -26,24 +26,24 @@
 //!   - `logging.rs` stderr redirection to `~/Library/Logs/Kumu` for `.app` runs;
 //!   - `window_state.rs` the main window's saved geometry.
 
-mod agent;
 mod app;
 mod app_instance;
-mod artifacts;
 mod assets;
-mod control;
-mod db;
 mod dock_icon;
 mod fonts;
-mod git;
 mod logging;
 mod nsh_ui;
 mod plugins;
-mod term;
+mod remote;
 mod theme;
 mod ui;
 mod updates;
 mod window_state;
+
+// The runtime lives in `kumu-core` so a headless host and the mobile protocol
+// can share it. Re-export the modules to keep the existing `crate::term`,
+// `crate::control`, … paths in the desktop code unchanged.
+pub use kumu_core::{agent, artifacts, control, db, git, term};
 
 use gpui::*;
 use ui::KumuApp;

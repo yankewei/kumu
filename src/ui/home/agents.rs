@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::agent::launch::PaneLaunch;
 use crate::agent::status::clean_osc_title;
-use crate::agent::{AgentState, StatusSignal, StatusSource};
+use crate::agent::{AgentState, AttentionKind, StatusSignal, StatusSource};
 use crate::app::Workspace;
 use crate::app::layout::PaneId;
 use crate::term::{ProgramBlockKind, ProgramState, TermNotification, TermProgramStatus};
@@ -38,6 +38,9 @@ struct StoredTitle {
 pub(super) struct AgentEntry {
     /// Active state, or `None` when the agent is alive and idle/ready.
     pub(super) state: Option<AgentState>,
+    /// Why a waiting agent needs attention (`permission` or `input`), cleared
+    /// whenever the agent leaves `Waiting`.
+    pub(super) attention: Option<AttentionKind>,
     /// Authoritative session title reported via `kumu-title:<title>`.
     pub(super) session_title: Option<String>,
     /// First prompt reported via `kumu-title:prompt:<text>`.
@@ -199,10 +202,18 @@ fn should_alert_osc7501(previous: Option<&Osc7501AlertKey>, current: &Osc7501Ale
     previous != Some(current)
 }
 
-fn osc7501_status_signal(state: ProgramState) -> StatusSignal {
+fn osc7501_status_signal(state: ProgramState, kind: Option<ProgramBlockKind>) -> StatusSignal {
     match state {
         ProgramState::Working => StatusSignal::Active(AgentState::Running),
-        ProgramState::Blocked => StatusSignal::Active(AgentState::Waiting),
+        ProgramState::Blocked => match kind {
+            Some(ProgramBlockKind::Permission) => StatusSignal::Waiting(AttentionKind::Permission),
+            // Protocol v1 has no separate `auth` attention kind; fold auth
+            // prompts into `input` alongside interactive questions.
+            Some(ProgramBlockKind::Question | ProgramBlockKind::Auth) => {
+                StatusSignal::Waiting(AttentionKind::Input)
+            }
+            None => StatusSignal::Active(AgentState::Waiting),
+        },
         ProgramState::Done => StatusSignal::Active(AgentState::Completed),
         ProgramState::Error => StatusSignal::Active(AgentState::Failed),
         ProgramState::Idle | ProgramState::Clear => StatusSignal::Idle,
@@ -265,6 +276,7 @@ impl AgentEntry {
     pub(super) fn idle(agent: String) -> Self {
         Self {
             state: None,
+            attention: None,
             session_title: None,
             prompt_title: None,
             osc_title: None,
@@ -292,11 +304,38 @@ impl AgentEntry {
         self.clear_session_titles();
         self.osc_title = None;
         self.state = None;
+        self.attention = None;
         self.unseen = false;
         self.osc7501_active = false;
         self.last_osc7501_key = None;
         self.integration_active = false;
         self.last_osc7501_alert = None;
+    }
+
+    /// Apply a non-`Exited` status signal to this entry, keeping `attention`
+    /// populated only while the agent is in `Waiting`.
+    pub(super) fn apply_status_signal(&mut self, signal: StatusSignal) {
+        match signal {
+            StatusSignal::Active(state) => {
+                self.state = Some(state);
+                self.attention = None;
+            }
+            StatusSignal::Waiting(kind) => {
+                self.state = Some(AgentState::Waiting);
+                self.attention = Some(kind);
+            }
+            StatusSignal::Resume => {
+                if self.state == Some(AgentState::Waiting) {
+                    self.state = Some(AgentState::Running);
+                    self.attention = None;
+                }
+            }
+            StatusSignal::Idle => {
+                self.state = None;
+                self.attention = None;
+            }
+            StatusSignal::Exited => unreachable!(),
+        }
     }
 
     pub(super) fn clear_session_titles(&mut self) {
@@ -494,16 +533,7 @@ impl KumuApp {
         let entry = self.ensure_agent_entry(pane, agent, cx);
         entry.integration_active = true;
         let previous = entry.state;
-        match signal {
-            StatusSignal::Active(state) => entry.state = Some(state),
-            StatusSignal::Resume => {
-                if entry.state == Some(AgentState::Waiting) {
-                    entry.state = Some(AgentState::Running);
-                }
-            }
-            StatusSignal::Idle => entry.state = None,
-            StatusSignal::Exited => unreachable!(),
-        }
+        entry.apply_status_signal(signal);
         entry.unseen = unseen_after_status(entry.unseen, previous, entry.state, attended);
         self.touch_persisted_session(pane, project, cx);
         self.sync_pane_agent_status(pane, cx);
@@ -588,13 +618,9 @@ impl KumuApp {
         let should_alert = should_alert_osc7501(entry.last_osc7501_key.as_ref(), &next_key);
         entry.last_osc7501_key = Some(next_key);
 
-        let signal = osc7501_status_signal(status.state);
+        let signal = osc7501_status_signal(status.state, status.kind);
         let previous = entry.state;
-        match signal {
-            StatusSignal::Active(state) => entry.state = Some(state),
-            StatusSignal::Idle => entry.state = None,
-            StatusSignal::Resume | StatusSignal::Exited => unreachable!(),
-        }
+        entry.apply_status_signal(signal);
         entry.unseen = unseen_after_status(entry.unseen, previous, entry.state, attended);
 
         let alert = if should_alert {
@@ -911,7 +937,7 @@ mod tests {
         should_suppress_hook_attention, unseen_after_status,
     };
     use crate::agent::launch::PaneLaunch;
-    use crate::agent::{AgentState, StatusSignal, StatusSource};
+    use crate::agent::{AgentState, AttentionKind, StatusSignal, StatusSource};
     use crate::app::layout::PaneId;
     use crate::term::{ProgramBlockKind, ProgramState, TermNotification, TermProgramStatus};
     use std::collections::HashMap;
@@ -1207,27 +1233,27 @@ mod tests {
     #[test]
     fn osc7501_maps_states_and_attention_copy() {
         assert_eq!(
-            osc7501_status_signal(ProgramState::Working),
+            osc7501_status_signal(ProgramState::Working, None),
             StatusSignal::Active(AgentState::Running)
         );
         assert_eq!(
-            osc7501_status_signal(ProgramState::Blocked),
+            osc7501_status_signal(ProgramState::Blocked, None),
             StatusSignal::Active(AgentState::Waiting)
         );
         assert_eq!(
-            osc7501_status_signal(ProgramState::Done),
+            osc7501_status_signal(ProgramState::Done, None),
             StatusSignal::Active(AgentState::Completed)
         );
         assert_eq!(
-            osc7501_status_signal(ProgramState::Error),
+            osc7501_status_signal(ProgramState::Error, None),
             StatusSignal::Active(AgentState::Failed)
         );
         assert_eq!(
-            osc7501_status_signal(ProgramState::Idle),
+            osc7501_status_signal(ProgramState::Idle, None),
             StatusSignal::Idle
         );
         assert_eq!(
-            osc7501_status_signal(ProgramState::Clear),
+            osc7501_status_signal(ProgramState::Clear, None),
             StatusSignal::Idle
         );
 
@@ -1325,5 +1351,47 @@ mod tests {
             None,
             false,
         ));
+    }
+
+    #[test]
+    fn attention_kind_tracks_waiting_reason_and_clears_on_leave() {
+        let mut entry = AgentEntry::idle("claude".into());
+        assert_eq!(entry.attention, None);
+
+        entry.apply_status_signal(StatusSignal::Waiting(AttentionKind::Permission));
+        assert_eq!(entry.state, Some(AgentState::Waiting));
+        assert_eq!(entry.attention, Some(AttentionKind::Permission));
+
+        entry.apply_status_signal(StatusSignal::Waiting(AttentionKind::Input));
+        assert_eq!(entry.state, Some(AgentState::Waiting));
+        assert_eq!(entry.attention, Some(AttentionKind::Input));
+
+        // Resume clears attention and moves Waiting -> Running.
+        entry.apply_status_signal(StatusSignal::Resume);
+        assert_eq!(entry.state, Some(AgentState::Running));
+        assert_eq!(entry.attention, None);
+
+        // Plain `waiting` without subtype leaves attention as None.
+        entry.apply_status_signal(StatusSignal::Active(AgentState::Waiting));
+        assert_eq!(entry.state, Some(AgentState::Waiting));
+        assert_eq!(entry.attention, None);
+
+        // OSC 7501 block kinds map cleanly into AttentionKind.
+        assert_eq!(
+            osc7501_status_signal(ProgramState::Blocked, Some(ProgramBlockKind::Permission)),
+            StatusSignal::Waiting(AttentionKind::Permission)
+        );
+        assert_eq!(
+            osc7501_status_signal(ProgramState::Blocked, Some(ProgramBlockKind::Question)),
+            StatusSignal::Waiting(AttentionKind::Input)
+        );
+        assert_eq!(
+            osc7501_status_signal(ProgramState::Blocked, Some(ProgramBlockKind::Auth)),
+            StatusSignal::Waiting(AttentionKind::Input)
+        );
+        assert_eq!(
+            osc7501_status_signal(ProgramState::Blocked, None),
+            StatusSignal::Active(AgentState::Waiting)
+        );
     }
 }

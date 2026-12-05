@@ -1,0 +1,11 @@
+[package]
+name = "kumu-protocol"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+kumu-core = { path = "../kumu-core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"

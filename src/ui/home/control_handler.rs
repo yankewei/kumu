@@ -34,6 +34,26 @@ impl KumuApp {
             }
         })
         .detach();
+        // The remote bridge is off unless explicitly asked for. It speaks the
+        // same `Command` channel as the Unix socket, so the app keeps one
+        // command table while the mobile transport is being built.
+        let remote_commands = tx.clone();
+        if let Ok(port) = std::env::var("KUMU_REMOTE_PORT") {
+            let port = port.parse().unwrap_or(9876);
+            match std::env::var("KUMU_REMOTE_TOKEN") {
+                Ok(token) if !token.is_empty() => {
+                    match crate::remote::start(remote_commands, port, token) {
+                        // Never print the token: a Finder-launched app's stderr
+                        // is persisted under ~/Library/Logs.
+                        Ok(port) => eprintln!(
+                            "[remote] ws://127.0.0.1:{port}/ (token from KUMU_REMOTE_TOKEN)"
+                        ),
+                        Err(error) => eprintln!("[remote] failed to start: {error}"),
+                    }
+                }
+                _ => eprintln!("[remote] KUMU_REMOTE_TOKEN is required; bridge not started"),
+            }
+        }
         self.control = crate::control::start(tx);
         if self.control.is_none() {
             // The window still works; only agents lose pane control, and
@@ -222,6 +242,22 @@ impl KumuApp {
                     pane,
                     submitted: enter,
                 }));
+            }
+            Command::Key {
+                target,
+                from,
+                key,
+                reply,
+            } => {
+                let answer = self.control_resolve(&target, from, cx).and_then(|pane| {
+                    let input = key_input(&key)?;
+                    let term = self.workspace.read(cx).agent_terminal(pane.0)?;
+                    term.key(input);
+                    self.control_summary(pane, cx).ok_or_else(|| {
+                        ControlError::new("paneGone", format!("pane {} is not running", pane.0))
+                    })
+                });
+                let _ = reply.send(answer);
             }
             Command::Close {
                 target,
@@ -839,40 +875,9 @@ impl KumuApp {
         if text.is_empty() {
             return Err(ControlError::new("emptyText", "there is no text to type"));
         }
-        let workspace = self.workspace.read(cx);
-        // Require the live PTY itself to have been started directly as an agent
-        // (not a shell pane that adopted a session), so `pane send` can never
-        // execute commands in an interactive shell.
-        if !matches!(self.launches.get(&pane), Some(PaneLaunch::Agent { .. }))
-            || workspace.pane_is_shell(pane.0) != Some(false)
-        {
-            return Err(ControlError::new(
-                "notAgent",
-                format!("pane {} is not an agent pane", pane.0),
-            ));
-        }
-        let Some(term) = workspace.terminal_for_pane(pane.0) else {
-            return Err(ControlError::new(
-                "paneGone",
-                format!("pane {} is not running", pane.0),
-            ));
-        };
-        // A spawn failure keeps the pane (the header shows why) but leaves the
-        // terminal thread gone: pasting there reports success and reaches
-        // nobody.
-        let snapshot = term.snapshot();
-        if let Some(error) = &snapshot.spawn_error {
-            return Err(ControlError::new(
-                "paneGone",
-                format!("pane {} did not start: {error}", pane.0),
-            ));
-        }
-        if snapshot.exited {
-            return Err(ControlError::new(
-                "paneGone",
-                format!("pane {} has exited", pane.0),
-            ));
-        }
+        // `agent_terminal` owns the agent-only / spawn-failure / exited guard;
+        // `pane key` uses the same one.
+        let term = self.workspace.read(cx).agent_terminal(pane.0)?;
         term.paste(text);
         if enter {
             // A bracketed paste can keep the TUI busy long enough to swallow an
@@ -940,6 +945,7 @@ impl KumuApp {
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| snapshot.label());
         let agent_session_id = self.pane_conversation(pane).map(|(_, session)| session);
+        let entry = self.agent_status.get(&pane);
         Some(PaneSummary {
             id: pane.0,
             project,
@@ -953,6 +959,15 @@ impl KumuApp {
             project_path: workspace.project(project)?.path.clone(),
             agent_session_id,
             tab_name,
+            state: entry
+                .and_then(|entry| entry.state)
+                .map(|state| state.as_str().to_string())
+                .unwrap_or_else(|| "idle".to_string()),
+            attention: entry
+                .filter(|entry| entry.state == Some(crate::agent::AgentState::Waiting))
+                .and_then(|entry| entry.attention)
+                .map(|kind| kind.as_str().to_string()),
+            unread: entry.is_some_and(|entry| entry.unseen),
             cols: snapshot
                 .cells
                 .first()
@@ -1033,4 +1048,10 @@ impl KumuApp {
                 .values()
                 .any(|tabs| tabs.panes().contains(&pane))
     }
+}
+
+/// Parse a `pane key` spec with the same parser the headless host and CLI use.
+fn key_input(spec: &str) -> Result<KeyInput, crate::control::ControlError> {
+    crate::term::parse_key_spec(spec)
+        .map_err(|message| crate::control::ControlError::new("invalidKey", message))
 }

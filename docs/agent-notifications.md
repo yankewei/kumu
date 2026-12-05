@@ -78,7 +78,7 @@ Agent 不一定从「新建 Agent 窗格」启动：手动在普通 shell 窗格
 
 侧边栏全局的「Agent 状态」、窗格标题栏的状态胶囊和页签的注意提示使用同一条 OSC 通道上的静默消息：
 
-- 状态：`OSC 777;notify;<agent>;kumu-status:<running|waiting|completed|failed|resume|idle|exited>`；
+- 状态：`OSC 777;notify;<agent>;kumu-status:<running|waiting|waiting:permission|waiting:input|completed|failed|resume|idle|exited>`；
 - 标题：`OSC 777;notify;<agent>;kumu-title:<session-title>`（权威会话标题）或 `kumu-title:prompt:<first-prompt>`（首轮提示词）。
 
 它们都不弹提醒，只更新该 PTY 所属窗格的状态与标题：
@@ -112,7 +112,7 @@ id 只允许字母、数字和 `-_.`，超长或含其他字符时整条丢弃�
 cargo test
 cargo build
 python3 scripts/test-agent-integration.py
-node --test src/agent/integration/adapters.test.mjs
+node --test crates/kumu-core/src/agent/integration/adapters.test.mjs
 cargo clippy --all-targets -- -D warnings
 ```
 

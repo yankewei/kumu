@@ -15,8 +15,8 @@ use super::{
     should_activate_osc7501, should_remove_shell_entry_on_clear, should_suppress_hook_attention,
     unseen_after_status,
 };
-use crate::agent::{AgentState, StatusSignal, StatusSource};
-use crate::term::{ProgramState, TermNotification, TermProgramStatus};
+use crate::agent::{AgentState, AttentionKind, StatusSignal, StatusSource};
+use crate::term::{ProgramBlockKind, ProgramState, TermNotification, TermProgramStatus};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AgentKind {
@@ -94,6 +94,7 @@ impl PaneConfig {
 struct ModelEntry {
     agent: AgentKind,
     state: Option<AgentState>,
+    attention: Option<AttentionKind>,
     process_tracked: bool,
     unseen: bool,
     osc7501_active: bool,
@@ -104,6 +105,7 @@ impl std::hash::Hash for ModelEntry {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.agent.hash(state);
         self.state.map(AgentState::priority).hash(state);
+        self.attention.hash(state);
         self.process_tracked.hash(state);
         self.unseen.hash(state);
         self.osc7501_active.hash(state);
@@ -115,6 +117,7 @@ impl ModelEntry {
     fn to_real(self) -> AgentEntry {
         let mut entry = AgentEntry::idle(self.agent.id().to_string());
         entry.state = self.state;
+        entry.attention = self.attention;
         entry.process_tracked = self.process_tracked;
         entry.unseen = self.unseen;
         entry.osc7501_active = self.osc7501_active;
@@ -126,6 +129,7 @@ impl ModelEntry {
         Some(Self {
             agent: AgentKind::from_id(&entry.agent)?,
             state: entry.state,
+            attention: entry.attention,
             process_tracked: entry.process_tracked,
             unseen: entry.unseen,
             osc7501_active: entry.osc7501_active,
@@ -144,6 +148,7 @@ enum Action {
     Osc7501 {
         app: AppInput,
         state: ProgramState,
+        kind: Option<ProgramBlockKind>,
         attended: bool,
     },
     Integration {
@@ -244,16 +249,7 @@ fn step(cfg: PaneConfig, state: ModelState, action: Action) -> ModelState {
             }
             real.integration_active = true;
             let previous = real.state;
-            match signal {
-                StatusSignal::Active(s) => real.state = Some(s),
-                StatusSignal::Resume => {
-                    if real.state == Some(AgentState::Waiting) {
-                        real.state = Some(AgentState::Running);
-                    }
-                }
-                StatusSignal::Idle => real.state = None,
-                StatusSignal::Exited => unreachable!(),
-            }
+            real.apply_status_signal(signal);
             real.unseen = unseen_after_status(real.unseen, previous, real.state, attended);
             ModelState {
                 entry: ModelEntry::from_real(&real),
@@ -262,12 +258,13 @@ fn step(cfg: PaneConfig, state: ModelState, action: Action) -> ModelState {
         Action::Osc7501 {
             app,
             state: prog_state,
+            kind,
             attended,
         } => {
-            // Mirrors `KumuApp::note_program_status` (agents.rs:433-545)
+            // Mirrors `KumuApp::note_program_status` (agents.rs:515-628)
             let status = TermProgramStatus {
                 state: prog_state,
-                kind: None,
+                kind,
                 app: app.as_str().to_string(),
                 title: String::new(),
                 progress: None,
@@ -326,13 +323,9 @@ fn step(cfg: PaneConfig, state: ModelState, action: Action) -> ModelState {
             if should_activate_osc7501(&status) {
                 real.osc7501_active = true;
             }
-            let signal = osc7501_status_signal(status.state);
+            let signal = osc7501_status_signal(status.state, status.kind);
             let previous = real.state;
-            match signal {
-                StatusSignal::Active(s) => real.state = Some(s),
-                StatusSignal::Idle => real.state = None,
-                StatusSignal::Resume | StatusSignal::Exited => unreachable!(),
-            }
+            real.apply_status_signal(signal);
             real.unseen = unseen_after_status(real.unseen, previous, real.state, attended);
             ModelState {
                 entry: ModelEntry::from_real(&real),
@@ -353,18 +346,33 @@ fn all_actions(cfg: PaneConfig) -> Vec<Action> {
     ];
     for app in AppInput::ALL {
         for state in prog_states {
-            for attended in [false, true] {
-                actions.push(Action::Osc7501 {
-                    app,
-                    state,
-                    attended,
-                });
+            let kinds: &[Option<ProgramBlockKind>] = if state == ProgramState::Blocked {
+                &[
+                    None,
+                    Some(ProgramBlockKind::Permission),
+                    Some(ProgramBlockKind::Question),
+                    Some(ProgramBlockKind::Auth),
+                ]
+            } else {
+                &[None]
+            };
+            for &kind in kinds {
+                for attended in [false, true] {
+                    actions.push(Action::Osc7501 {
+                        app,
+                        state,
+                        kind,
+                        attended,
+                    });
+                }
             }
         }
     }
     let signals = [
         StatusSignal::Active(AgentState::Running),
         StatusSignal::Active(AgentState::Waiting),
+        StatusSignal::Waiting(AttentionKind::Permission),
+        StatusSignal::Waiting(AttentionKind::Input),
         StatusSignal::Active(AgentState::Completed),
         StatusSignal::Active(AgentState::Failed),
         StatusSignal::Resume,
@@ -501,7 +509,9 @@ fn exhaustive_bfs_core_invariants_hold() {
                     if let Action::Integration { agent, signal, .. } = act
                         && signal != StatusSignal::Exited
                         && (agent == AppInput::Empty || agent == AppInput::Agent(e_cur.agent))
-                        && (e_next.state != e_cur.state || e_next.unseen != e_cur.unseen)
+                        && (e_next.state != e_cur.state
+                            || e_next.attention != e_cur.attention
+                            || e_next.unseen != e_cur.unseen)
                     {
                         return Err(format!(
                             "I3: hook overwrote osc7501-authoritative agent {:?}",
@@ -523,7 +533,9 @@ fn exhaustive_bfs_core_invariants_hold() {
                     if let Action::Osc7501 { app, state: ps, .. } = act
                         && ps != ProgramState::Clear
                         && (app == AppInput::Empty || app == AppInput::Agent(e_cur.agent))
-                        && (e_next.state != e_cur.state || e_next.unseen != e_cur.unseen)
+                        && (e_next.state != e_cur.state
+                            || e_next.attention != e_cur.attention
+                            || e_next.unseen != e_cur.unseen)
                     {
                         return Err(format!(
                             "I3: osc7501 overwrote extension-authoritative agent {:?}",
@@ -583,11 +595,23 @@ fn exhaustive_bfs_core_invariants_hold() {
                 ));
             }
 
+            // I7: `attention` is only populated while `state == Some(Waiting)`
+            // (plain `waiting` / `Blocked(None)` legitimately has `attention == None`).
+            if let Some(e) = next.entry
+                && e.attention.is_some()
+                && e.state != Some(AgentState::Waiting)
+            {
+                return Err(format!(
+                    "I7: attention {:?} persisted on non-waiting state {:?}",
+                    e.attention, e.state
+                ));
+            }
+
             Ok(())
         })
         .expect("core formal invariants must hold");
         eprintln!(
-            "[formal-verify] {cfg:?}: verified {states} reachable states, {transitions} transitions (I1, I2, I3, I4, I6 PASS)"
+            "[formal-verify] {cfg:?}: verified {states} reachable states, {transitions} transitions (I1, I2, I3, I4, I6, I7 PASS)"
         );
     }
 }

@@ -21,6 +21,7 @@ Kumu 的每个窗格是一个独立终端。你可以读取相邻窗格输出、
 kumu panes                                     # 列出所有窗格
 kumu pane read right --history 200 --tail 60   # 读取右侧窗格
 kumu pane scroll up right                      # 翻全屏 TUI（OpenCode / Claude）
+kumu pane key right esc                        # 按一个键（esc/tab/ctrl-c/方向键）
 kumu pane split right --agent codex --prompt "review 当前改动"
 kumu pane send right - <<'EOF'                 # 多行文本走 stdin，无需转义
 把 `parse_config` 的返回值也判空，$HOME 相关的逻辑别动
@@ -35,7 +36,7 @@ kumu pane close right
 
 - **目标定位**：支持相对位置（`right` / `left` / `up` / `down`）、`focused`、`current` / `self`，或 `kumu panes` 里的数字 id。
 - **拆分新 Agent**：方向仅支持 `right` / `down`；新建时**不会抢走当前键盘焦点**。派发任务直接带 `--prompt`，Kumu 会等新 Agent 画出输入框后再提交。
-- **发消息**：`pane send` **只接受 Agent 窗格**，普通 shell 窗格会被拒绝（防止误执行 shell 命令）。带反引号、`$`、多行或代码块时用 `-` 从 stdin 读，不要手工拼引号。
+- **发消息/按键**：`pane send` 和 `pane key` **只接受 Agent 窗格**，普通 shell 窗格会被拒绝（防止误执行 shell 命令）。带反引号、`$`、多行或代码块时用 `-` 从 stdin 读，不要手工拼引号。
 - **等待完成**：派发或追加消息后用 `kumu pane wait` 阻塞等待，不要反复 `pane read` 轮询。默认 110 秒；需要更久时显式传 `--timeout`，并同时把工具自身的命令超时设到比它稍大（Claude Code 的 Bash 默认 120 秒，传 `timeout` 参数）。向已有 Agent 追加消息后加 `--next` 等下一轮终态。
 - **全屏 TUI 翻页**：OpenCode / Claude Code 等全屏 TUI 超出当前屏时，先 `pane scroll` 再 `pane read`。
 - **关闭窗格**：默认拒绝关闭调用方自身；确需关闭时显式传 `--self`。

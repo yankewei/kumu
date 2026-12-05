@@ -4348,6 +4348,8 @@ dependencies = [
  "gpui-fast-platform",
  "gpui-updater-core",
  "jsonc-parser",
+ "kumu-core",
+ "kumu-protocol",
  "libc",
  "merman",
  "nsh-base",
@@ -4364,6 +4366,34 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tungstenite",
+]
+
+[[package]]
+name = "kumu-core"
+version = "0.1.63"
+dependencies = [
+ "chrono",
+ "futures",
+ "ghostty-sys",
+ "jsonc-parser",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "portable-pty",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "kumu-protocol"
+version = "0.1.63"
+dependencies = [
+ "kumu-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

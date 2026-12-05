@@ -11,7 +11,7 @@
 # The binary embeds its assets (rust-embed), so the bundle is just the
 # executable, the Info.plist and the .icns. Agents are still discovered at
 # runtime; if one is not on the GUI-launched PATH, set OMP_BIN / OPENCODE_BIN /
-# CODEX_BIN / CLAUDE_BIN / PI_BIN (src/agent/config.rs).
+# CODEX_BIN / CLAUDE_BIN / PI_BIN (crates/kumu-core/src/agent/config.rs).
 #
 # Signing: set CODESIGN_IDENTITY to a "Developer ID Application: …" identity
 # for a locally signed bundle (hardened runtime). Unset / "-" keeps an ad-hoc
