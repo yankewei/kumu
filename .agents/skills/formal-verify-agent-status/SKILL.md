@@ -14,12 +14,12 @@ Kumu receives asynchronous status signals for the same terminal pane from three 
 
 ## Coverage & sync commit
 
-- **Sync commit:** `f3dfe07f392efd80860ef13d3a8c230e958720df`
+- **Sync commit:** `1c60ccd8f5baa9fadec358ad7412cf0f3503b407`
 - **Covered files and functions:**
   - `src/ui/home/agents.rs`: `AgentEntry`, `resolve_program_status_agent`, `should_activate_osc7501`, `should_remove_shell_entry_on_clear`, `accepts_status`, `should_suppress_hook_attention`, `osc7501_status_signal`, `unseen_after_status`, `AgentEntry::switch_agent`, and the state-transition logic of `KumuApp::note_agent_status`, `KumuApp::note_program_status`, `KumuApp::reconcile_shell_agents`, `KumuApp::acknowledge_pane`.
   - `crates/kumu-core/src/agent/registry.rs`: `id_for`, `prefers_integration_status`.
   - `crates/kumu-core/src/agent/status.rs`: `AgentState`, `AttentionKind`, `StatusSignal`, `StatusSource`.
-- **When a change touches covered code:** Check `git log f3dfe07f392efd80860ef13d3a8c230e958720df..HEAD -- src/ui/home/agents.rs crates/kumu-core/src/agent/registry.rs crates/kumu-core/src/agent/status.rs`. If any covered function changed, re-run the check, update `step()` in `agents_formal_verify.rs` if the control flow in `KumuApp::note_*` changed intentionally, and advance the sync commit above **only** after confirming the model still matches the code at the new commit.
+- **When a change touches covered code:** Check `git log 1c60ccd8f5baa9fadec358ad7412cf0f3503b407..HEAD -- src/ui/home/agents.rs crates/kumu-core/src/agent/registry.rs crates/kumu-core/src/agent/status.rs`. If any covered function changed, re-run the check, update `step()` in `agents_formal_verify.rs` if the control flow in `KumuApp::note_*` changed intentionally, and advance the sync commit above **only** after confirming the model still matches the code at the new commit.
 
 ## Properties verified
 
@@ -58,7 +58,7 @@ cargo test --bin kumu ui::home::agents::formal_verify -- --include-ignored --noc
    - If the real code follows the exact same path and produces the bad state, it is a **real bug** — fix the product code or report the finding without weakening the invariant.
    - If `KumuApp::note_*` was intentionally changed and `step()` in `agents_formal_verify.rs` no longer matches it, update `step()` to mirror the new code, re-run, and update the sync commit.
 
-## Known findings at sync commit `f3dfe07f392efd80860ef13d3a8c230e958720df`
+## Known findings at sync commit `1c60ccd8f5baa9fadec358ad7412cf0f3503b407`
 
-- **I1, I2, I3, I4, I6:** Pass across all reachable states and transitions.
+- **I1, I2, I3, I4, I6, I7:** Pass across all reachable states and transitions.
 - **I5 (`exhaustive_bfs_i5_launched_agent_identity_preserved`):** Fails on the current code (reported as a finding; product code intentionally left untouched). When a launched `claude` pane receives an `OSC 777 Integration` status signal reporting `agent = "codex"` (e.g. a nested agent or stray hook), `note_agent_status` (`src/ui/home/agents.rs:451-512`) bypasses `accepts_status` because `existing.agent != resolved_agent` and `ensure_agent_entry` (`src/ui/home/agents.rs:411-436`) prioritizes `id_for(reported_agent)` over `launched`, calling `entry.switch_agent("codex")` and hijacking the launched pane (unlike `note_program_status`, which guards launched panes in `resolve_program_status_agent`).
