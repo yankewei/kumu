@@ -5,3 +5,10 @@ __pycache__/
 
 # Agent artifacts published into the project root
 .kumu/
+
+# Xcode / SwiftPM (mobile/ios)
+DerivedData/
+*.xcuserstate
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+.swiftpm/
