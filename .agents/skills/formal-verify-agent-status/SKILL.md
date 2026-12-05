@@ -18,7 +18,7 @@ Kumu receives asynchronous status signals for the same terminal pane from three 
 - **Covered files and functions:**
   - `src/ui/home/agents.rs`: `AgentEntry`, `resolve_program_status_agent`, `should_activate_osc7501`, `should_remove_shell_entry_on_clear`, `accepts_status`, `should_suppress_hook_attention`, `osc7501_status_signal`, `unseen_after_status`, `AgentEntry::switch_agent`, and the state-transition logic of `KumuApp::note_agent_status`, `KumuApp::note_program_status`, `KumuApp::reconcile_shell_agents`, `KumuApp::acknowledge_pane`.
   - `crates/kumu-core/src/agent/registry.rs`: `id_for`, `prefers_integration_status`.
-  - `crates/kumu-core/src/agent/status.rs`: `AgentState`, `StatusSignal`, `StatusSource`.
+  - `crates/kumu-core/src/agent/status.rs`: `AgentState`, `AttentionKind`, `StatusSignal`, `StatusSource`.
 - **When a change touches covered code:** Check `git log f3dfe07f392efd80860ef13d3a8c230e958720df..HEAD -- src/ui/home/agents.rs crates/kumu-core/src/agent/registry.rs crates/kumu-core/src/agent/status.rs`. If any covered function changed, re-run the check, update `step()` in `agents_formal_verify.rs` if the control flow in `KumuApp::note_*` changed intentionally, and advance the sync commit above **only** after confirming the model still matches the code at the new commit.
 
 ## Properties verified
@@ -27,14 +27,15 @@ Kumu receives asynchronous status signals for the same terminal pane from three 
 |---|---|---|
 | **I1** | `unseen` is never `true` when `state` is `None` (idle) or `Some(Running)`. | Sidebar/tab shows a stuck unread dot for an idle or actively running agent. |
 | **I2** | An OSC 7501 `Clear` or anonymous (`app == ""`) report never flips `osc7501_active` from `false` to `true`. | A nested tool or empty clear silently disables Hook updates for the rest of the pane's lifetime. |
-| **I3** | Single-source authority: once the preferred transport is active (`OSC 7501` for hook agents like `claude`/`codex`; `Integration` for extension agents like `opencode`), the secondary transport cannot overwrite `state` or `unseen`, and hook alert suppression matches authority. | Status ping-pongs between two transports or fires duplicate macOS notifications. |
+| **I3** | Single-source authority: once the preferred transport is active (`OSC 7501` for hook agents like `claude`/`codex`; `Integration` for extension agents like `opencode`), the secondary transport cannot overwrite `state`, `attention`, or `unseen`, and hook alert suppression matches authority. | Status ping-pongs between two transports or fires duplicate macOS notifications. |
 | **I4** | On a shell pane, an untracked (`process_tracked == false`) `osc7501_active` entry is removed on matching OSC 7501 `Clear`; launched or process-tracked entries are never removed by `Clear`. | Exited SSH/tmux agents stay pinned as zombie idle rows in the sidebar, or live launched agents vanish. |
 | **I5** | On a launched agent pane (`launched = Some(L)`), `entry.agent` always remains `L` regardless of OSC 7501 or OSC 777 reports from other agents. | A nested agent (e.g. `codex` run inside a `claude` pane) hijacks the pane's identity and wipes its `osc7501_active` authority. |
 | **I6** | Repeating an already-acknowledged actionable state (`Waiting`/`Completed`/`Failed`) never resurrects `unseen = true`, even while unattended. | Dismissed badges keep coming back on repeated hook/OSC ticks. |
+| **I7** | `attention` is only `Some(_)` while `state == Some(Waiting)` (plain `waiting` or `Blocked(None)` may leave `attention == None`). | Stale permission/input tags leak onto running, completed, failed, or idle panes in the Inbox. |
 
 ## Scope, bounds, and assumptions
 
-- **Bounds:** Single pane explored across 3 configurations (`Launched(Claude)`, `Launched(OpenCode)`, `Shell`), 3 representative agents (`claude`, `codex`, `opencode`) plus non-agent tool `"cargo"` and empty `""`, all 6 `ProgramState` values, all 7 `StatusSignal` values, both `attended` booleans, `ProcessWatcher` detection, and `Acknowledge`.
+- **Bounds:** Single pane explored across 3 configurations (`Launched(Claude)`, `Launched(OpenCode)`, `Shell`), 3 representative agents (`claude`, `codex`, `opencode`) plus non-agent tool `"cargo"` and empty `""`, all 6 `ProgramState` values (plus all `ProgramBlockKind` variants on `Blocked`), all 9 `StatusSignal` values (including `Waiting(Permission)` and `Waiting(Input)`), both `attended` booleans, `ProcessWatcher` detection, and `Acknowledge`.
 - **Out of scope:** Multi-pane interactions, wall-clock 2-second alert deduplication (`OSC7501_ALERT_DEDUPE`), title priority (`session_title` / `prompt_title` / `osc_title`), and GPUI view repaint scheduling (`sync_pane_agent_status`).
 
 ## How to run

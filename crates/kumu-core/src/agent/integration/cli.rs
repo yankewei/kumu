@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::non_empty_env_path;
 use crate::agent::launch::{SESSION_PREFIX, clean_session};
 use crate::agent::status::{
-    AgentState, STATUS_PREFIX, StatusSignal, TITLE_PREFIX, TITLE_PROMPT_PREFIX,
+    AgentState, AttentionKind, STATUS_PREFIX, StatusSignal, TITLE_PREFIX, TITLE_PROMPT_PREFIX,
     clean_reported_title,
 };
 use crate::term::SESSION_TOKEN_ENV;
@@ -138,7 +138,8 @@ pub(super) fn notification_status(
         "resume" => Some(StatusSignal::Resume),
         "idle" => Some(StatusSignal::Idle),
         "exited" => Some(StatusSignal::Exited),
-        "permission" | "input" | "ask" => Some(StatusSignal::Active(AgentState::Waiting)),
+        "permission" => Some(StatusSignal::Waiting(AttentionKind::Permission)),
+        "input" | "ask" => Some(StatusSignal::Waiting(AttentionKind::Input)),
         "failed" => Some(StatusSignal::Active(AgentState::Failed)),
         "complete" if agent == "agy" => match agy_termination(payload) {
             Some("USER_CANCELED") => Some(StatusSignal::Idle),

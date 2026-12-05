@@ -21,4 +21,4 @@ pub mod status;
 
 pub use config::{executable, installed, installed_with_shell_env};
 pub use registry::{AGENTS, id_for, prefers_integration_status};
-pub use status::{AgentState, StatusSignal, StatusSource};
+pub use status::{AgentState, AttentionKind, StatusSignal, StatusSource};

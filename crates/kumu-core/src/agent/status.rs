@@ -2,9 +2,11 @@
 //!
 //! They travel as notification-shaped OSCs so every hook and native extension
 //! reuses the same transport:
-//! - `\x1b]777;notify;<agent>;kumu-status:<running|waiting|completed|failed|resume|idle|exited>\x07`
+//! - `\x1b]777;notify;<agent>;kumu-status:<running|waiting|waiting:permission|waiting:input|completed|failed|resume|idle|exited>\x07`
 //! - `\x1b]777;notify;<agent>;kumu-title:<session title>\x07`
 //! - `\x1b]777;notify;<agent>;kumu-title:prompt:<first prompt>\x07`
+
+use serde::{Deserialize, Serialize};
 
 /// Marks a notification-shaped OSC as an agent status update rather than a
 /// user-facing alert.
@@ -80,10 +82,42 @@ pub enum StatusSource {
     Integration,
 }
 
+/// Why a waiting agent needs the user's attention.
+///
+/// Protocol v1 distinguishes only `permission` (tool/action approval) and
+/// `input` (questions, forms, or interactive prompts; OSC 7501 `Auth` blocks
+/// also fold into `input`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttentionKind {
+    Permission,
+    Input,
+}
+
+impl AttentionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Permission => "permission",
+            Self::Input => "input",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "permission" => Some(Self::Permission),
+            "input" => Some(Self::Input),
+            _ => None,
+        }
+    }
+}
+
 /// Wire-level status signal sent on `kumu-status:`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusSignal {
     Active(AgentState),
+    /// Agent is waiting on the user for a specific kind of attention
+    /// (`waiting:permission` or `waiting:input`).
+    Waiting(AttentionKind),
     /// Only moves a `Waiting` agent back to `Running` (e.g. after a permission
     /// approval or question answer), without disturbing other states.
     Resume,
@@ -99,6 +133,8 @@ impl StatusSignal {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Active(state) => state.as_str(),
+            Self::Waiting(AttentionKind::Permission) => "waiting:permission",
+            Self::Waiting(AttentionKind::Input) => "waiting:input",
             Self::Resume => "resume",
             Self::Idle => "idle",
             Self::Exited => "exited",
@@ -110,7 +146,15 @@ impl StatusSignal {
             "resume" => Some(Self::Resume),
             "idle" => Some(Self::Idle),
             "exited" => Some(Self::Exited),
-            other => AgentState::parse(other).map(Self::Active),
+            other => {
+                if let Some(kind) = other
+                    .strip_prefix("waiting:")
+                    .and_then(AttentionKind::parse)
+                {
+                    return Some(Self::Waiting(kind));
+                }
+                AgentState::parse(other).map(Self::Active)
+            }
         }
     }
 }
@@ -229,6 +273,8 @@ mod tests {
         for signal in [
             StatusSignal::Active(AgentState::Running),
             StatusSignal::Active(AgentState::Waiting),
+            StatusSignal::Waiting(AttentionKind::Permission),
+            StatusSignal::Waiting(AttentionKind::Input),
             StatusSignal::Active(AgentState::Completed),
             StatusSignal::Active(AgentState::Failed),
             StatusSignal::Resume,
@@ -238,6 +284,7 @@ mod tests {
             assert_eq!(StatusSignal::parse(signal.as_str()), Some(signal));
         }
         assert_eq!(StatusSignal::parse("unknown"), None);
+        assert_eq!(StatusSignal::parse("waiting:unknown"), None);
         let mut states = [
             AgentState::Completed,
             AgentState::Failed,

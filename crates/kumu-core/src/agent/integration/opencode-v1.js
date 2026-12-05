@@ -63,11 +63,11 @@ export const KumuNotifications = async ({ client }) => {
         }
         if (event.type === "permission.asked" || event.type === "permission.updated") {
           message = "需要你确认操作权限";
-          state = "waiting";
+          state = "waiting:permission";
         }
         if (event.type === "question.asked") {
           message = "需要你输入、确认或选择";
-          state = "waiting";
+          state = "waiting:input";
         }
         if (!message) return;
         const session = await rootSession(id);

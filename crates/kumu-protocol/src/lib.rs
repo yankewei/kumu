@@ -8,6 +8,7 @@
 //! TODO(M1): move the serde DTOs out of `kumu-core` so this crate does not
 //! depend on the runtime.
 
+pub use kumu_core::agent::AttentionKind;
 pub use kumu_core::control::{
     ArtifactNotifyResult, CloseResult, ControlError, PaneContent, PaneSummary, PaneTarget, Request,
     RequestLine, ScrollDirection, ScrollResult, SendResult, SplitResult, WaitResult,
@@ -54,23 +55,6 @@ pub struct RpcNotification {
     pub method: String,
     #[serde(default)]
     pub params: serde_json::Value,
-}
-
-/// Agent attention kinds surfaced to the Inbox.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AttentionKind {
-    Permission,
-    Input,
-}
-
-impl AttentionKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Permission => "permission",
-            Self::Input => "input",
-        }
-    }
 }
 
 /// Why a pane is being surfaced to the user.

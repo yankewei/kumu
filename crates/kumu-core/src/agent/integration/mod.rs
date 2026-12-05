@@ -518,7 +518,7 @@ mod tests {
     };
     use super::hooks::{MARKER, agy_hook, edit_cursor_hooks, edit_hooks};
     use super::*;
-    use crate::agent::status::{AgentState, StatusSignal};
+    use crate::agent::status::{AgentState, AttentionKind, StatusSignal};
 
     #[test]
     fn a_conversation_id_travels_as_a_silent_osc() {
@@ -540,6 +540,14 @@ mod tests {
         assert_eq!(
             status_sequence("codex", StatusSignal::Active(AgentState::Waiting)),
             "\x1b]777;notify;codex;kumu-status:waiting\x07"
+        );
+        assert_eq!(
+            status_sequence("claude", StatusSignal::Waiting(AttentionKind::Permission)),
+            "\x1b]777;notify;claude;kumu-status:waiting:permission\x07"
+        );
+        assert_eq!(
+            status_sequence("claude", StatusSignal::Waiting(AttentionKind::Input)),
+            "\x1b]777;notify;claude;kumu-status:waiting:input\x07"
         );
         assert_eq!(
             status_sequence("claude", StatusSignal::Resume),
@@ -566,7 +574,15 @@ mod tests {
         );
         assert_eq!(
             notification_status("claude", "permission", None),
-            Some(StatusSignal::Active(AgentState::Waiting))
+            Some(StatusSignal::Waiting(AttentionKind::Permission))
+        );
+        assert_eq!(
+            notification_status("claude", "input", None),
+            Some(StatusSignal::Waiting(AttentionKind::Input))
+        );
+        assert_eq!(
+            notification_status("claude", "ask", None),
+            Some(StatusSignal::Waiting(AttentionKind::Input))
         );
         assert_eq!(notification_status("claude", "session", None), None);
         assert_eq!(

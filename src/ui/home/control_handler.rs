@@ -963,9 +963,10 @@ impl KumuApp {
                 .and_then(|entry| entry.state)
                 .map(|state| state.as_str().to_string())
                 .unwrap_or_else(|| "idle".to_string()),
-            // Permission vs. input is refined once the hook payload is wired
-            // through; until then `waiting` is all the Inbox needs.
-            attention: None,
+            attention: entry
+                .filter(|entry| entry.state == Some(crate::agent::AgentState::Waiting))
+                .and_then(|entry| entry.attention)
+                .map(|kind| kind.as_str().to_string()),
             unread: entry.is_some_and(|entry| entry.unseen),
             cols: snapshot
                 .cells

@@ -142,7 +142,7 @@ export default function (pi) {
         ctx.ui[method] = function (...args) {
           const active = ompBusy;
           if (active) {
-            notifyStatus("Oh My Pi", "waiting");
+            notifyStatus("Oh My Pi", "waiting:input");
             notify("Oh My Pi", "需要你输入、确认或选择");
           }
           const result = original.apply(this, args);
@@ -198,7 +198,7 @@ export default function (pi) {
   // covers dialogs without monkey-patching the UI object.
   pi.on("ui_prompt_start", (_event, ctx) => {
     if (interactivePi(ctx)) {
-      notifyStatus("Pi", "waiting");
+      notifyStatus("Pi", "waiting:input");
       notify("Pi", "需要你输入、确认或选择");
     }
   });
@@ -242,14 +242,14 @@ export default function (pi) {
   });
   pi.on("tool_approval_requested", (_event, ctx) => {
     if (interactiveOmp(ctx)) {
-      notifyStatus("Oh My Pi", "waiting");
+      notifyStatus("Oh My Pi", "waiting:permission");
       notify("Oh My Pi", "需要你输入、确认或选择");
     }
   });
   pi.on("tool_call", (event, ctx) => {
     if (!interactiveOmp(ctx)) return;
     if (["ask", "ask_user", "ask_user_question", "question"].includes(event?.toolName)) {
-      notifyStatus("Oh My Pi", "waiting");
+      notifyStatus("Oh My Pi", "waiting:input");
       notify("Oh My Pi", "需要你输入、确认或选择");
     }
   });

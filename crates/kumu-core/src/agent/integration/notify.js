@@ -3,7 +3,17 @@ import tty from "node:tty";
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{1,128}$/;
-const VALID_STATES = new Set(["running", "waiting", "completed", "failed", "resume", "idle", "exited"]);
+const VALID_STATES = new Set([
+  "running",
+  "waiting",
+  "waiting:permission",
+  "waiting:input",
+  "completed",
+  "failed",
+  "resume",
+  "idle",
+  "exited",
+]);
 const MAX_TITLE_CHARS = 160;
 
 function sanitize(value) {
@@ -26,7 +36,8 @@ export function notifySession(agent, session) {
 }
 
 // The sidebar's active state, on the same silent channel as session updates.
-// Supports the four active states plus `resume` (waiting -> running) and `idle`.
+// Supports the four active states (plus `waiting:permission` / `waiting:input`),
+// `resume` (waiting -> running), `idle`, and `exited`.
 export function notifyStatus(agent, state) {
   if (!VALID_STATES.has(state)) return;
   notify(agent, `kumu-status:${state}`);

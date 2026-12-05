@@ -99,7 +99,7 @@ test("Pi uses ui_prompt_start/end and reports prompt titles", async () => {
   handlers.agent_start({}, ctx);
   handlers.ui_prompt_start({ kind: "confirm" }, ctx);
   assert.match(messages.at(-1), /需要你输入、确认或选择/);
-  assert.match(statuses().at(-1), /kumu-status:waiting/);
+  assert.match(statuses().at(-1), /kumu-status:waiting:input/);
   assert.equal(await ui.confirm(), true, "the dialog still runs");
   handlers.ui_prompt_end({}, ctx);
   assert.match(statuses().at(-1), /kumu-status:resume/);
@@ -121,6 +121,7 @@ test("OMP keeps its intermediate agent_end filtering and dialog bridge", async (
   handlers.agent_start({}, ctx);
   handlers.tool_approval_requested({}, ctx);
   assert.match(messages.at(-1), /需要你输入、确认或选择/);
+  assert.match(statuses().at(-1), /kumu-status:waiting:permission/);
   messages = [];
   assert.equal(await ctx.ui.confirm("Approval", "Proceed?"), false);
   await Promise.resolve();
@@ -190,6 +191,8 @@ test("OpenCode 2 scopes events to root sessions and cleans up subscriptions", ()
     "a sub-session is never reported as the pane's conversation",
   );
   assert.ok(titles().some((message) => message.includes("kumu-title:Global agent list")));
+  assert.ok(statuses().some((message) => message.includes("kumu-status:waiting:permission")));
+  assert.ok(statuses().some((message) => message.includes("kumu-status:waiting:input")));
   assert.ok(statuses().some((message) => message.includes("kumu-status:resume")));
   assert.ok(statuses().some((message) => message.includes("kumu-status:idle")));
   cleanup();
@@ -312,6 +315,8 @@ test("OpenCode 1 distinguishes completion, questions, permissions and failures",
   assert.equal(visible().length, 4);
   assert.match(visible()[0], /已完成/);
   assert.match(visible()[3], /失败/);
+  assert.ok(statuses().some((message) => message.includes("kumu-status:waiting:permission")));
+  assert.ok(statuses().some((message) => message.includes("kumu-status:waiting:input")));
   assert.equal(
     messages.filter((message) => message.includes("kumu-session:root")).length,
     6,

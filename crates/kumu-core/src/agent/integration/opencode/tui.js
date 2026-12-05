@@ -122,7 +122,7 @@ export default {
         const session = relevantSession(event?.data?.sessionID);
         if (!session) return;
         reportTitle(session);
-        notifyStatus("OpenCode", "waiting");
+        notifyStatus("OpenCode", "waiting:permission");
         notify("OpenCode", "需要你确认操作权限");
       }),
       ctx.data.on("permission.replied", (event) =>
@@ -132,7 +132,7 @@ export default {
         const session = relevantSession(event?.data?.form?.sessionID);
         if (!session) return;
         reportTitle(session);
-        notifyStatus("OpenCode", "waiting");
+        notifyStatus("OpenCode", "waiting:input");
         notify("OpenCode", "需要你输入、确认或选择");
       }),
       ctx.data.on("form.submitted", (event) =>
