@@ -56,6 +56,14 @@ pub struct History {
     pub commits: Arc<Vec<Commit>>,
 }
 
+/// One page of commit history (without commit bodies), newest first.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct HistoryPage {
+    pub branch: String,
+    pub commits: Vec<Commit>,
+    pub has_more: bool,
+}
+
 /// One file with changes that are not committed.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Change {
@@ -172,6 +180,117 @@ pub fn history(dir: &Path) -> Result<History, String> {
     })
 }
 
+/// Read one page of recent commit history without commit bodies, suitable for
+/// mobile / remote clients. `limit` is clamped to `1..=200` and `skip` to
+/// `0..=5000`.
+pub fn history_page(dir: &Path, limit: usize, skip: usize) -> Result<HistoryPage, String> {
+    const MAX_SKIP: usize = 5000;
+    let root = repo_root(dir)?;
+    let branch = current_branch(&root);
+    if skip >= MAX_SKIP {
+        return Ok(HistoryPage {
+            branch,
+            commits: Vec::new(),
+            has_more: false,
+        });
+    }
+    let limit = limit.clamp(1, 200);
+    let fetch_count = (limit + 1).to_string();
+    let skip_str = skip.to_string();
+    let output = match git_raw(
+        &root,
+        &[
+            "--no-optional-locks",
+            "log",
+            "-n",
+            &fetch_count,
+            "--skip",
+            &skip_str,
+            "-z",
+            "--date=short",
+            "--no-show-signature",
+            "--pretty=format:%H%x00%h%x00%D%x00%an%x00%ae%x00%cd%x00%s%x00%P",
+        ],
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            if git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err() {
+                return Ok(HistoryPage {
+                    branch,
+                    commits: Vec::new(),
+                    has_more: false,
+                });
+            }
+            return Err(error);
+        }
+    };
+    let mut fields = output.split(|byte| *byte == 0);
+    let mut commits = Vec::new();
+    while let Some(hash) = fields.next() {
+        if hash.is_empty() {
+            break;
+        }
+        let short = text(fields.next());
+        let refs = text(fields.next());
+        let author = text(fields.next());
+        let email = text(fields.next());
+        let date = text(fields.next());
+        let subject = text(fields.next());
+        let parents = text(fields.next());
+        commits.push(Commit {
+            hash: text(Some(hash)),
+            short,
+            refs: refs
+                .split(", ")
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect(),
+            author,
+            email,
+            date,
+            subject,
+            body: String::new(),
+            parents: parents.split_whitespace().count(),
+        });
+    }
+    let has_more = commits.len() > limit && skip.saturating_add(limit) < MAX_SKIP;
+    if commits.len() > limit {
+        commits.truncate(limit);
+    }
+    Ok(HistoryPage {
+        branch,
+        commits,
+        has_more,
+    })
+}
+
+/// Truncate `text` to at most `max_bytes` along a UTF-8 character boundary.
+/// Returns `(slice, truncated)`.
+pub fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+/// Validate that `rel` is a safe repository-relative path (no root, prefix, or
+/// `..` traversal components).
+pub fn is_safe_repo_rel_path(rel: &str) -> bool {
+    if rel.is_empty() {
+        return false;
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return false;
+    }
+    path.components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 /// The patch `hash` introduced, cut at [`MAX_PATCH_BYTES`].
 ///
 /// `--format=` leaves the commit message out and `-m --first-parent` gives a
@@ -185,12 +304,17 @@ pub fn commit_diff(dir: &Path, hash: &str) -> Result<Patch, String> {
     let root = repo_root(dir)?;
     let args: Vec<std::ffi::OsString> = [
         "--no-optional-locks",
+        "-c",
+        "core.quotePath=false",
         "show",
         "--format=",
         "--patch",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--no-show-signature",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         "-m",
         "--first-parent",
         "--end-of-options",
@@ -237,14 +361,27 @@ pub enum WorkingTreeDiffScope {
 
 /// The patch one uncommitted change introduced, cut at [`MAX_PATCH_BYTES`].
 pub fn change_diff(dir: &Path, change: &Change) -> Result<Patch, String> {
+    if !is_safe_repo_rel_path(&change.path) {
+        return Err("无效的文件路径".to_string());
+    }
+    if let Some(original) = &change.original
+        && !is_safe_repo_rel_path(original)
+    {
+        return Err("无效的原文件路径".to_string());
+    }
     let root = repo_root(dir)?;
     let untracked = change.status == '?';
     let mut args: Vec<std::ffi::OsString> = vec![
         "--no-optional-locks".into(),
+        "--literal-pathspecs".into(),
+        "-c".into(),
+        "core.quotePath=false".into(),
         "diff".into(),
         "--no-color".into(),
         "--no-ext-diff".into(),
         "--no-textconv".into(),
+        "--src-prefix=a/".into(),
+        "--dst-prefix=b/".into(),
     ];
     if untracked {
         args.push("--no-index".into());
@@ -1271,6 +1408,43 @@ mod tests {
         let plain = dir.join("not-a-repo");
         std::fs::create_dir_all(&plain).unwrap();
         assert_eq!(repo_branch(&plain), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn history_page_paginates_and_helpers_enforce_boundaries() {
+        let (dir, repo) = fixture();
+        for idx in 2..=4 {
+            std::fs::write(repo.join("f.txt"), format!("v{idx}\n")).unwrap();
+            git(&repo, &["add", "f.txt"]).unwrap();
+            git(&repo, &["commit", "-q", "-m", &format!("commit {idx}")]).unwrap();
+        }
+
+        let p1 = history_page(&repo, 2, 0).expect("page 1");
+        assert_eq!(p1.commits.len(), 2);
+        assert!(p1.has_more);
+        assert_eq!(p1.commits[0].subject, "commit 4");
+        assert!(p1.commits[0].body.is_empty());
+
+        let p2 = history_page(&repo, 2, 2).expect("page 2");
+        assert_eq!(p2.commits.len(), 2);
+        assert!(!p2.has_more);
+
+        let beyond = history_page(&repo, 2, 5000).expect("beyond cap");
+        assert!(beyond.commits.is_empty());
+        assert!(!beyond.has_more);
+
+        // UTF-8 boundary truncation with multi-byte Chinese characters.
+        let (cut, truncated) = truncate_utf8("你好世界", 5);
+        assert!(truncated);
+        assert_eq!(cut, "你");
+        assert_eq!(truncate_utf8("abc", 10), ("abc", false));
+
+        assert!(is_safe_repo_rel_path("src/remote/mod.rs"));
+        assert!(!is_safe_repo_rel_path("/etc/passwd"));
+        assert!(!is_safe_repo_rel_path("../secret"));
+        assert!(!is_safe_repo_rel_path(""));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

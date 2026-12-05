@@ -5,18 +5,21 @@ public enum KumuClientError: Error, LocalizedError {
     case notConnected
     case disconnected(String)
     case missingResult
+    case timedOut
     case rpc(RpcErrorPayload)
 
     public var errorDescription: String? {
         switch self {
         case .invalidURL:
-            return "Invalid host or port."
+            return "主机地址或端口无效。"
         case .notConnected:
-            return "Not connected to Kumu host."
+            return "尚未连接到桌面端 Kumu。"
         case .disconnected(let reason):
-            return "Disconnected: \(reason)"
+            return "连接已断开：\(reason)"
         case .missingResult:
-            return "Empty RPC result from host."
+            return "桌面端返回了空结果。"
+        case .timedOut:
+            return "请求超时，请稍后重试。"
         case .rpc(let payload):
             return payload.message
         }
@@ -61,6 +64,7 @@ public actor KumuClient {
         config.waitsForConnectivity = false
         let urlSession = URLSession(configuration: config)
         let ws = urlSession.webSocketTask(with: request)
+        ws.maximumMessageSize = 4 * 1024 * 1024
         self.session = urlSession
         self.socket = ws
         ws.resume()
@@ -135,6 +139,79 @@ public actor KumuClient {
         try await call(method: "pane.key", params: PaneKeyParams(pane: paneId, key: key))
     }
 
+    // MARK: - Artifacts
+
+    public func artifactList(
+        projectId: Int64,
+        agent: String? = nil,
+        sessionId: String? = nil,
+        limit: Int? = 50
+    ) async throws -> ArtifactListResult {
+        try await call(
+            method: "artifact.list",
+            params: ArtifactListParams(project: projectId, agent: agent, sessionId: sessionId, limit: limit),
+            timeoutSeconds: 15
+        )
+    }
+
+    public func artifactGet(id: String) async throws -> ArtifactContentResult {
+        try await call(
+            method: "artifact.get",
+            params: ArtifactIdParams(id: id),
+            timeoutSeconds: 15
+        )
+    }
+
+    public func artifactOpen(id: String) async throws -> ArtifactOpenResult {
+        try await call(
+            method: "artifact.open",
+            params: ArtifactIdParams(id: id),
+            timeoutSeconds: 10
+        )
+    }
+
+    public func artifactClose(handleId: String) async throws -> ArtifactCloseResult {
+        try await call(
+            method: "artifact.close",
+            params: ArtifactCloseParams(handleId: handleId),
+            timeoutSeconds: 5
+        )
+    }
+
+    // MARK: - Git
+
+    public func gitChanges(projectId: Int64, limit: Int? = 1000) async throws -> GitChangesResult {
+        try await call(
+            method: "git.changes",
+            params: GitChangesParams(project: projectId, limit: limit),
+            timeoutSeconds: 20
+        )
+    }
+
+    public func gitDiff(projectId: Int64, path: String, staged: Bool) async throws -> GitDiffResult {
+        try await call(
+            method: "git.diff",
+            params: GitDiffParams(project: projectId, path: path, staged: staged),
+            timeoutSeconds: 20
+        )
+    }
+
+    public func gitLog(projectId: Int64, limit: Int = 50, offset: Int = 0) async throws -> GitLogResult {
+        try await call(
+            method: "git.log",
+            params: GitLogParams(project: projectId, limit: limit, offset: offset),
+            timeoutSeconds: 20
+        )
+    }
+
+    public func gitCommitDiff(projectId: Int64, hash: String) async throws -> GitCommitDiffResult {
+        try await call(
+            method: "git.commitDiff",
+            params: GitCommitDiffParams(project: projectId, hash: hash),
+            timeoutSeconds: 20
+        )
+    }
+
     /// Send raw terminal input bytes (UTF-8 or VT escape sequences) over Binary frame.
     public func sendInput(paneId: UInt64, bytes: Data) async throws {
         guard let socket else { throw KumuClientError.notConnected }
@@ -145,7 +222,8 @@ public actor KumuClient {
 
     private func call<Params: Encodable, ResultType: Decodable>(
         method: String,
-        params: Params
+        params: Params,
+        timeoutSeconds: Double = 15
     ) async throws -> ResultType {
         guard let socket else { throw KumuClientError.notConnected }
         let id = nextId
@@ -156,6 +234,13 @@ public actor KumuClient {
         guard let text = String(data: data, encoding: .utf8) else {
             throw KumuClientError.missingResult
         }
+
+        let timeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            guard !Task.isCancelled else { return }
+            await self?.failPending(id: id, error: KumuClientError.timedOut)
+        }
+        defer { timeoutTask.cancel() }
 
         let rawResponse: Data = try await withCheckedThrowingContinuation { continuation in
             pending[id] = continuation

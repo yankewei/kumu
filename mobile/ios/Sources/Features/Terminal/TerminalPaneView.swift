@@ -1,161 +1,605 @@
 import SwiftUI
 
+private enum PaneMode: String, CaseIterable, Identifiable {
+    case terminal
+    case artifacts
+    case git
+
+    var id: String { rawValue }
+}
+
 struct TerminalPaneView: View {
     @Bindable var appState: AppState
     let initialPane: PaneSummary
 
+    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var isComposeFocused: Bool
+
+    @State private var activePaneId: UInt64
+    @State private var paneMode: PaneMode = .terminal
     @State private var controller = TerminalController()
-    @State private var fontSize: CGFloat = 11
     @State private var isAttaching = true
     @State private var isAttached = false
     @State private var errorMessage: String?
-    @State private var sizeLabel: String = ""
+    @State private var sizeLabel = ""
     @State private var lastSentSize: (cols: Int, rows: Int)?
     @State private var resizeTask: Task<Void, Never>?
     @State private var composeText = ""
+    @State private var pinchBaseFontSize: Double?
+    @State private var showFontSizeToast = false
+    @State private var fontToastTask: Task<Void, Never>?
+
+    // In-terminal Artifacts & Git state
+    @State private var artifactList: ArtifactListResult?
+    @State private var isLoadingArtifacts = false
+    @State private var artifactError: String?
+    @State private var selectedArtifact: ArtifactMeta?
+
+    @State private var gitChanges: GitChangesResult?
+    @State private var gitCommits: [GitCommit] = []
+    @State private var gitBranch = ""
+    @State private var gitIsRepo = true
+    @State private var hasMoreCommits = false
+    @State private var isLoadingGitChanges = false
+    @State private var isLoadingGitCommits = false
+    @State private var gitError: String?
+    @State private var selectedDiff: DiffTarget?
+
+    init(appState: AppState, initialPane: PaneSummary) {
+        self.appState = appState
+        self.initialPane = initialPane
+        _activePaneId = State(initialValue: initialPane.id)
+    }
 
     private var livePane: PaneSummary {
-        appState.panes.first(where: { $0.id == initialPane.id }) ?? initialPane
+        appState.panes.first(where: { $0.id == activePaneId }) ?? initialPane
+    }
+
+    private var terminalBgColor: Color {
+        Color(uiColor: KumuTheme.terminalBackground(for: colorScheme == .dark ? .dark : .light))
+    }
+
+    private var otherPanes: [PaneSummary] {
+        appState.sortedPanes.filter { $0.id != activePaneId }
+    }
+
+    private var attachTaskKey: String {
+        "\(activePaneId)-\(appState.reconnectGeneration)"
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if let errorMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                    Text(errorMessage)
-                        .lineLimit(2)
-                    Spacer()
-                }
-                .font(.caption)
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.orange.opacity(0.14))
+            if !appState.isConnected {
+                disconnectedBanner
+            } else if let errorMessage {
+                errorBanner(errorMessage)
             }
 
+            paneModeBar
+
+            // Keep the full terminal + bottom composer mounted at a constant size
+            // underneath overlays so switching to Artifacts/Git never triggers a
+            // spurious `pane.resize` or TUI redraw.
             ZStack {
-                SwiftTermView(
-                    controller: controller,
-                    fontSize: fontSize,
-                    isInteractive: !livePane.exited,
-                    onResize: { cols, rows in
-                        scheduleResize(cols: cols, rows: rows)
-                    },
-                    onSendBytes: { data in
-                        sendRawBytes(data)
-                    }
-                )
-                .background(Color.white)
-
-                if isAttaching {
-                    ProgressView("Attaching...")
-                        .padding(14)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-                }
-            }
-
-            if !livePane.exited {
                 VStack(spacing: 0) {
-                    Divider()
-                    developerKeyBar
-                    Divider()
-                    composeBar
+                    ZStack {
+                        SwiftTermView(
+                            controller: controller,
+                            fontSize: CGFloat(appState.terminalFontSize),
+                            colorScheme: colorScheme,
+                            isInteractive: paneMode == .terminal && !livePane.exited && appState.isConnected,
+                            onResize: { cols, rows in
+                                scheduleResize(cols: cols, rows: rows)
+                            },
+                            onSendBytes: { data in
+                                sendRawBytes(data)
+                            }
+                        )
+                        .background(terminalBgColor)
+                        .gesture(pinchToZoomGesture)
+
+                        if isAttaching {
+                            VStack(spacing: 8) {
+                                ProgressView()
+                                Text("正在同步终端…")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 14)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+
+                        if showFontSizeToast {
+                            Text("\(Int(appState.terminalFontSize)) pt")
+                                .font(.subheadline.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                        }
+                    }
+
+                    if !livePane.exited {
+                        VStack(spacing: 0) {
+                            if livePane.isWaiting {
+                                Divider()
+                                waitingActionBar
+                                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                            }
+                            Divider()
+                            developerKeyBar
+                            Divider()
+                            composeBar
+                        }
+                        .background(.bar)
+                        .animation(.easeInOut(duration: 0.18), value: livePane.isWaiting)
+                    } else {
+                        HStack(spacing: 8) {
+                            Image(systemName: "stop.circle")
+                            Text("终端会话已退出")
+                            Spacer()
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(.bar)
+                    }
                 }
-                .background(.bar)
-            } else {
-                HStack {
-                    Image(systemName: "stop.circle")
-                    Text("Terminal session has exited")
-                    Spacer()
+                .allowsHitTesting(paneMode == .terminal)
+
+                if paneMode == .artifacts {
+                    PaneArtifactsView(
+                        result: artifactList,
+                        isLoading: isLoadingArtifacts,
+                        errorMessage: artifactError,
+                        onRefresh: { await loadArtifacts() },
+                        onSelect: { selectedArtifact = $0 }
+                    )
+                    .transition(.opacity)
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(.bar)
+
+                if paneMode == .git {
+                    PaneGitView(
+                        changes: gitChanges,
+                        commits: gitCommits,
+                        branch: gitBranch,
+                        isRepo: gitIsRepo,
+                        hasMoreCommits: hasMoreCommits,
+                        isLoadingChanges: isLoadingGitChanges,
+                        isLoadingCommits: isLoadingGitCommits,
+                        errorMessage: gitError,
+                        onRefreshChanges: { await loadGitChanges() },
+                        onLoadCommits: { reset in await loadGitCommits(reset: reset) },
+                        onSelectChange: { change in
+                            selectedDiff = .change(projectId: livePane.project, change: change)
+                        },
+                        onSelectCommit: { commit in
+                            selectedDiff = .commit(projectId: livePane.project, commit: commit)
+                        }
+                    )
+                    .transition(.opacity)
+                }
             }
         }
-        .navigationTitle(livePane.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                paneTitleMenu
+            }
             ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 12) {
-                    if !sizeLabel.isEmpty {
-                        Text(sizeLabel)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    Button {
-                        fontSize = max(8, fontSize - 1)
-                    } label: {
-                        Image(systemName: "textformat.size.smaller")
-                    }
-                    Button {
-                        fontSize = min(18, fontSize + 1)
-                    } label: {
-                        Image(systemName: "textformat.size.larger")
-                    }
-                }
+                moreActionsMenu
             }
         }
-        .task(id: initialPane.id) {
-            await attach()
+        .fullScreenCover(item: $selectedArtifact) { artifact in
+            ArtifactReaderView(
+                appState: appState,
+                artifact: artifact,
+                onDismiss: { selectedArtifact = nil }
+            )
+        }
+        .fullScreenCover(item: $selectedDiff) { target in
+            DiffViewerView(
+                appState: appState,
+                pane: livePane,
+                target: target,
+                onDismiss: { selectedDiff = nil },
+                onCommentSent: {
+                    selectedDiff = nil
+                    paneMode = .terminal
+                }
+            )
+        }
+        .onChange(of: paneMode) { _, mode in
+            if mode != .terminal {
+                dismissAllKeyboards()
+            }
+            if mode == .artifacts {
+                Task { await loadArtifacts() }
+            } else if mode == .git {
+                Task { await loadGitChanges() }
+            }
+        }
+        .task(id: attachTaskKey) {
+            await attach(paneId: activePaneId)
+            await loadArtifacts()
         }
         .onDisappear {
-            detach()
+            detach(paneId: activePaneId)
         }
     }
 
-    private var developerKeyBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                keyButton("Esc", key: "escape")
-                keyButton("Tab", key: "tab")
-                keyButton("Ctrl-C", key: "ctrl-c", tint: .red)
-                Divider().frame(height: 16)
-                keyButton("↑", key: "up")
-                keyButton("↓", key: "down")
-                keyButton("←", key: "left")
-                keyButton("→", key: "right")
-                keyButton("⏎", key: "enter", tint: .blue)
-                Divider().frame(height: 16)
+    private var paneModeBar: some View {
+        HStack(spacing: 0) {
+            modeSegment(.terminal, title: "终端", badge: nil, badgeColor: KumuTheme.accent)
+            modeSegment(
+                .artifacts,
+                title: "产物",
+                badge: artifactList.flatMap { $0.totalCount > 0 ? $0.totalCount : nil },
+                badgeColor: KumuTheme.accent
+            )
+            modeSegment(
+                .git,
+                title: "Git",
+                badge: gitChanges.flatMap { $0.totalCount > 0 ? $0.totalCount : nil },
+                badgeColor: KumuTheme.statusPermission
+            )
+        }
+        .padding(3)
+        .background(KumuTheme.secondarySurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.bar)
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+    }
+
+    private func modeSegment(_ mode: PaneMode, title: String, badge: Int?, badgeColor: Color) -> some View {
+        let isSelected = paneMode == mode
+        return Button {
+            guard paneMode != mode else { return }
+            Haptics.selection()
+            withAnimation(.easeInOut(duration: 0.14)) {
+                paneMode = mode
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                if let badge {
+                    Text("\(badge)")
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .foregroundStyle(badgeColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(badgeColor.opacity(0.15), in: Capsule())
+                }
+            }
+            .foregroundStyle(isSelected ? .primary : .secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(
+                isSelected ? KumuTheme.surface : Color.clear,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .shadow(color: isSelected ? Color.black.opacity(0.06) : .clear, radius: 2, y: 1)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Title & Toolbar
+
+    private var paneTitleMenu: some View {
+        Menu {
+            Section("当前终端") {
+                Label("\(livePane.displayTitle)（\(livePane.statusLabel)）", systemImage: "checkmark")
+            }
+
+            if !otherPanes.isEmpty {
+                Section("切换终端") {
+                    ForEach(otherPanes) { pane in
+                        Button {
+                            switchToPane(pane.id)
+                        } label: {
+                            HStack {
+                                Text("\(pane.displayTitle) · \(pane.projectName)")
+                                if pane.isAgent {
+                                    Text(pane.statusLabel)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            VStack(spacing: 1) {
+                HStack(spacing: 5) {
+                    if livePane.isAgent {
+                        StatusDot(pane: livePane, size: 6)
+                    }
+                    Text(livePane.displayTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if !otherPanes.isEmpty {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                Text(headerSubtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private var headerSubtitle: String {
+        var parts = [livePane.projectName]
+        if livePane.isAgent {
+            parts.append(livePane.statusLabel)
+        } else if let tab = livePane.tabName, !tab.isEmpty {
+            parts.append(tab)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var moreActionsMenu: some View {
+        Menu {
+            if !sizeLabel.isEmpty {
+                Section("终端尺寸 \(sizeLabel) · \(Int(appState.terminalFontSize)) pt") {
+                    Button {
+                        adjustFontSize(by: 1)
+                    } label: {
+                        Label("放大字号", systemImage: "textformat.size.larger")
+                    }
+                    .disabled(appState.terminalFontSize >= 20)
+
+                    Button {
+                        adjustFontSize(by: -1)
+                    } label: {
+                        Label("缩小字号", systemImage: "textformat.size.smaller")
+                    }
+                    .disabled(appState.terminalFontSize <= 9)
+
+                    if Int(appState.terminalFontSize) != 12 {
+                        Button {
+                            setFontSize(12)
+                        } label: {
+                            Label("恢复默认字号 (12 pt)", systemImage: "arrow.counterclockwise")
+                        }
+                    }
+                }
+            } else {
                 Button {
-                    controller.focusKeyboard()
+                    adjustFontSize(by: 1)
                 } label: {
-                    Label("Keys", systemImage: "keyboard")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
+                    Label("放大字号", systemImage: "textformat.size.larger")
+                }
+                Button {
+                    adjustFontSize(by: -1)
+                } label: {
+                    Label("缩小字号", systemImage: "textformat.size.smaller")
+                }
+            }
+
+            Divider()
+
+            Button {
+                Haptics.lightTap()
+                Task { await attach(paneId: activePaneId) }
+            } label: {
+                Label("重新同步画面", systemImage: "arrow.clockwise")
+            }
+
+            Button {
+                Haptics.lightTap()
+                controller.clearScreen()
+            } label: {
+                Label("清空本地缓冲", systemImage: "eraser")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .accessibilityLabel("终端选项")
+    }
+
+    // MARK: - Banners
+
+    private var disconnectedBanner: some View {
+        Button {
+            Haptics.lightTap()
+            Task { await appState.reconnectNow() }
+        } label: {
+            HStack(spacing: 8) {
+                if appState.isReconnecting {
+                    ProgressView().controlSize(.mini)
+                    Text("正在重新连接桌面端…")
+                } else {
+                    Image(systemName: "wifi.slash")
+                    Text("连接已断开，轻点重连")
+                }
+                Spacer()
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(KumuTheme.statusPermission)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(KumuTheme.statusPermission.opacity(0.14))
+        }
+        .buttonStyle(.plain)
+        .disabled(appState.isReconnecting)
+    }
+
+    private func errorBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+            Text(message)
+                .lineLimit(2)
+            Spacer()
+            Button {
+                errorMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+            }
+            .buttonStyle(.plain)
+        }
+        .font(.caption)
+        .foregroundStyle(KumuTheme.statusPermission)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(KumuTheme.statusPermission.opacity(0.14))
+    }
+
+    // MARK: - Contextual Waiting Quick Reply Bar
+
+    private var waitingActionBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    StatusDot(pane: livePane, size: 6)
+                    Text(livePane.statusLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(KumuTheme.statusColor(for: livePane))
+                }
+                .padding(.trailing, 2)
+
+                if livePane.attention == "permission" {
+                    quickReplyChip("允许 (y)", tint: KumuTheme.statusRunning, prominent: true) {
+                        sendQuickText("y")
+                    }
+                    quickReplyChip("拒绝 (n)", tint: KumuTheme.statusFailed) {
+                        sendQuickText("n")
+                    }
+                    quickReplyChip("1") { sendQuickText("1") }
+                    quickReplyChip("2") { sendQuickText("2") }
+                    quickReplyChip("Esc") { sendKey("escape") }
+                } else {
+                    quickReplyChip("1") { sendQuickText("1") }
+                    quickReplyChip("2") { sendQuickText("2") }
+                    quickReplyChip("3") { sendQuickText("3") }
+                    quickReplyChip("继续 (回车)", tint: KumuTheme.accent, prominent: true) {
+                        sendKey("enter")
+                    }
+                    quickReplyChip("Esc") { sendKey("escape") }
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
         }
+        .background(KumuTheme.statusColor(for: livePane).opacity(0.08))
+    }
+
+    private func quickReplyChip(
+        _ title: String,
+        tint: Color = .primary,
+        prominent: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            Haptics.mediumTap()
+            action()
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(prominent ? Color.white : tint)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(
+                    prominent ? tint : tint.opacity(0.14),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Developer Key Bar & Compose Bar
+
+    private var developerKeyBar: some View {
+        HStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    keyButton("Esc", key: "escape")
+                    keyButton("Tab", key: "tab")
+                    rawKeyButton("⇧Tab", bytes: Data("\u{1B}[Z".utf8))
+                    keyButton("Ctrl-C", key: "ctrl-c", tint: KumuTheme.statusFailed)
+                    rawKeyButton("Ctrl-D", bytes: Data([0x04]))
+                    Divider().frame(height: 16)
+                    keyButton("↑", key: "up")
+                    keyButton("↓", key: "down")
+                    keyButton("←", key: "left")
+                    keyButton("→", key: "right")
+                    keyButton("⏎", key: "enter", tint: KumuTheme.accent)
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, 8)
+                .padding(.vertical, 6)
+            }
+
+            Divider().frame(height: 20)
+
+            HStack(spacing: 4) {
+                Button {
+                    Haptics.lightTap()
+                    isComposeFocused = false
+                    controller.focusKeyboard()
+                } label: {
+                    Image(systemName: "keyboard")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 28)
+                        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("直连终端键盘")
+
+                Button {
+                    Haptics.lightTap()
+                    dismissAllKeyboards()
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, height: 28)
+                        .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("收起键盘")
+            }
+            .padding(.horizontal, 8)
+        }
     }
 
     private var composeBar: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            TextField("Reply or /command...", text: $composeText, axis: .vertical)
+            TextField("输入回复或 /命令…", text: $composeText, axis: .vertical)
+                .focused($isComposeFocused)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .font(.subheadline)
                 .lineLimit(1...4)
                 .submitLabel(.send)
                 .onSubmit {
                     sendCompose()
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(KumuTheme.secondarySurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             Button {
                 sendCompose()
             } label: {
                 Image(systemName: "arrow.up.circle.fill")
-                    .font(.title2)
+                    .font(.system(size: 30))
+                    .foregroundStyle(composeText.isEmpty ? Color.secondary.opacity(0.45) : KumuTheme.accent)
             }
-            .disabled(composeText.isEmpty)
+            .buttonStyle(.plain)
+            .disabled(composeText.isEmpty || !appState.isConnected)
+            .accessibilityLabel("发送")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
@@ -163,23 +607,186 @@ struct TerminalPaneView: View {
 
     private func keyButton(_ label: String, key: String, tint: Color = .primary) -> some View {
         Button {
+            Haptics.lightTap()
             sendKey(key)
         } label: {
             Text(label)
                 .font(.caption.monospaced().weight(.semibold))
                 .foregroundStyle(tint)
                 .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
+                .padding(.vertical, 6)
+                .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func rawKeyButton(_ label: String, bytes: Data, tint: Color = .primary) -> some View {
+        Button {
+            Haptics.lightTap()
+            sendRawBytes(bytes)
+        } label: {
+            Text(label)
+                .font(.caption.monospaced().weight(.semibold))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Pinch to Zoom Font Size
+
+    private var pinchToZoomGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                if pinchBaseFontSize == nil {
+                    pinchBaseFontSize = appState.terminalFontSize
+                }
+                guard let base = pinchBaseFontSize else { return }
+                let scaled = (base * Double(value.magnification)).rounded()
+                let clamped = min(20, max(9, scaled))
+                if clamped != appState.terminalFontSize {
+                    appState.terminalFontSize = clamped
+                    Haptics.selection()
+                    triggerFontToast()
+                }
+            }
+            .onEnded { _ in
+                pinchBaseFontSize = nil
+            }
+    }
+
+    private func adjustFontSize(by delta: Double) {
+        setFontSize(min(20, max(9, appState.terminalFontSize + delta)))
+    }
+
+    private func setFontSize(_ size: Double) {
+        Haptics.selection()
+        appState.terminalFontSize = size
+        triggerFontToast()
+    }
+
+    private func triggerFontToast() {
+        fontToastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.15)) {
+            showFontSizeToast = true
+        }
+        fontToastTask = Task {
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.2)) {
+                showFontSizeToast = false
+            }
         }
     }
 
-    private func attach() async {
+    // MARK: - Terminal Lifecycle & RPC Actions
+
+    private func switchToPane(_ newPaneId: UInt64) {
+        guard newPaneId != activePaneId else { return }
+        Haptics.selection()
+        let oldPaneId = activePaneId
+        detach(paneId: oldPaneId)
+        controller.resetForReattach()
+        paneMode = .terminal
+        artifactList = nil
+        artifactError = nil
+        gitChanges = nil
+        gitCommits = []
+        gitBranch = ""
+        gitIsRepo = true
+        hasMoreCommits = false
+        gitError = nil
+        activePaneId = newPaneId
+    }
+
+    private func loadArtifacts() async {
+        guard appState.isConnected else { return }
+        let pane = livePane
+        isLoadingArtifacts = true
+        artifactError = nil
+        defer { isLoadingArtifacts = false }
+        do {
+            let res = try await appState.client.artifactList(
+                projectId: pane.project,
+                agent: pane.agent,
+                sessionId: pane.agentSessionId
+            )
+            if activePaneId == pane.id {
+                artifactList = res
+            }
+        } catch {
+            if activePaneId == pane.id {
+                artifactError = error.localizedDescription
+            }
+        }
+    }
+
+    private func loadGitChanges() async {
+        guard appState.isConnected else { return }
+        let pane = livePane
+        isLoadingGitChanges = true
+        gitError = nil
+        defer { isLoadingGitChanges = false }
+        do {
+            let res = try await appState.client.gitChanges(projectId: pane.project)
+            if activePaneId == pane.id {
+                gitChanges = res
+                gitIsRepo = res.isRepo
+                gitBranch = res.branch
+            }
+        } catch {
+            if activePaneId == pane.id {
+                gitError = error.localizedDescription
+            }
+        }
+    }
+
+    private func loadGitCommits(reset: Bool) async {
+        guard appState.isConnected else { return }
+        let pane = livePane
+        isLoadingGitCommits = true
+        defer { isLoadingGitCommits = false }
+        let offset = reset ? 0 : gitCommits.count
+        do {
+            let res = try await appState.client.gitLog(projectId: pane.project, limit: 50, offset: offset)
+            if activePaneId == pane.id {
+                gitIsRepo = res.isRepo
+                if !res.branch.isEmpty {
+                    gitBranch = res.branch
+                }
+                if reset {
+                    gitCommits = res.commits
+                } else {
+                    gitCommits.append(contentsOf: res.commits)
+                }
+                hasMoreCommits = res.hasMore
+            }
+        } catch {
+            if activePaneId == pane.id {
+                gitError = error.localizedDescription
+            }
+        }
+    }
+
+    private func dismissAllKeyboards() {
+        isComposeFocused = false
+        controller.dismissKeyboard()
+    }
+
+    private func attach(paneId: UInt64) async {
+        guard appState.isConnected else {
+            isAttaching = false
+            return
+        }
         isAttaching = true
         isAttached = false
         lastSentSize = nil
         errorMessage = nil
-        appState.registerTerminalHandler(paneId: initialPane.id) { frame in
+        controller.resetForReattach()
+
+        appState.registerTerminalHandler(paneId: paneId) { frame in
             switch frame.kind {
             case .snapshot, .output:
                 controller.feed(frame.payload)
@@ -188,7 +795,8 @@ struct TerminalPaneView: View {
             }
         }
         do {
-            let result = try await appState.client.paneAttach(paneId: initialPane.id)
+            let result = try await appState.client.paneAttach(paneId: paneId)
+            guard !Task.isCancelled, activePaneId == paneId else { return }
             sizeLabel = "\(result.cols)×\(result.rows)"
             isAttaching = false
             isAttached = true
@@ -198,6 +806,7 @@ struct TerminalPaneView: View {
                 scheduleResize(cols: grid.cols, rows: grid.rows)
             }
         } catch {
+            guard !Task.isCancelled, activePaneId == paneId else { return }
             errorMessage = error.localizedDescription
             isAttaching = false
         }
@@ -208,14 +817,15 @@ struct TerminalPaneView: View {
         if let last = lastSentSize, last.cols == cols, last.rows == rows {
             return
         }
+        let targetPaneId = activePaneId
         resizeTask?.cancel()
         resizeTask = Task {
             try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, isAttached else { return }
+            guard !Task.isCancelled, isAttached, activePaneId == targetPaneId else { return }
             do {
                 controller.clearScreen()
                 let res = try await appState.client.paneResize(
-                    paneId: initialPane.id,
+                    paneId: targetPaneId,
                     cols: UInt16(clamping: cols),
                     rows: UInt16(clamping: rows)
                 )
@@ -227,11 +837,10 @@ struct TerminalPaneView: View {
         }
     }
 
-    private func detach() {
+    private func detach(paneId: UInt64) {
         resizeTask?.cancel()
         resizeTask = nil
         isAttached = false
-        let paneId = initialPane.id
         appState.unregisterTerminalHandler(paneId: paneId)
         Task {
             try? await appState.client.paneDetach(paneId: paneId)
@@ -239,25 +848,40 @@ struct TerminalPaneView: View {
     }
 
     private func sendKey(_ key: String) {
-        let paneId = initialPane.id
+        let paneId = activePaneId
         Task {
             do {
                 _ = try await appState.client.sendKey(paneId: paneId, key: key)
                 errorMessage = nil
             } catch {
                 errorMessage = error.localizedDescription
+                Haptics.error()
+            }
+        }
+    }
+
+    private func sendQuickText(_ text: String) {
+        let paneId = activePaneId
+        Task {
+            do {
+                _ = try await appState.client.sendText(paneId: paneId, text: text, enter: true)
+                errorMessage = nil
+            } catch {
+                errorMessage = error.localizedDescription
+                Haptics.error()
             }
         }
     }
 
     private func sendRawBytes(_ data: Data) {
-        let paneId = initialPane.id
+        let paneId = activePaneId
         Task {
             do {
                 try await appState.client.sendInput(paneId: paneId, bytes: data)
                 errorMessage = nil
             } catch {
                 errorMessage = error.localizedDescription
+                Haptics.error()
             }
         }
     }
@@ -265,14 +889,16 @@ struct TerminalPaneView: View {
     private func sendCompose() {
         let text = composeText
         guard !text.isEmpty else { return }
+        Haptics.lightTap()
         composeText = ""
-        let paneId = initialPane.id
+        let paneId = activePaneId
         Task {
             do {
                 _ = try await appState.client.sendText(paneId: paneId, text: text, enter: true)
                 errorMessage = nil
             } catch {
                 errorMessage = error.localizedDescription
+                Haptics.error()
             }
         }
     }

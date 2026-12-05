@@ -1,9 +1,12 @@
+mod artifacts;
+mod git;
+
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
@@ -22,8 +25,11 @@ use crate::control::{AttachedPane, Command, ControlError};
 
 /// Same ceiling as the Unix control socket.
 const MAX_CONNECTIONS: usize = 32;
-/// One request is a pane id plus a reply; a megabyte is already generous.
-const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+/// Allows large Markdown artifacts and unified diffs (capped at 1.2 MB raw)
+/// plus JSON escaping and envelope overhead.
+const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+/// Bounded queue for async I/O RPC jobs (artifact.* / git.*) per client.
+const ASYNC_RPC_QUEUE_CAPACITY: usize = 32;
 /// An idle phone connection is dropped rather than held forever.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Short socket poll slice so server-pushed PTY binary frames flush promptly
@@ -215,6 +221,22 @@ pub fn start_with_bind(
     port: u16,
     token: String,
 ) -> std::io::Result<RemoteHandle> {
+    start_with_store(
+        commands,
+        bind_all,
+        port,
+        token,
+        kumu_core::artifacts::store_root(),
+    )
+}
+
+fn start_with_store(
+    commands: UnboundedSender<Command>,
+    bind_all: bool,
+    port: u16,
+    token: String,
+    store_root: PathBuf,
+) -> std::io::Result<RemoteHandle> {
     if token.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -229,6 +251,7 @@ pub fn start_with_bind(
     let thread_active = Arc::clone(&active);
     let thread_stop = Arc::clone(&stop);
     let thread_token = token.clone();
+    let store_root = Arc::new(store_root);
     std::thread::Builder::new()
         .name("kumu-remote".into())
         .spawn(move || {
@@ -246,11 +269,12 @@ pub fn start_with_bind(
                 let commands = commands.clone();
                 let token = thread_token.clone();
                 let client_stop = Arc::clone(&thread_stop);
+                let client_store = Arc::clone(&store_root);
                 let _ = std::thread::Builder::new()
                     .name("kumu-remote-client".into())
                     .spawn(move || {
                         let _guard = guard;
-                        serve(stream, commands, token, client_stop);
+                        serve(stream, commands, token, client_stop, bind_all, client_store);
                     });
             }
         })?;
@@ -279,6 +303,44 @@ struct AttachedSession {
     resized: bool,
 }
 
+struct AsyncRpcJob {
+    id: u64,
+    method: String,
+    params: Value,
+}
+
+fn is_async_io_method(method: &str) -> bool {
+    matches!(
+        method,
+        "artifact.list"
+            | "artifact.get"
+            | "artifact.open"
+            | "artifact.close"
+            | "git.changes"
+            | "git.diff"
+            | "git.log"
+            | "git.commitDiff"
+    )
+}
+
+pub(super) fn resolve_project_path(
+    commands: &UnboundedSender<Command>,
+    project_id: i64,
+) -> Result<PathBuf, ControlError> {
+    let (reply_tx, reply_rx) = mpsc::channel();
+    commands
+        .unbounded_send(Command::Projects { reply: reply_tx })
+        .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;
+    let projects = reply_rx
+        .recv_timeout(COMMAND_TIMEOUT)
+        .map_err(|_| ControlError::new("timeout", "project lookup timed out"))??;
+    projects
+        .into_iter()
+        .find(|p| p.id == project_id)
+        .map(|p| PathBuf::from(p.path))
+        .ok_or_else(|| ControlError::new("notFound", format!("project {project_id} not found")))
+}
+
 // `tungstenite` fixes the handshake callback's error type to `ErrorResponse`,
 // which is large; boxing it is not possible without changing the API.
 #[allow(clippy::result_large_err)]
@@ -287,6 +349,8 @@ fn serve(
     commands: UnboundedSender<Command>,
     token: String,
     server_stop: Arc<AtomicBool>,
+    bind_all: bool,
+    store_root: Arc<PathBuf>,
 ) {
     let callback = move |request: &Request, response: Response| {
         if authorized(request, &token) {
@@ -308,8 +372,42 @@ fn serve(
     let _ = socket.get_mut().set_write_timeout(Some(WRITE_TIMEOUT));
     let (out_tx, out_rx) = mpsc::sync_channel::<Message>(OUTGOING_QUEUE_CAPACITY);
     let client_abort = Arc::new(AtomicBool::new(false));
+    let open_servers = Arc::new(Mutex::new(artifacts::OpenArtifactServers::default()));
     let mut attached: HashMap<u64, AttachedSession> = HashMap::new();
     let mut last_activity = Instant::now();
+
+    // Dedicated per-client worker thread for disk/git I/O RPCs so slow
+    // operations never stall the WebSocket pump or overflow PTY output frames.
+    let (job_tx, job_rx) = mpsc::sync_channel::<AsyncRpcJob>(ASYNC_RPC_QUEUE_CAPACITY);
+    {
+        let worker_commands = commands.clone();
+        let worker_out = out_tx.clone();
+        let worker_abort = Arc::clone(&client_abort);
+        let worker_stop = Arc::clone(&server_stop);
+        let worker_store = Arc::clone(&store_root);
+        let worker_servers = Arc::clone(&open_servers);
+        let _ = std::thread::Builder::new()
+            .name("kumu-remote-io".into())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    if worker_stop.load(Ordering::Acquire) || worker_abort.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let result = dispatch_async_io(
+                        &worker_commands,
+                        &worker_store,
+                        bind_all,
+                        &worker_servers,
+                        &job.method,
+                        job.params,
+                    );
+                    let reply = format_response(job.id, result);
+                    if worker_out.send(Message::Text(reply.into())).is_err() {
+                        break;
+                    }
+                }
+            });
+    }
 
     loop {
         if server_stop.load(Ordering::Acquire) || client_abort.load(Ordering::Acquire) {
@@ -320,6 +418,10 @@ fn serve(
         while let Ok(msg) = out_rx.try_recv() {
             flushed_any = true;
             if socket.send(msg).is_err() {
+                drop(job_tx);
+                if let Ok(mut guard) = open_servers.lock() {
+                    guard.clear();
+                }
                 detach_all(&commands, &mut attached);
                 return;
             }
@@ -335,6 +437,7 @@ fn serve(
                     &commands,
                     text.as_str(),
                     &out_tx,
+                    &job_tx,
                     &client_abort,
                     &mut attached,
                 ) && socket.send(Message::Text(reply.into())).is_err()
@@ -362,7 +465,57 @@ fn serve(
             Err(_) => break,
         }
     }
+    drop(job_tx);
+    if let Ok(mut guard) = open_servers.lock() {
+        guard.clear();
+    }
     detach_all(&commands, &mut attached);
+}
+
+fn dispatch_async_io(
+    commands: &UnboundedSender<Command>,
+    store_root: &Path,
+    bind_all: bool,
+    open_servers: &Arc<Mutex<artifacts::OpenArtifactServers>>,
+    method: &str,
+    params: Value,
+) -> Result<Value, ControlError> {
+    match method {
+        "artifact.list" => artifacts::handle_list(commands, store_root, params),
+        "artifact.get" => artifacts::handle_get(store_root, params),
+        "artifact.open" => artifacts::handle_open(store_root, bind_all, open_servers, params),
+        "artifact.close" => artifacts::handle_close(open_servers, params),
+        "git.changes" => git::handle_changes(commands, params),
+        "git.diff" => git::handle_diff(commands, params),
+        "git.log" => git::handle_log(commands, params),
+        "git.commitDiff" => git::handle_commit_diff(commands, params),
+        other => Err(ControlError::new(
+            "badRequest",
+            format!("unknown method '{other}'"),
+        )),
+    }
+}
+
+fn format_response(id: u64, result: Result<Value, ControlError>) -> String {
+    let response = match result {
+        Ok(result) => RpcResponse {
+            jsonrpc: "2.0".into(),
+            id,
+            result: Some(result),
+            error: None,
+        },
+        Err(error) => RpcResponse {
+            jsonrpc: "2.0".into(),
+            id,
+            result: None,
+            error: Some(RpcError {
+                code: -32000,
+                message: error.message.clone(),
+                data: Some(json!({ "kind": error.kind })),
+            }),
+        },
+    };
+    serialize(response)
 }
 
 fn detach_session(commands: &UnboundedSender<Command>, pane_id: u64, session: AttachedSession) {
@@ -443,6 +596,7 @@ fn handle(
     commands: &UnboundedSender<Command>,
     text: &str,
     out_tx: &mpsc::SyncSender<Message>,
+    job_tx: &mpsc::SyncSender<AsyncRpcJob>,
     client_abort: &Arc<AtomicBool>,
     attached: &mut HashMap<u64, AttachedSession>,
 ) -> Option<String> {
@@ -463,32 +617,29 @@ fn handle(
     };
     // Notifications (no id) are not answered; M0 has no client→server events.
     let id = request.id?;
-    let response = match dispatch(
+    if is_async_io_method(&request.method) {
+        let job = AsyncRpcJob {
+            id,
+            method: request.method,
+            params: request.params,
+        };
+        if job_tx.try_send(job).is_err() {
+            return Some(format_response(
+                id,
+                Err(ControlError::new("busy", "too many concurrent requests")),
+            ));
+        }
+        return None;
+    }
+    let result = dispatch(
         commands,
         &request.method,
         request.params,
         out_tx,
         client_abort,
         attached,
-    ) {
-        Ok(result) => RpcResponse {
-            jsonrpc: "2.0".into(),
-            id,
-            result: Some(result),
-            error: None,
-        },
-        Err(error) => RpcResponse {
-            jsonrpc: "2.0".into(),
-            id,
-            result: None,
-            error: Some(RpcError {
-                code: -32000,
-                message: error.message.clone(),
-                data: Some(json!({ "kind": error.kind })),
-            }),
-        },
-    };
-    Some(serialize(response))
+    );
+    Some(format_response(id, result))
 }
 
 fn dispatch(
@@ -1030,5 +1181,198 @@ mod tests {
         let svg = qr_svg(&url).expect("qr svg");
         assert!(svg.contains("<svg"));
         assert!(svg.contains("</svg>"));
+    }
+
+    #[test]
+    fn serves_artifact_and_git_rpcs_with_isolation_and_path_guards() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::Command as ProcessCommand;
+
+        let base = std::env::temp_dir().join(format!(
+            "kumu-remote-phase1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let repo = base.join("repo");
+        let store = base.join("artifacts");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let status = ProcessCommand::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("hello.txt"), "line1\n").unwrap();
+        run_git(&["add", "hello.txt"]);
+        run_git(&["commit", "-q", "-m", "initial commit"]);
+        std::fs::write(repo.join("hello.txt"), "line1\nline2\n").unwrap();
+        std::fs::write(repo.join("new.txt"), "untracked\n").unwrap();
+
+        // Publish two artifacts in the temp store: one for active session, one for another session.
+        let repo_canon = std::fs::canonicalize(&repo).unwrap();
+        let a1 = kumu_core::artifacts::publish(kumu_core::artifacts::PublishOptions {
+            store: store.clone(),
+            origin: kumu_core::artifacts::Origin::new(
+                "claude",
+                "sess-1",
+                repo_canon.to_string_lossy().as_ref(),
+            ),
+            input: kumu_core::artifacts::PublishInput::Stdin(b"# Plan\n\xe4\xb8\xad\xe6\x96\x87".to_vec()),
+            title: Some("Session Plan".into()),
+            kind: Some(kumu_core::artifacts::ArtifactKind::Markdown),
+            entry: None,
+            replace: None,
+            tags: vec!["design".into()],
+            follow_symlinks: false,
+        })
+        .expect("publish a1");
+        let a2 = kumu_core::artifacts::publish(kumu_core::artifacts::PublishOptions {
+            store: store.clone(),
+            origin: kumu_core::artifacts::Origin::new(
+                "codex",
+                "sess-2",
+                repo_canon.to_string_lossy().as_ref(),
+            ),
+            input: kumu_core::artifacts::PublishInput::Stdin(b"<h1>Proto</h1>".to_vec()),
+            title: Some("HTML Proto".into()),
+            kind: Some(kumu_core::artifacts::ArtifactKind::Html),
+            entry: None,
+            replace: None,
+            tags: vec![],
+            follow_symlinks: false,
+        })
+        .expect("publish a2");
+
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let repo_path_str = repo_canon.to_string_lossy().into_owned();
+        std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(command) = rx.next().await {
+                    if let Command::Projects { reply } = command {
+                        let _ = reply.send(Ok(vec![crate::control::ProjectSummary {
+                            id: 1,
+                            name: "repo".into(),
+                            path: repo_path_str.clone(),
+                            selected: true,
+                        }]));
+                    }
+                }
+            });
+        });
+
+        let handle = start_with_store(tx, false, 0, "dev".into(), store.clone()).expect("start");
+        let url = format!("ws://127.0.0.1:{}/?token=dev", handle.port());
+
+        // artifact.list deduplicates session vs project artifacts.
+        let listed = call(
+            &url,
+            json!({"jsonrpc":"2.0","id":1,"method":"artifact.list","params":{"project":1,"agent":"claude","sessionId":"sess-1"}}),
+        );
+        assert_eq!(listed["result"]["sessionTotal"], 1);
+        assert_eq!(listed["result"]["projectTotal"], 1);
+        assert_eq!(listed["result"]["session"][0]["id"], a1.id());
+        assert_eq!(listed["result"]["project"][0]["id"], a2.id());
+
+        // artifact.get returns UTF-8 Markdown content.
+        let got = call(
+            &url,
+            json!({"jsonrpc":"2.0","id":2,"method":"artifact.get","params":{"id":a1.id()}}),
+        );
+        assert_eq!(got["result"]["content"], "# Plan\n中文");
+        assert_eq!(got["result"]["truncated"], false);
+
+        // artifact.open starts cookie-gated server; keep one WS open while testing HTTP.
+        let (mut socket, _) = connect(&url).expect("connect");
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":3,"method":"artifact.open","params":{"id":a2.id()}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("send open");
+        let opened: Value = match socket.read().expect("open reply") {
+            Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+            other => panic!("unexpected: {other:?}"),
+        };
+        let art_port = opened["result"]["port"].as_u64().unwrap() as u16;
+        let entry_path = opened["result"]["entryPath"].as_str().unwrap();
+        let cookie_name = opened["result"]["cookieName"].as_str().unwrap();
+        let cookie_token = opened["result"]["cookieToken"].as_str().unwrap();
+        let handle_id = opened["result"]["handleId"].as_str().unwrap();
+
+        let mut http = TcpStream::connect(("127.0.0.1", art_port)).expect("connect artifact");
+        write!(
+            http,
+            "GET /{entry_path} HTTP/1.1\r\nHost: 127.0.0.1:{art_port}\r\nCookie: {cookie_name}={cookie_token}\r\n\r\n"
+        )
+        .unwrap();
+        let mut reader = BufReader::new(http);
+        let mut status = String::new();
+        reader.read_line(&mut status).unwrap();
+        assert!(status.contains("200"), "status: {status}");
+        let mut rest = String::new();
+        let _ = reader.read_to_string(&mut rest);
+        assert!(rest.contains("<h1>Proto</h1>"));
+
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":4,"method":"artifact.close","params":{"handleId":handle_id}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("send close");
+        let closed: Value = match socket.read().expect("close reply") {
+            Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(closed["result"]["closed"], true);
+
+        // git.changes, git.diff (valid + path traversal rejected), git.log, git.commitDiff.
+        let changes = call(
+            &url,
+            json!({"jsonrpc":"2.0","id":5,"method":"git.changes","params":{"project":1}}),
+        );
+        assert_eq!(changes["result"]["isRepo"], true);
+        assert_eq!(changes["result"]["totalUnstaged"], 2);
+
+        let diff = call(
+            &url,
+            json!({"jsonrpc":"2.0","id":6,"method":"git.diff","params":{"project":1,"path":"hello.txt","staged":false}}),
+        );
+        assert!(diff["result"]["patch"].as_str().unwrap().contains("+line2"));
+
+        let bad_diff = call(
+            &url,
+            json!({"jsonrpc":"2.0","id":7,"method":"git.diff","params":{"project":1,"path":"/etc/passwd","staged":false}}),
+        );
+        assert!(bad_diff["error"].is_object());
+
+        let log = call(
+            &url,
+            json!({"jsonrpc":"2.0","id":8,"method":"git.log","params":{"project":1,"limit":10,"offset":0}}),
+        );
+        assert_eq!(log["result"]["commits"][0]["subject"], "initial commit");
+        let commit_hash = log["result"]["commits"][0]["hash"].as_str().unwrap();
+
+        let cdiff = call(
+            &url,
+            json!({"jsonrpc":"2.0","id":9,"method":"git.commitDiff","params":{"project":1,"hash":commit_hash}}),
+        );
+        assert!(cdiff["result"]["patch"].as_str().unwrap().contains("+line1"));
+
+        handle.stop();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

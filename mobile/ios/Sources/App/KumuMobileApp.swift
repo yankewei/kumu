@@ -3,19 +3,26 @@ import SwiftUI
 @main
 struct KumuMobileApp: App {
     @State private var appState = AppState()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             Group {
-                if appState.isConnected {
+                if appState.isInWorkspace {
                     InboxView(appState: appState)
                 } else {
                     ConnectView(appState: appState)
                 }
             }
-            .preferredColorScheme(.light)
+            .tint(KumuTheme.accent)
+            .preferredColorScheme(appState.appearanceMode.colorScheme)
             .onOpenURL { url in
                 Task { await appState.connect(with: url.absoluteString) }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    appState.handleSceneDidBecomeActive()
+                }
             }
         }
     }
