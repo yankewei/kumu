@@ -190,7 +190,7 @@ struct ArtifactReaderView: View {
                                 url: url,
                                 cookieName: handle.cookieName,
                                 cookieToken: handle.cookieToken,
-                                cookiePath: handle.cookiePath ?? "/",
+                                cookiePath: resolvedCookiePath(for: handle),
                                 secure: handle.secure ?? (url.scheme?.lowercased() == "https"),
                                 reloadToken: htmlReloadToken,
                                 onBlockedExternalURL: { external in
@@ -228,6 +228,18 @@ struct ArtifactReaderView: View {
         return URL(string: "http://\(trimmedHost):\(handle.port)/\(handle.entryPath)")
     }
 
+    private func resolvedCookiePath(for handle: ArtifactOpenResult) -> String {
+        let raw = handle.cookiePath ?? "/"
+        let cleanRaw = raw.hasPrefix("/") ? raw : "/\(raw)"
+        guard let basePath = appState.activeEndpoint?.basePath, !basePath.isEmpty else {
+            return cleanRaw
+        }
+        if cleanRaw == basePath || cleanRaw.hasPrefix("\(basePath)/") {
+            return cleanRaw
+        }
+        return "\(basePath)\(cleanRaw)"
+    }
+
     private var htmlEntryURL: URL? {
         guard let handle = openHandle else { return nil }
         return resolvedArtifactURL(for: handle)
@@ -242,7 +254,7 @@ struct ArtifactReaderView: View {
             url,
             handle.cookieName,
             handle.cookieToken,
-            handle.cookiePath ?? "/",
+            resolvedCookiePath(for: handle),
             handle.secure ?? (url.scheme?.lowercased() == "https")
         )
     }

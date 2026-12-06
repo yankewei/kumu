@@ -11,7 +11,9 @@ const SERVICE: &str = "one.kumu.desktop.remote";
 
 pub const ACCOUNT_LAN_TOKEN: &str = "lan_token";
 pub const ACCOUNT_PUBLIC_TOKEN: &str = "public_token";
-pub const ACCOUNT_CF_TUNNEL_TOKEN: &str = "cf_tunnel_token";
+pub const ACCOUNT_DEVICE_ID: &str = "relay_device_id";
+pub const ACCOUNT_HOST_SECRET: &str = "relay_host_secret";
+pub const ACCOUNT_RELAY_KEY: &str = "relay_access_key";
 
 #[cfg(target_os = "macos")]
 pub fn get_secret(account: &str) -> Option<String> {

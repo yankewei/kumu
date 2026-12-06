@@ -79,7 +79,7 @@ final class AppState {
 
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "one.kumu.mobile.path-monitor")
-    private var isCellularNetwork = false
+    private(set) var isCellularNetwork = false
     private var lastPathSignature: String?
 
     init() {
@@ -119,6 +119,10 @@ final class AppState {
         KumuEndpoint.parseURL(remoteURLText, defaultSecure: true)
     }
 
+    var effectiveLanToken: String {
+        token.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// The desktop issues a separate public token for outer-network traffic, so a
     /// missing remote token must not silently fall back to the LAN token: the
     /// server rejects LAN credentials on proxied requests.
@@ -145,15 +149,33 @@ final class AppState {
         panes.filter { $0.isAgent && $0.needsAttention }.count
     }
 
+    var hasLanCredentials: Bool {
+        lanEndpoint != nil && !effectiveLanToken.isEmpty
+    }
+
+    var hasRemoteCredentials: Bool {
+        remoteEndpoint != nil && !effectiveRemoteToken.isEmpty
+    }
+
+    var preferredConnectRoute: ConnectionRoute? {
+        if isCellularNetwork {
+            if hasRemoteCredentials { return .remote }
+            if hasLanCredentials { return .lan }
+            return nil
+        } else {
+            if hasLanCredentials { return .lan }
+            if hasRemoteCredentials { return .remote }
+            return nil
+        }
+    }
+
     var canQuickReconnect: Bool {
-        let hasLan = lanEndpoint != nil && !token.isEmpty
-        let hasRemote = remoteEndpoint != nil && !effectiveRemoteToken.isEmpty
-        return hasSavedPairing && (hasLan || hasRemote)
+        hasSavedPairing && (hasLanCredentials || hasRemoteCredentials)
     }
 
     func connect() async {
         await connectSmart(
-            lan: lanEndpoint.flatMap { token.isEmpty ? nil : ($0, token) },
+            lan: lanEndpoint.flatMap { effectiveLanToken.isEmpty ? nil : ($0, effectiveLanToken) },
             remote: remoteEndpoint.flatMap { effectiveRemoteToken.isEmpty ? nil : ($0, effectiveRemoteToken) },
             persistOnSuccess: true
         )
@@ -240,8 +262,8 @@ final class AppState {
                 self.activeEndpoint = endpoint
                 if persistOnSuccess {
                     self.hasSavedPairing = true
-                    if !token.isEmpty { KeychainStore.saveToken(token) }
-                    if !remoteToken.isEmpty { KeychainStore.saveRemoteToken(remoteToken) }
+                    if !effectiveLanToken.isEmpty { KeychainStore.saveToken(effectiveLanToken) }
+                    if !effectiveRemoteToken.isEmpty { KeychainStore.saveRemoteToken(effectiveRemoteToken) }
                 }
                 self.isConnected = true
                 self.isInWorkspace = true
@@ -277,7 +299,7 @@ final class AppState {
 
         await installClientHandlers()
 
-        let lan: (KumuEndpoint, String)? = lanEndpoint.flatMap { token.isEmpty ? nil : ($0, token) }
+        let lan: (KumuEndpoint, String)? = lanEndpoint.flatMap { effectiveLanToken.isEmpty ? nil : ($0, effectiveLanToken) }
         let remote: (KumuEndpoint, String)? = remoteEndpoint.flatMap { effectiveRemoteToken.isEmpty ? nil : ($0, effectiveRemoteToken) }
         let candidates = orderedCandidates(lan: lan, remote: remote)
 

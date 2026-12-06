@@ -1,8 +1,8 @@
 mod artifacts;
 mod git;
 pub mod keychain;
+pub mod relay;
 pub mod sleep;
-pub mod tunnel;
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -259,10 +259,12 @@ pub fn qr_svg(content: &str) -> Option<String> {
     Some(markup)
 }
 
-/// Discover reachable IPv4 addresses on this machine (Tailscale, LAN, loopback).
+/// Discover reachable private IPv4 addresses on this machine (LAN and loopback),
+/// prioritizing physical Ethernet/Wi-Fi interfaces (`en0`, `en*`) over virtual adapters.
 pub fn detect_addresses() -> Vec<NetworkAddress> {
-    let mut tailscale = Vec::new();
-    let mut lan = Vec::new();
+    let mut primary_en = Vec::new();
+    let mut other_en = Vec::new();
+    let mut fallback_lan = Vec::new();
 
     #[cfg(target_os = "macos")]
     unsafe {
@@ -281,26 +283,40 @@ pub fn detect_addresses() -> Vec<NetworkAddress> {
                 let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
                 let octets = u32::from_be(sin.sin_addr.s_addr).to_be_bytes();
                 let ip = std::net::Ipv4Addr::from(octets);
-                if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
+                if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || !ip.is_private()
+                {
+                    continue;
+                }
+                let if_name = if !ifa.ifa_name.is_null() {
+                    std::ffi::CStr::from_ptr(ifa.ifa_name)
+                        .to_str()
+                        .unwrap_or("")
+                } else {
+                    ""
+                };
+                if is_virtual_interface(if_name) {
                     continue;
                 }
                 let ip_str = ip.to_string();
-                // Tailscale CGNAT range: 100.64.0.0/10
-                if octets[0] == 100 && (64..=127).contains(&octets[1]) {
-                    if !tailscale.iter().any(|a: &NetworkAddress| a.host == ip_str) {
-                        tailscale.push(NetworkAddress {
-                            label: "Tailscale".into(),
-                            host: ip_str,
-                            is_loopback: false,
-                        });
-                    }
-                } else if ip.is_private() && !lan.iter().any(|a: &NetworkAddress| a.host == ip_str)
-                {
-                    lan.push(NetworkAddress {
-                        label: "局域网".into(),
-                        host: ip_str,
-                        is_loopback: false,
-                    });
+                let seen = primary_en
+                    .iter()
+                    .chain(other_en.iter())
+                    .chain(fallback_lan.iter())
+                    .any(|a: &NetworkAddress| a.host == ip_str);
+                if seen {
+                    continue;
+                }
+                let entry = NetworkAddress {
+                    label: "局域网".into(),
+                    host: ip_str,
+                    is_loopback: false,
+                };
+                if if_name == "en0" {
+                    primary_en.push(entry);
+                } else if if_name.starts_with("en") {
+                    other_en.push(entry);
+                } else {
+                    fallback_lan.push(entry);
                 }
             }
             libc::freeifaddrs(addrs);
@@ -308,14 +324,26 @@ pub fn detect_addresses() -> Vec<NetworkAddress> {
     }
 
     let mut result = Vec::new();
-    result.extend(tailscale);
-    result.extend(lan);
+    result.extend(primary_en);
+    result.extend(other_en);
+    result.extend(fallback_lan);
     result.push(NetworkAddress {
         label: "本机 (模拟器)".into(),
         host: "127.0.0.1".into(),
         is_loopback: true,
     });
     result
+}
+
+#[cfg(target_os = "macos")]
+fn is_virtual_interface(name: &str) -> bool {
+    const IGNORED_PREFIXES: &[&str] = &[
+        "lo", "utun", "awdl", "llw", "bridge", "anpi", "ap", "gif", "stf", "vmnet", "vmenet",
+        "feth",
+    ];
+    IGNORED_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 /// Bind the bridge on loopback (`127.0.0.1`) and start accepting connections.
@@ -497,7 +525,7 @@ pub(super) fn resolve_project_path(
 enum IncomingRoute {
     WebSocket,
     Health,
-    Artifact(String),
+    Artifact { handle_id: String, prefix: String },
     NotFound,
 }
 
@@ -554,7 +582,26 @@ fn classify_http_head(head: &str) -> IncomingRoute {
     {
         let handle_id = rest.split('/').next().unwrap_or("");
         if !handle_id.is_empty() {
-            return IncomingRoute::Artifact(handle_id.to_owned());
+            return IncomingRoute::Artifact {
+                handle_id: handle_id.to_owned(),
+                prefix: format!("/artifacts/{handle_id}"),
+            };
+        }
+    }
+    if matches!(method, "GET" | "HEAD")
+        && let Some(after_d) = path.strip_prefix("/d/")
+        && let Some((device_id, rest)) = after_d.split_once("/artifacts/")
+        && !device_id.is_empty()
+        && device_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        let handle_id = rest.split('/').next().unwrap_or("");
+        if !handle_id.is_empty() {
+            return IncomingRoute::Artifact {
+                handle_id: handle_id.to_owned(),
+                prefix: format!("/d/{device_id}/artifacts/{handle_id}"),
+            };
         }
     }
     IncomingRoute::NotFound
@@ -609,10 +656,9 @@ fn handle_tcp_connection(
             let _ = stream.read(&mut drain);
             write_simple_http(&mut stream, "204 No Content", b"");
         }
-        IncomingRoute::Artifact(handle_id) => {
+        IncomingRoute::Artifact { handle_id, prefix } => {
             let entry = registry.lock().ok().and_then(|guard| guard.get(&handle_id));
             if let Some(entry) = entry {
-                let prefix = format!("/artifacts/{handle_id}");
                 kumu_core::artifacts::serve_prefixed_http(
                     stream,
                     &entry.root,
@@ -1838,5 +1884,20 @@ mod tests {
         );
 
         handle.stop();
+    }
+
+    #[test]
+    fn classifies_relay_prefixed_artifact_routes() {
+        assert!(matches!(
+            classify_http_head("GET /d/dev_1234567890ab/artifacts/h9/index.html HTTP/1.1\r\nHost: x\r\n\r\n"),
+            IncomingRoute::Artifact { handle_id, prefix }
+                if handle_id == "h9" && prefix == "/d/dev_1234567890ab/artifacts/h9"
+        ));
+        assert!(matches!(
+            classify_http_head(
+                "GET /d/bad..id/artifacts/h9/index.html HTTP/1.1\r\nHost: x\r\n\r\n"
+            ),
+            IncomingRoute::NotFound
+        ));
     }
 }

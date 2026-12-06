@@ -87,11 +87,8 @@ pub const SETTING_REMOTE_AUTO_START: &str = "remote_auto_start";
 /// Whether the desktop prevents idle system sleep while the remote bridge is active (`"0"` disables).
 pub const SETTING_REMOTE_PREVENT_SLEEP: &str = "remote_prevent_sleep";
 
-/// Public HTTPS/WSS URL exposed via Cloudflare Tunnel or a custom reverse proxy.
-pub const SETTING_REMOTE_PUBLIC_URL: &str = "remote_public_url";
-
-/// Cloudflare Tunnel mode: `"off"`, `"named"`, or `"quick"`.
-pub const SETTING_REMOTE_TUNNEL_MODE: &str = "remote_tunnel_mode";
+/// Custom Kumu Relay URL (empty = use built-in default relay, `"off"` = LAN only).
+pub const SETTING_REMOTE_RELAY_URL: &str = "remote_relay_url";
 
 /// Build the setting key storing extra CLI arguments for `agent_id`.
 pub fn agent_args_key(agent_id: &str) -> String {

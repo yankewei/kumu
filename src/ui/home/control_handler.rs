@@ -63,8 +63,8 @@ impl KumuApp {
         {
             if let Err(message) = self.start_remote_bridge() {
                 eprintln!("[remote] auto-start failed: {message}");
-            } else if let Err(message) = self.sync_remote_tunnel() {
-                eprintln!("[remote] tunnel auto-start failed: {message}");
+            } else if let Err(message) = self.sync_remote_relay() {
+                eprintln!("[remote] relay auto-start failed: {message}");
             }
         }
         self.control = crate::control::start(tx);

@@ -182,8 +182,8 @@ pub struct KumuApp {
     /// Active mobile remote WebSocket bridge started via the QR pairing dialog
     /// or `KUMU_REMOTE_PORT`/`KUMU_REMOTE_TOKEN`.
     remote_handle: Option<crate::remote::RemoteHandle>,
-    /// Optional managed Cloudflare Tunnel (`cloudflared`) subprocess.
-    tunnel_handle: Option<crate::remote::tunnel::TunnelHandle>,
+    /// Managed Kumu Relay uplink for zero-config public access.
+    relay_handle: Option<crate::remote::relay::RelayHandle>,
 }
 
 impl KumuApp {
@@ -675,7 +675,7 @@ impl KumuApp {
             control: None,
             control_tx: None,
             remote_handle: None,
-            tunnel_handle: None,
+            relay_handle: None,
         };
         if !app.restore_workspace(saved_workspace.as_deref(), cx) {
             app.start_default(cx);

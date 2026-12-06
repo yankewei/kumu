@@ -13,3 +13,7 @@ mobile/ios/build/
 *.xcodeproj/xcuserdata/
 *.xcworkspace/xcuserdata/
 .swiftpm/
+
+# Cloudflare Worker relay
+relay/node_modules/
+relay/.wrangler/

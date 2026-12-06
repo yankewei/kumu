@@ -1,0 +1,18 @@
+name = "kumu-relay"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+
+# Bind your own custom domain in the Cloudflare Dashboard (Workers & Pages ->
+# kumu-relay -> Settings -> Domains & Routes) or uncomment below:
+routes = [
+  { pattern = "kumu.yankewei.site", custom_domain = true }
+]
+
+[[durable_objects.bindings]]
+name = "RELAY_ROOM"
+class_name = "RelayRoom"
+
+# SQLite-backed Durable Objects work on the Cloudflare Workers Free plan ($0/mo).
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayRoom"]

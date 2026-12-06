@@ -32,14 +32,14 @@ pub struct MobileConnectEndpoint {
     pub qr_svg: String,
 }
 
-/// Snapshot of remote/tunnel settings shown in the Mobile Connect dialog.
+/// Snapshot of relay settings shown in the Mobile Connect dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MobileRemoteSettings {
-    pub tunnel_mode: String,
-    pub public_url: String,
-    pub has_cf_token: bool,
-    pub cloudflared_installed: bool,
-    pub tunnel_status: String,
+    /// User-configured custom relay URL (empty = use built-in default, `"off"` = LAN only).
+    pub custom_relay_url: String,
+    pub default_relay_url: String,
+    pub has_relay_key: bool,
+    pub relay_status: String,
     pub auto_start: bool,
     pub prevent_sleep: bool,
 }
@@ -92,10 +92,9 @@ pub enum DialogOutcome {
     RotateRemoteToken,
     RefreshRemoteDialog,
     SaveRemoteConfig {
-        tunnel_mode: String,
-        public_url: String,
-        cf_tunnel_token: String,
-        clear_cf_token: bool,
+        custom_relay_url: String,
+        relay_access_key: String,
+        clear_relay_key: bool,
         auto_start: bool,
         prevent_sleep: bool,
     },
@@ -377,73 +376,47 @@ mod view {
                 endpoints,
                 remote,
             } => {
-                let selected = signal(0usize);
-                let tunnel_mode = signal(remote.tunnel_mode.clone());
-                let public_url = signal(remote.public_url.clone());
-                let cf_token = signal(String::new());
-                let clear_cf_token = signal(false);
+                let primary_endpoint = endpoints.first().cloned();
+                let show_custom_relay = signal(false);
+                let custom_relay_url = signal(remote.custom_relay_url.clone());
+                let relay_access_key = signal(String::new());
+                let clear_relay_key = signal(false);
                 let auto_start = signal(remote.auto_start);
                 let prevent_sleep = signal(remote.prevent_sleep);
-                let has_cf_token = remote.has_cf_token;
-                let cloudflared_installed = remote.cloudflared_installed;
+                let has_relay_key = remote.has_relay_key;
+                let default_relay_url = remote.default_relay_url.clone();
+                let relay_status = remote.relay_status.clone();
 
                 let tx_stop = tx.clone();
                 let tx_rotate = tx.clone();
                 let tx_refresh = tx.clone();
                 let tx_copy = tx.clone();
                 let tx_save = tx.clone();
+                let tx_reset = tx.clone();
                 let tx_done = tx.clone();
-                let endpoints_for_tabs = endpoints.clone();
-                let endpoints_for_qr = endpoints.clone();
-                let endpoints_for_copy = endpoints.clone();
 
                 let status_line = if active_connections > 0 {
                     format!("运行中 · 端口 {port} · {active_connections} 台设备已连接")
                 } else {
-                    format!("运行中 · 端口 {port} · 等待手机扫码连接")
+                    format!("运行中 · 端口 {port} · 手机扫码即可连接（内外网自动切换）")
                 };
 
-                let tabs_row = dynamic(move || {
-                    let active_idx = selected.get();
-                    let mut row = view().flex_row().flex_wrap().gap_1p5();
-                    for (idx, ep) in endpoints_for_tabs.iter().enumerate() {
-                        let is_active = idx == active_idx;
-                        let variant = if is_active {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Outline
-                        };
-                        row = row.child(
-                            kumu_button(ep.label.clone(), variant)
-                                .on_press(move || selected.set(idx)),
-                        );
-                    }
-                    row.into_element()
-                });
-
-                let qr_block = dynamic(move || {
-                    let idx = selected.get();
-                    let Some(ep) = endpoints_for_qr
-                        .get(idx)
-                        .or_else(|| endpoints_for_qr.first())
-                    else {
-                        return meta_text("未检测到可用网络地址").into_element();
-                    };
+                let qr_block = if let Some(ep) = primary_endpoint.as_ref() {
                     view()
                         .flex_col()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .w_full()
                         .child(
                             view()
                                 .p_2()
-                                .rounded(px(10.0))
+                                .rounded(px(12.0))
                                 .border_1()
                                 .border_color(move || active_theme().border)
                                 .child(
                                     svg(ImageSrc::svg_markup(ep.qr_svg.as_str()))
-                                        .w(px(176.0))
-                                        .h(px(176.0)),
+                                        .w(px(196.0))
+                                        .h(px(196.0)),
                                 ),
                         )
                         .child(
@@ -457,157 +430,201 @@ mod view {
                                 }),
                         )
                         .into_element()
-                });
+                } else {
+                    meta_text("未检测到可用网络地址").into_element()
+                };
 
-                let mode_row = dynamic(move || {
-                    let current = tunnel_mode.get();
-                    let mode_btn = |key: &'static str, label: &'static str| {
-                        let variant = if current == key {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Outline
-                        };
-                        kumu_button(label, variant).on_press(move || tunnel_mode.set(key.into()))
-                    };
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_1p5()
-                        .child(mode_btn("off", "仅局域网"))
-                        .child(mode_btn("named", "固定域名 (Cloudflare)"))
-                        .child(mode_btn("quick", "临时外网"))
-                        .into_element()
-                });
+                let relay_card = dynamic(move || {
+                    let expanded = show_custom_relay.get();
+                    let tx_r = tx_refresh.clone();
+                    let tx_rot = tx_rotate.clone();
+                    let tx_s = tx_save.clone();
+                    let tx_rst = tx_reset.clone();
 
-                let tunnel_fields = dynamic(move || {
-                    let mode = tunnel_mode.get();
-                    if mode == "named" {
-                        let token_placeholder = if has_cf_token && !clear_cf_token.get() {
-                            "已保存到 Keychain（留空保持不变，输入新值可覆盖）"
+                    let mut card = view()
+                        .flex_col()
+                        .w_full()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || active_theme().border)
+                        .child(
+                            view()
+                                .flex_row()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(meta_text(relay_status.clone()))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .gap_1p5()
+                                        .child(kumu_button("刷新", ButtonVariant::Ghost).on_press(
+                                            move || send(&tx_r, DialogOutcome::RefreshRemoteDialog),
+                                        ))
+                                        .child(
+                                            kumu_button(
+                                                if expanded {
+                                                    "收起 ▾"
+                                                } else {
+                                                    "自定义中继 ▸"
+                                                },
+                                                ButtonVariant::Outline,
+                                            )
+                                            .on_press(move || show_custom_relay.set(!expanded)),
+                                        ),
+                                ),
+                        );
+
+                    if expanded {
+                        let key_placeholder = if has_relay_key && !clear_relay_key.get() {
+                            "中继访问密钥（已保存，留空保持不变）"
                         } else {
-                            "选填：Cloudflare Tunnel Token（若已独立运行 cloudflared 可留空）"
+                            "选填：中继访问密钥（RELAY_ACCESS_KEY）"
                         };
-                        let mut col = view()
+                        let url_placeholder =
+                            format!("留空使用默认 {default_relay_url}，填 off 仅局域网");
+                        let auto_start_on = auto_start.get();
+                        let prevent_sleep_on = prevent_sleep.get();
+
+                        let mut form = view()
+                            .mt_1()
                             .flex_col()
-                            .gap_2()
                             .w_full()
+                            .gap_2()
+                            .child(meta_text(
+                                "默认使用内置 Cloudflare Relay，零配置即可外网连接；也可指向你自建的 relay 服务。",
+                            ))
                             .child(
-                                kumu_input("公网域名，如 kumu.yourdomain.com 或 https://...")
+                                kumu_input(url_placeholder)
                                     .w_full()
-                                    .value(move || public_url.get())
-                                    .on_change(move |v: &str| public_url.set(v.to_owned())),
+                                    .value(move || custom_relay_url.get())
+                                    .on_change(move |v: &str| custom_relay_url.set(v.to_owned())),
                             )
                             .child(
-                                kumu_input(token_placeholder)
+                                kumu_input(key_placeholder)
                                     .w_full()
-                                    .value(move || cf_token.get())
-                                    .on_change(move |v: &str| cf_token.set(v.to_owned())),
+                                    .value(move || relay_access_key.get())
+                                    .on_change(move |v: &str| {
+                                        if !v.trim().is_empty() {
+                                            clear_relay_key.set(false);
+                                        }
+                                        relay_access_key.set(v.to_owned());
+                                    }),
                             );
-                        if has_cf_token && !clear_cf_token.get() {
-                            col = col.child(
-                                view().flex_row().justify_between().items_center().child(
-                                    meta_text("Tunnel Token 将通过环境变量传入 cloudflared，不落明文数据库。"),
-                                ).child(
-                                    kumu_button("清除 Token", ButtonVariant::Ghost)
-                                        .on_press(move || clear_cf_token.set(true)),
+
+                        if has_relay_key && !clear_relay_key.get() {
+                            form = form.child(
+                                view().flex_row().justify_end().child(
+                                    kumu_button("清除访问密钥", ButtonVariant::Ghost)
+                                        .on_press(move || clear_relay_key.set(true)),
                                 ),
                             );
-                        } else if !cloudflared_installed {
-                            col = col.child(meta_text(
-                                "未检测到 cloudflared：若需 Kumu 托管隧道，请先执行 brew install cloudflared。",
-                            ));
-                        } else {
-                            col = col.child(meta_text(
-                                "在 Cloudflare Zero Trust 将该域名指向 http://127.0.0.1:9876，配对一次长期有效。",
-                            ));
                         }
-                        col.into_element()
-                    } else if mode == "quick" {
-                        let hint = if cloudflared_installed {
-                            "保存后将通过 cloudflared 自动申请临时 trycloudflare.com 地址（重启会变化）。"
-                        } else {
-                            "未检测到 cloudflared，请先执行 brew install cloudflared。"
-                        };
-                        meta_text(hint).into_element()
-                    } else {
-                        meta_text("仅在局域网或 Tailscale 私网内可连。").into_element()
-                    }
-                });
 
-                let toggles_row = dynamic(move || {
-                    let auto_on = auto_start.get();
-                    let sleep_on = prevent_sleep.get();
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            kumu_button(
-                                if auto_on {
-                                    "✓ 启动时自动开启"
-                                } else {
-                                    "启动时自动开启"
-                                },
-                                if auto_on {
-                                    ButtonVariant::Primary
-                                } else {
-                                    ButtonVariant::Outline
-                                },
-                            )
-                            .on_press(move || auto_start.set(!auto_on)),
-                        )
-                        .child(
-                            kumu_button(
-                                if sleep_on {
-                                    "✓ 防止空闲休眠"
-                                } else {
-                                    "防止空闲休眠"
-                                },
-                                if sleep_on {
-                                    ButtonVariant::Primary
-                                } else {
-                                    ButtonVariant::Outline
-                                },
-                            )
-                            .on_press(move || prevent_sleep.set(!sleep_on)),
-                        )
-                        .into_element()
-                });
-
-                let save_row = view()
-                    .flex_row()
-                    .w_full()
-                    .justify_between()
-                    .items_center()
-                    .child(meta_text("防休眠允许熄屏省电，但合盖仍会休眠。"))
-                    .child(
-                        view()
-                            .flex_row()
-                            .gap_1p5()
-                            .child(kumu_button("刷新状态", ButtonVariant::Ghost).on_press(
-                                move || send(&tx_refresh, DialogOutcome::RefreshRemoteDialog),
-                            ))
-                            .child(kumu_button("保存并应用", ButtonVariant::Primary).on_press(
-                                move || {
-                                    send(
-                                        &tx_save,
-                                        DialogOutcome::SaveRemoteConfig {
-                                            tunnel_mode: tunnel_mode.get_untracked(),
-                                            public_url: public_url.get_untracked(),
-                                            cf_tunnel_token: cf_token.get_untracked(),
-                                            clear_cf_token: clear_cf_token.get_untracked(),
-                                            auto_start: auto_start.get_untracked(),
-                                            prevent_sleep: prevent_sleep.get_untracked(),
+                        form = form.child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(
+                                    kumu_button(
+                                        if auto_start_on {
+                                            "✓ 启动时自动开启"
+                                        } else {
+                                            "启动时自动开启"
+                                        },
+                                        if auto_start_on {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Outline
                                         },
                                     )
-                                },
-                            )),
-                    );
+                                    .on_press(move || auto_start.set(!auto_start_on)),
+                                )
+                                .child(
+                                    kumu_button(
+                                        if prevent_sleep_on {
+                                            "✓ 运行时防止休眠"
+                                        } else {
+                                            "运行时防止休眠"
+                                        },
+                                        if prevent_sleep_on {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Outline
+                                        },
+                                    )
+                                    .on_press(move || prevent_sleep.set(!prevent_sleep_on)),
+                                ),
+                        );
+
+                        form = form.child(
+                            view()
+                                .flex_row()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(kumu_button("重置 Token", ButtonVariant::Ghost).on_press(
+                                    move || send(&tx_rot, DialogOutcome::RotateRemoteToken),
+                                ))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .gap_2()
+                                        .child(
+                                            kumu_button("恢复默认", ButtonVariant::Ghost).on_press(
+                                                move || {
+                                                    send(
+                                                        &tx_rst,
+                                                        DialogOutcome::SaveRemoteConfig {
+                                                            custom_relay_url: String::new(),
+                                                            relay_access_key: String::new(),
+                                                            clear_relay_key: true,
+                                                            auto_start: auto_start.get_untracked(),
+                                                            prevent_sleep: prevent_sleep
+                                                                .get_untracked(),
+                                                        },
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            kumu_button("保存并重连", ButtonVariant::Primary)
+                                                .on_press(move || {
+                                                    send(
+                                                        &tx_s,
+                                                        DialogOutcome::SaveRemoteConfig {
+                                                            custom_relay_url: custom_relay_url
+                                                                .get_untracked(),
+                                                            relay_access_key: relay_access_key
+                                                                .get_untracked(),
+                                                            clear_relay_key: clear_relay_key
+                                                                .get_untracked(),
+                                                            auto_start: auto_start.get_untracked(),
+                                                            prevent_sleep: prevent_sleep
+                                                                .get_untracked(),
+                                                        },
+                                                    );
+                                                }),
+                                        ),
+                                ),
+                        );
+
+                        card = card.child(form);
+                    }
+
+                    card.into_element()
+                });
+
+                let copy_url = primary_endpoint.map(|ep| ep.url);
 
                 view()
                     .flex_col()
-                    .w(px(480.0))
-                    .max_h(px(640.0))
+                    .w(px(440.0))
                     .p_5()
                     .gap_3()
                     .rounded(px(10.0))
@@ -616,30 +633,14 @@ mod view {
                     .border_color(move || active_theme().border)
                     .child(section_title("手机连接"))
                     .child(meta_text(status_line))
-                    .child(meta_text(remote.tunnel_status))
                     .child(
-                        scroll().flex_1().w_full().child(
+                        scroll().smooth_wheel(true).w_full().max_h(px(480.0)).child(
                             view()
                                 .flex_col()
                                 .w_full()
                                 .gap_3()
-                                .child(tabs_row)
                                 .child(qr_block)
-                                .child(
-                                    view()
-                                        .flex_col()
-                                        .w_full()
-                                        .gap_2()
-                                        .p_3()
-                                        .rounded(px(8.0))
-                                        .border_1()
-                                        .border_color(move || active_theme().border)
-                                        .child(row_title("外网访问与常驻设置"))
-                                        .child(mode_row)
-                                        .child(tunnel_fields)
-                                        .child(toggles_row)
-                                        .child(save_row),
-                                ),
+                                .child(relay_card),
                         ),
                     )
                     .child(
@@ -658,25 +659,12 @@ mod view {
                                     .flex_row()
                                     .gap_2()
                                     .child(
-                                        kumu_button("重置 Token", ButtonVariant::Outline).on_press(
-                                            move || {
-                                                send(&tx_rotate, DialogOutcome::RotateRemoteToken)
-                                            },
-                                        ),
-                                    )
-                                    .child(
                                         kumu_button("复制链接", ButtonVariant::Outline).on_press(
                                             move || {
-                                                let idx = selected.get_untracked();
-                                                if let Some(ep) = endpoints_for_copy
-                                                    .get(idx)
-                                                    .or_else(|| endpoints_for_copy.first())
-                                                {
+                                                if let Some(url) = copy_url.as_ref() {
                                                     send(
                                                         &tx_copy,
-                                                        DialogOutcome::CopyRemoteUrl(
-                                                            ep.url.clone(),
-                                                        ),
+                                                        DialogOutcome::CopyRemoteUrl(url.clone()),
                                                     );
                                                 }
                                             },
@@ -865,5 +853,36 @@ mod tests {
         app.wait_for("删除项目").expect("title renders");
         app.press("删除").expect("press confirm");
         assert_eq!(rx.try_recv().ok(), Some(DialogOutcome::Confirmed));
+    }
+
+    #[test]
+    fn mobile_connect_dialog_renders_qr_and_copies_link() {
+        let url = "kumu://connect?h=192.168.1.10&p=9876&t=testtoken".to_owned();
+        let qr_svg = crate::remote::qr_svg(&url).expect("generate qr svg");
+        let (mut app, mut rx) = start_windowed(DialogSpec::MobileConnect {
+            port: 9876,
+            active_connections: 0,
+            endpoints: vec![MobileConnectEndpoint {
+                label: "局域网 (192.168.1.10)".into(),
+                host: "192.168.1.10:9876".into(),
+                url: url.clone(),
+                qr_svg,
+            }],
+            remote: MobileRemoteSettings {
+                custom_relay_url: String::new(),
+                default_relay_url: "https://kumu.yankewei.site".into(),
+                has_relay_key: false,
+                relay_status: "外网中继已就绪 · https://kumu.yankewei.site".into(),
+                auto_start: false,
+                prevent_sleep: true,
+            },
+        });
+        app.wait_for("手机连接").expect("title renders");
+        app.wait_for("192.168.1.10:9876")
+            .expect("qr host label renders inside scroll container");
+        app.wait_for("自定义中继 ▸")
+            .expect("custom relay toggle renders");
+        app.press("复制链接").expect("press copy link");
+        assert_eq!(rx.try_recv().ok(), Some(DialogOutcome::CopyRemoteUrl(url)));
     }
 }
