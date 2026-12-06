@@ -20,6 +20,7 @@ pub const TOKEN_LINK: &str = "kumu-link";
 pub const TOKEN_WARNING: &str = "kumu-warning";
 pub const TOKEN_SUCCESS: &str = "kumu-success";
 pub const TOKEN_ACCENT_PILL_BG: &str = "kumu-accent-pill-bg";
+pub const TOKEN_QR_SURFACE: &str = "kumu-qr-surface";
 pub const TOKEN_UI_SCALE: &str = "kumu-ui-scale";
 
 /// Quick desktop color transition used for hover and selection feedback.
@@ -74,6 +75,12 @@ pub fn placeholder_color() -> nsh_platform_gpui::Hsla {
 /// Reactive semantic success color token.
 pub fn success_color() -> AdaptiveColor {
     kumu_color(TOKEN_SUCCESS, |t| t.primary)
+}
+
+/// High-contrast white quiet-zone surface reserved for scannable QR codes in
+/// both light and dark modes.
+pub fn qr_surface_color() -> AdaptiveColor {
+    kumu_color(TOKEN_QR_SURFACE, |_| AdaptiveColor::rgb(0xffffff, 0xffffff))
 }
 
 /// Convert Kumu's light/dark mode to NSH's [`Appearance`].
@@ -141,6 +148,7 @@ pub fn nsh_theme(theme: &KumuTheme) -> nsh_platform_gpui::Theme {
     ] {
         nsh.set_color(name, AdaptiveColor::from(convert_color(c)));
     }
+    nsh.set_color(TOKEN_QR_SURFACE, AdaptiveColor::rgb(0xffffff, 0xffffff));
     nsh.set_number("radius", theme.radius);
     let scale = (theme.font_size / DEFAULT_FONT_SIZE).clamp(0.625, 2.0);
     nsh.set_number(TOKEN_UI_SCALE, scale);

@@ -26,6 +26,7 @@ pub enum ButtonVariant {
     Outline,
     Ghost,
     Danger,
+    DangerGhost,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,58 +80,94 @@ fn button_frame() -> ButtonElement {
         })
 }
 
+fn styled_button_base(
+    variant: ButtonVariant,
+) -> (ButtonElement, fn() -> AdaptiveColor, FontWeight) {
+    let base = button_frame()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .px_2p5()
+        .py_1()
+        .border_1();
+
+    match variant {
+        ButtonVariant::Primary => (
+            base.bg(move || theme().primary)
+                .border_color(AdaptiveColor::TRANSPARENT)
+                .hover(|s| s.opacity(0.9)),
+            || theme().primary_foreground,
+            FontWeight::MEDIUM,
+        ),
+        ButtonVariant::Default => (
+            base.bg(move || theme().secondary)
+                .border_color(move || theme().border)
+                .hover(|s| s.bg(move || theme().accent)),
+            || theme().secondary_foreground,
+            FontWeight::MEDIUM,
+        ),
+        ButtonVariant::Outline => (
+            base.bg(move || theme().background)
+                .border_color(move || theme().border)
+                .hover(|s| s.bg(move || theme().accent)),
+            || theme().foreground,
+            FontWeight::MEDIUM,
+        ),
+        ButtonVariant::Ghost => (
+            base.border_color(AdaptiveColor::TRANSPARENT)
+                .hover(|s| s.bg(move || theme().accent)),
+            || theme().foreground,
+            FontWeight::NORMAL,
+        ),
+        ButtonVariant::Danger => (
+            base.bg(move || theme().destructive)
+                .border_color(AdaptiveColor::TRANSPARENT)
+                .hover(|s| s.opacity(0.9)),
+            || theme().primary_foreground,
+            FontWeight::MEDIUM,
+        ),
+        ButtonVariant::DangerGhost => (
+            base.border_color(AdaptiveColor::TRANSPARENT)
+                .hover(|s| s.bg(move || theme().destructive.opacity(0.12))),
+            || theme().destructive,
+            FontWeight::MEDIUM,
+        ),
+    }
+}
+
 /// Styled Kumu button built over `nsh_base::button()`.
 pub fn kumu_button(
     label: impl IntoReactive<SharedString>,
     variant: ButtonVariant,
 ) -> ButtonElement {
-    let base = button_frame()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .px_2p5()
-        .py_1();
+    let (base, fg, weight) = styled_button_base(variant);
+    base.child(
+        text(label)
+            .text_size(text_xs_size)
+            .font_weight(weight)
+            .text_color(fg),
+    )
+}
 
-    match variant {
-        ButtonVariant::Primary => base.bg(move || theme().primary).child(
-            text(label)
-                .text_size(text_xs_size)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().primary_foreground),
-        ),
-        ButtonVariant::Default => base
-            .bg(move || theme().secondary)
-            .border_1()
-            .border_color(move || theme().border)
-            .hover(|s| s.bg(move || theme().accent))
-            .child(
-                text(label)
-                    .text_size(text_xs_size)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().secondary_foreground),
-            ),
-        ButtonVariant::Outline => base
-            .bg(move || theme().background)
-            .border_1()
-            .border_color(move || theme().border)
-            .hover(|s| s.bg(move || theme().accent))
-            .child(
-                text(label)
-                    .text_size(text_xs_size)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().foreground),
-            ),
-        ButtonVariant::Ghost => base.hover(|s| s.bg(move || theme().accent)).child(
-            text(label)
-                .text_size(text_xs_size)
-                .text_color(move || theme().foreground),
-        ),
-        ButtonVariant::Danger => base.bg(move || theme().destructive).child(
-            text(label)
-                .text_size(text_xs_size)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().primary_foreground),
-        ),
+/// Styled Kumu button with a leading or trailing monochrome SVG icon.
+pub fn kumu_button_with_icon(
+    label: impl IntoReactive<SharedString>,
+    icon_path: &'static str,
+    trailing_icon: bool,
+    variant: ButtonVariant,
+) -> ButtonElement {
+    let (base, fg, weight) = styled_button_base(variant);
+    let glyph = icon_svg(icon_path, 12.0).text_color(fg);
+    let caption = text(label)
+        .text_size(text_xs_size)
+        .font_weight(weight)
+        .text_color(fg);
+    if trailing_icon {
+        base.child(caption).child(glyph)
+    } else {
+        base.child(glyph).child(caption)
     }
 }
 

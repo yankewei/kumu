@@ -21,3 +21,18 @@ access, and light/dark appearances.
 | Sessions arriving from live panes or history scans | No entrance/reorder animation; preserve stable row identity and avoid distracting movement during background refresh. |
 | Refresh action | No continuous spinner; the existing scan remains background work and the list updates when results arrive. |
 | Reduced motion | Omit hover/selection transitions; disclosure and progressive loading remain immediate. |
+
+## Mobile connect dialog
+
+**Scope:** Desktop/macOS modal dialog opened from the sidebar smartphone trigger to pair Kumu Mobile via QR code or deep link and configure relay/residency options. Keep the existing Kumu theme tokens, strict two-step type scale (`14px` / `12px`), keyboard navigation, and light/dark appearances.
+
+### Motion inventory
+
+| Change | Motion |
+|---|---|
+| Dialog open / close | Mounts/unmounts immediately over the dimmed backdrop, consistent with other Kumu modal dialogs (`TextInput`, `Confirm`, `WorktreePicker`). |
+| Button hover and pressed | Quiet color/opacity transition (`MOTION_QUICK_MS`, 120 ms) on hover; pressed deepens opacity (0.75) without size or layout shift. |
+| Relay settings disclosure | Chevron icon swaps between right/down; settings section appears/disappears immediately so focus and scroll height stay predictable. |
+| Auto-start / prevent-sleep switches | Native `kumu_switch_bare` track color and thumb translation state update. |
+| Copy link / save / rotate feedback | Immediate toast confirmation via existing `ToastOverlay`; no extra modal animation. |
+| Reduced motion | Omit hover/color transitions; disclosure and switch state updates remain immediate. |

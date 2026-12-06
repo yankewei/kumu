@@ -7,10 +7,26 @@ use crate::app::layout::PaneId;
 use crate::git::WorktreeEntry;
 use crate::nsh_ui::dialogs::{
     ActiveDialog, DialogOutcome, DialogSpec, MobileConnectEndpoint, MobileRemoteSettings,
-    WorktreeChoice,
+    RelayStatusTone, WorktreeChoice,
 };
 use crate::theme::KumuTheme;
 use crate::ui::SettingsWindow;
+
+/// Strip scheme and path from a relay URL for concise display (e.g. `kumu.yankewei.site`).
+fn short_relay_host(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .unwrap_or(trimmed);
+    without_scheme
+        .split('/')
+        .next()
+        .unwrap_or(without_scheme)
+        .to_owned()
+}
 
 impl KumuApp {
     /// Open a full-window Pure Rust NSH modal dialog and clear it automatically
@@ -80,20 +96,39 @@ impl KumuApp {
         let prevent_sleep = Self::configured_prevent_sleep();
 
         let active_public_url = self.relay_handle.as_ref().map(|r| r.public_url());
-        let relay_status = match self.relay_handle.as_ref() {
-            None => "外网中继：已关闭（仅局域网）".into(),
-            Some(relay) => match relay.state() {
-                crate::remote::relay::RelayState::Connected { .. } => {
-                    format!("外网中继已就绪 · {}", relay.config().relay_url)
+        let active_relay_host = self
+            .relay_handle
+            .as_ref()
+            .map(|r| short_relay_host(&r.config().relay_url));
+        let (relay_tone, relay_status, relay_error) = match self.relay_handle.as_ref() {
+            None => (
+                RelayStatusTone::Off,
+                "外网中继已关闭（仅局域网）".to_owned(),
+                None,
+            ),
+            Some(relay) => {
+                let host = short_relay_host(&relay.config().relay_url);
+                match relay.state() {
+                    crate::remote::relay::RelayState::Connected { .. } => (
+                        RelayStatusTone::Connected,
+                        format!("外网中继已就绪 · {host}"),
+                        None,
+                    ),
+                    crate::remote::relay::RelayState::Connecting => (
+                        RelayStatusTone::Connecting,
+                        format!("正在连接中继 · {host}"),
+                        None,
+                    ),
+                    crate::remote::relay::RelayState::Error(err) => (
+                        RelayStatusTone::Error,
+                        format!("外网中继重连中 · {host}"),
+                        Some(err),
+                    ),
+                    crate::remote::relay::RelayState::Stopped => {
+                        (RelayStatusTone::Off, "外网中继已停止".to_owned(), None)
+                    }
                 }
-                crate::remote::relay::RelayState::Connecting => {
-                    format!("正在连接外网中继 · {}", relay.config().relay_url)
-                }
-                crate::remote::relay::RelayState::Error(err) => {
-                    format!("外网中继重连中：{err}")
-                }
-                crate::remote::relay::RelayState::Stopped => "外网中继已停止".into(),
-            },
+            }
         };
 
         let addresses = crate::remote::detect_addresses();
@@ -105,7 +140,7 @@ impl KumuApp {
         let mut endpoints: Vec<MobileConnectEndpoint> = Vec::new();
         let primary_lan = filtered_addrs.iter().find(|a| !a.is_loopback);
         if let Some(pub_url) = active_public_url.as_deref() {
-            let (url, host) = if let Some(lan) = primary_lan {
+            let (url, lan_address) = if let Some(lan) = primary_lan {
                 (
                     crate::remote::connect_url_with_remote(
                         Some(&lan.host),
@@ -114,7 +149,7 @@ impl KumuApp {
                         Some(pub_url),
                         Some(&public_token),
                     ),
-                    format!("{}:{} + {}", lan.host, port, pub_url),
+                    Some(format!("{}:{}", lan.host, port)),
                 )
             } else {
                 (
@@ -125,13 +160,15 @@ impl KumuApp {
                         Some(pub_url),
                         Some(&public_token),
                     ),
-                    pub_url.to_owned(),
+                    None,
                 )
             };
             if let Some(qr_svg) = crate::remote::qr_svg(&url) {
                 endpoints.push(MobileConnectEndpoint {
-                    label: "内外网自动".into(),
-                    host,
+                    lan_address,
+                    relay_host: active_relay_host
+                        .clone()
+                        .or_else(|| Some(short_relay_host(pub_url))),
                     url,
                     qr_svg,
                 });
@@ -140,8 +177,8 @@ impl KumuApp {
             let url = crate::remote::connect_url(&addr.host, port, &lan_token);
             if let Some(qr_svg) = crate::remote::qr_svg(&url) {
                 endpoints.push(MobileConnectEndpoint {
-                    label: addr.label.clone(),
-                    host: format!("{}:{}", addr.host, port),
+                    lan_address: Some(format!("{}:{}", addr.host, port)),
+                    relay_host: None,
                     url,
                     qr_svg,
                 });
@@ -152,7 +189,9 @@ impl KumuApp {
             custom_relay_url,
             default_relay_url: crate::remote::relay::DEFAULT_RELAY_URL.to_owned(),
             has_relay_key,
+            relay_tone,
             relay_status,
+            relay_error,
             auto_start,
             prevent_sleep,
         };

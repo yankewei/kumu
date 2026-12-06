@@ -23,11 +23,20 @@ pub struct WorktreeChoice {
     pub open_project_id: Option<i64>,
 }
 
+/// Semantic status tone for the remote relay uplink indicator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayStatusTone {
+    Connected,
+    Connecting,
+    Error,
+    Off,
+}
+
 /// One selectable host endpoint shown in the Mobile Connect QR dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MobileConnectEndpoint {
-    pub label: String,
-    pub host: String,
+    pub lan_address: Option<String>,
+    pub relay_host: Option<String>,
     pub url: String,
     pub qr_svg: String,
 }
@@ -39,7 +48,9 @@ pub struct MobileRemoteSettings {
     pub custom_relay_url: String,
     pub default_relay_url: String,
     pub has_relay_key: bool,
+    pub relay_tone: RelayStatusTone,
     pub relay_status: String,
+    pub relay_error: Option<String>,
     pub auto_start: bool,
     pub prevent_sleep: bool,
 }
@@ -115,10 +126,13 @@ mod view {
     use nsh_core::element::{AccessibilityRole, ImageSrc, scroll, svg};
     use nsh_core::prelude::*;
 
-    use super::{DialogOutcome, DialogSpec, MOUNTS};
+    use super::{DialogOutcome, DialogSpec, MOUNTS, RelayStatusTone};
+    use crate::nsh_ui::assets::icon_svg;
     use crate::nsh_ui::components::{
-        ButtonVariant, kumu_button, kumu_input, meta_text, row_title, section_title,
+        ButtonVariant, ControlTone, PillTone, kumu_button, kumu_button_with_icon, kumu_icon_button,
+        kumu_input, kumu_switch_bare, meta_text, pill, row_title, section_title,
     };
+    use crate::nsh_ui::theme::{qr_surface_color, success_color, text_xs_size, warning_color};
 
     #[derive(Clone, Debug, PartialEq, Props)]
     pub(super) struct DialogRootProps {
@@ -384,9 +398,19 @@ mod view {
                 let auto_start = signal(remote.auto_start);
                 let prevent_sleep = signal(remote.prevent_sleep);
                 let has_relay_key = remote.has_relay_key;
-                let default_relay_url = remote.default_relay_url.clone();
+                let default_relay_host = remote
+                    .default_relay_url
+                    .trim()
+                    .strip_prefix("https://")
+                    .or_else(|| remote.default_relay_url.trim().strip_prefix("http://"))
+                    .unwrap_or(remote.default_relay_url.trim())
+                    .trim_end_matches('/')
+                    .to_owned();
+                let relay_tone = remote.relay_tone;
                 let relay_status = remote.relay_status.clone();
+                let relay_error = remote.relay_error.clone();
 
+                let tx_close = tx.clone();
                 let tx_stop = tx.clone();
                 let tx_rotate = tx.clone();
                 let tx_refresh = tx.clone();
@@ -395,82 +419,185 @@ mod view {
                 let tx_reset = tx.clone();
                 let tx_done = tx.clone();
 
-                let status_line = if active_connections > 0 {
-                    format!("运行中 · 端口 {port} · {active_connections} 台设备已连接")
+                let status_badge = if active_connections > 0 {
+                    pill(format!("{active_connections} 台已连接"), PillTone::Accent)
                 } else {
-                    format!("运行中 · 端口 {port} · 手机扫码即可连接（内外网自动切换）")
+                    pill(format!("端口 {port}"), PillTone::Neutral)
+                };
+
+                let mono_family = || {
+                    active_theme()
+                        .font_mono
+                        .clone()
+                        .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
                 };
 
                 let qr_block = if let Some(ep) = primary_endpoint.as_ref() {
+                    let mut endpoint_meta = view()
+                        .flex_row()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_center()
+                        .gap_1p5();
+                    if let Some(lan) = ep.lan_address.as_ref() {
+                        endpoint_meta = endpoint_meta
+                            .child(meta_text("局域网").flex_shrink_0())
+                            .child(
+                                text(lan.clone())
+                                    .flex_shrink_0()
+                                    .text_size(text_xs_size)
+                                    .text_color(move || active_theme().foreground)
+                                    .font_family(mono_family),
+                            );
+                    }
+                    if ep.lan_address.is_some() && ep.relay_host.is_some() {
+                        endpoint_meta = endpoint_meta.child(meta_text("·").flex_shrink_0());
+                    }
+                    if let Some(relay_host) = ep.relay_host.as_ref() {
+                        endpoint_meta = endpoint_meta.child(
+                            text(relay_host.clone())
+                                .min_w_0()
+                                .app_class("truncate")
+                                .text_size(text_xs_size)
+                                .text_color(move || active_theme().muted_foreground)
+                                .font_family(mono_family),
+                        );
+                    }
+
                     view()
                         .flex_col()
                         .items_center()
-                        .gap_2()
+                        .gap_2p5()
                         .w_full()
                         .child(
                             view()
                                 .p_2()
-                                .rounded(px(12.0))
+                                .rounded(px(8.0))
+                                .overflow_hidden()
+                                .bg(qr_surface_color)
                                 .border_1()
                                 .border_color(move || active_theme().border)
                                 .child(
                                     svg(ImageSrc::svg_markup(ep.qr_svg.as_str()))
-                                        .w(px(196.0))
-                                        .h(px(196.0)),
+                                        .w(px(184.0))
+                                        .h(px(184.0)),
                                 ),
                         )
-                        .child(
-                            text(ep.host.clone())
-                                .text_size(px(12.0))
-                                .text_color(move || active_theme().muted_foreground)
-                                .font_family(move || {
-                                    active_theme().font_mono.clone().unwrap_or_else(|| {
-                                        SharedString::from(crate::theme::SYSTEM_FONT_FAMILY)
-                                    })
-                                }),
-                        )
+                        .child(endpoint_meta)
                         .into_element()
                 } else {
-                    meta_text("未检测到可用网络地址").into_element()
+                    view()
+                        .w_full()
+                        .py_8()
+                        .rounded(px(8.0))
+                        .bg(move || active_theme().muted.opacity(0.35))
+                        .border_1()
+                        .border_color(move || active_theme().border)
+                        .items_center()
+                        .justify_center()
+                        .child(meta_text("未检测到可用网络地址"))
+                        .into_element()
                 };
 
-                let relay_card = dynamic(move || {
+                let status_dot_color = move || match relay_tone {
+                    RelayStatusTone::Connected => success_color(),
+                    RelayStatusTone::Connecting => warning_color(),
+                    RelayStatusTone::Error => active_theme().destructive,
+                    RelayStatusTone::Off => active_theme().muted_foreground,
+                };
+
+                let switch_row = |title: &'static str, desc: &'static str, state: Signal<bool>| {
+                    view()
+                        .flex_row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(row_title(title))
+                                .child(meta_text(desc)),
+                        )
+                        .child(
+                            kumu_switch_bare(move || state.get())
+                                .accessibility_label(title)
+                                .flex_shrink_0()
+                                .on_change(move |next: &bool| state.set(*next)),
+                        )
+                };
+
+                let relay_section = dynamic(move || {
                     let expanded = show_custom_relay.get();
                     let tx_r = tx_refresh.clone();
                     let tx_rot = tx_rotate.clone();
                     let tx_s = tx_save.clone();
                     let tx_rst = tx_reset.clone();
 
-                    let mut card = view()
+                    let mut section = view()
                         .flex_col()
                         .w_full()
-                        .gap_2()
-                        .p_3()
                         .rounded(px(8.0))
+                        .bg(move || active_theme().muted.opacity(0.35))
                         .border_1()
                         .border_color(move || active_theme().border)
                         .child(
                             view()
                                 .flex_row()
                                 .w_full()
-                                .justify_between()
+                                .px_3()
+                                .py_2p5()
                                 .items_center()
+                                .justify_between()
                                 .gap_2()
-                                .child(meta_text(relay_status.clone()))
                                 .child(
                                     view()
                                         .flex_row()
-                                        .gap_1p5()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            view()
+                                                .w(px(7.0))
+                                                .h(px(7.0))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(status_dot_color),
+                                        )
+                                        .child(
+                                            text(relay_status.clone())
+                                                .flex_1()
+                                                .min_w_0()
+                                                .app_class("truncate")
+                                                .text_size(text_xs_size)
+                                                .text_color(move || active_theme().foreground),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_1()
                                         .child(kumu_button("刷新", ButtonVariant::Ghost).on_press(
-                                            move || send(&tx_r, DialogOutcome::RefreshRemoteDialog),
+                                            move || {
+                                                send(&tx_r, DialogOutcome::RefreshRemoteDialog);
+                                            },
                                         ))
                                         .child(
-                                            kumu_button(
+                                            kumu_button_with_icon(
+                                                if expanded { "收起" } else { "中继设置" },
                                                 if expanded {
-                                                    "收起 ▾"
+                                                    "icons/chevron-down.svg"
                                                 } else {
-                                                    "自定义中继 ▸"
+                                                    "icons/chevron-right.svg"
                                                 },
+                                                true,
                                                 ButtonVariant::Outline,
                                             )
                                             .on_press(move || show_custom_relay.set(!expanded)),
@@ -479,187 +606,288 @@ mod view {
                         );
 
                     if expanded {
-                        let key_placeholder = if has_relay_key && !clear_relay_key.get() {
-                            "中继访问密钥（已保存，留空保持不变）"
-                        } else {
-                            "选填：中继访问密钥（RELAY_ACCESS_KEY）"
-                        };
                         let url_placeholder =
-                            format!("留空使用默认 {default_relay_url}，填 off 仅局域网");
-                        let auto_start_on = auto_start.get();
-                        let prevent_sleep_on = prevent_sleep.get();
+                            format!("留空默认 {default_relay_host}，填 off 仅局域网");
 
                         let mut form = view()
-                            .mt_1()
                             .flex_col()
                             .w_full()
-                            .gap_2()
-                            .child(meta_text(
-                                "默认使用内置 Cloudflare Relay，零配置即可外网连接；也可指向你自建的 relay 服务。",
-                            ))
-                            .child(
-                                kumu_input(url_placeholder)
-                                    .w_full()
-                                    .value(move || custom_relay_url.get())
-                                    .on_change(move |v: &str| custom_relay_url.set(v.to_owned())),
-                            )
-                            .child(
-                                kumu_input(key_placeholder)
-                                    .w_full()
-                                    .value(move || relay_access_key.get())
-                                    .on_change(move |v: &str| {
-                                        if !v.trim().is_empty() {
-                                            clear_relay_key.set(false);
-                                        }
-                                        relay_access_key.set(v.to_owned());
-                                    }),
-                            );
+                            .px_3()
+                            .py_3()
+                            .gap_3()
+                            .border_t_1()
+                            .border_t_color(move || active_theme().border);
 
-                        if has_relay_key && !clear_relay_key.get() {
+                        if let Some(err) = relay_error.as_ref() {
                             form = form.child(
-                                view().flex_row().justify_end().child(
-                                    kumu_button("清除访问密钥", ButtonVariant::Ghost)
-                                        .on_press(move || clear_relay_key.set(true)),
-                                ),
+                                text(format!("最近错误：{err}"))
+                                    .w_full()
+                                    .text_size(text_xs_size)
+                                    .text_color(move || active_theme().destructive),
                             );
                         }
 
-                        form = form.child(
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap_1p5()
-                                .child(
-                                    kumu_button(
-                                        if auto_start_on {
-                                            "✓ 启动时自动开启"
-                                        } else {
-                                            "启动时自动开启"
-                                        },
-                                        if auto_start_on {
-                                            ButtonVariant::Primary
-                                        } else {
-                                            ButtonVariant::Outline
-                                        },
+                        form = form
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .w_full()
+                                    .gap_1()
+                                    .child(row_title("中继服务器"))
+                                    .child(
+                                        kumu_input(url_placeholder)
+                                            .label("中继服务器")
+                                            .w_full()
+                                            .value(move || custom_relay_url.get())
+                                            .on_change(move |v: &str| {
+                                                custom_relay_url.set(v.to_owned());
+                                            }),
                                     )
-                                    .on_press(move || auto_start.set(!auto_start_on)),
-                                )
-                                .child(
-                                    kumu_button(
-                                        if prevent_sleep_on {
-                                            "✓ 运行时防止休眠"
-                                        } else {
-                                            "运行时防止休眠"
-                                        },
-                                        if prevent_sleep_on {
-                                            ButtonVariant::Primary
-                                        } else {
-                                            ButtonVariant::Outline
-                                        },
+                                    .child(meta_text(
+                                        "默认使用内置 Kumu Relay，也可填写自建中继地址。",
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .w_full()
+                                    .gap_1()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(row_title("访问密钥（选填）"))
+                                            .child(dynamic(move || {
+                                                if has_relay_key && !clear_relay_key.get() {
+                                                    kumu_button(
+                                                        "清除密钥",
+                                                        ButtonVariant::DangerGhost,
+                                                    )
+                                                    .on_press(move || clear_relay_key.set(true))
+                                                    .into_element()
+                                                } else {
+                                                    view().into_element()
+                                                }
+                                            })),
                                     )
-                                    .on_press(move || prevent_sleep.set(!prevent_sleep_on)),
-                                ),
-                        );
-
-                        form = form.child(
-                            view()
-                                .flex_row()
-                                .w_full()
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .child(kumu_button("重置 Token", ButtonVariant::Ghost).on_press(
-                                    move || send(&tx_rot, DialogOutcome::RotateRemoteToken),
-                                ))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .gap_2()
-                                        .child(
-                                            kumu_button("恢复默认", ButtonVariant::Ghost).on_press(
-                                                move || {
-                                                    send(
-                                                        &tx_rst,
-                                                        DialogOutcome::SaveRemoteConfig {
-                                                            custom_relay_url: String::new(),
-                                                            relay_access_key: String::new(),
-                                                            clear_relay_key: true,
-                                                            auto_start: auto_start.get_untracked(),
-                                                            prevent_sleep: prevent_sleep
-                                                                .get_untracked(),
-                                                        },
-                                                    );
-                                                },
-                                            ),
-                                        )
-                                        .child(
-                                            kumu_button("保存并重连", ButtonVariant::Primary)
-                                                .on_press(move || {
-                                                    send(
-                                                        &tx_s,
-                                                        DialogOutcome::SaveRemoteConfig {
-                                                            custom_relay_url: custom_relay_url
-                                                                .get_untracked(),
-                                                            relay_access_key: relay_access_key
-                                                                .get_untracked(),
-                                                            clear_relay_key: clear_relay_key
-                                                                .get_untracked(),
-                                                            auto_start: auto_start.get_untracked(),
-                                                            prevent_sleep: prevent_sleep
-                                                                .get_untracked(),
-                                                        },
-                                                    );
-                                                }),
+                                    .child(
+                                        kumu_input(move || {
+                                            if has_relay_key && !clear_relay_key.get() {
+                                                "已保存在钥匙串，留空保持不变".to_owned()
+                                            } else {
+                                                "仅自建中继开启鉴权时填写".to_owned()
+                                            }
+                                        })
+                                        .label("访问密钥")
+                                        .w_full()
+                                        .value(move || relay_access_key.get())
+                                        .on_change(
+                                            move |v: &str| {
+                                                if !v.trim().is_empty() {
+                                                    clear_relay_key.set(false);
+                                                }
+                                                relay_access_key.set(v.to_owned());
+                                            },
                                         ),
-                                ),
-                        );
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .w_full()
+                                    .pt_2p5()
+                                    .gap_2p5()
+                                    .border_t_1()
+                                    .border_t_color(move || active_theme().border)
+                                    .child(switch_row(
+                                        "启动时自动开启",
+                                        "打开 Kumu 时自动启动手机远程服务",
+                                        auto_start,
+                                    ))
+                                    .child(switch_row(
+                                        "运行时防止休眠",
+                                        "远程服务运行期间保持 Mac 唤醒",
+                                        prevent_sleep,
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .w_full()
+                                    .pt_2p5()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .border_t_1()
+                                    .border_t_color(move || active_theme().border)
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                kumu_button("重置 Token", ButtonVariant::Ghost)
+                                                    .on_press(move || {
+                                                        send(
+                                                            &tx_rot,
+                                                            DialogOutcome::RotateRemoteToken,
+                                                        );
+                                                    }),
+                                            )
+                                            .child(
+                                                kumu_button("恢复默认", ButtonVariant::Ghost)
+                                                    .on_press(move || {
+                                                        send(
+                                                            &tx_rst,
+                                                            DialogOutcome::SaveRemoteConfig {
+                                                                custom_relay_url: String::new(),
+                                                                relay_access_key: String::new(),
+                                                                clear_relay_key: true,
+                                                                auto_start: auto_start
+                                                                    .get_untracked(),
+                                                                prevent_sleep: prevent_sleep
+                                                                    .get_untracked(),
+                                                            },
+                                                        );
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        kumu_button("保存并重连", ButtonVariant::Primary).on_press(
+                                            move || {
+                                                send(
+                                                    &tx_s,
+                                                    DialogOutcome::SaveRemoteConfig {
+                                                        custom_relay_url: custom_relay_url
+                                                            .get_untracked(),
+                                                        relay_access_key: relay_access_key
+                                                            .get_untracked(),
+                                                        clear_relay_key: clear_relay_key
+                                                            .get_untracked(),
+                                                        auto_start: auto_start.get_untracked(),
+                                                        prevent_sleep: prevent_sleep
+                                                            .get_untracked(),
+                                                    },
+                                                );
+                                            },
+                                        ),
+                                    ),
+                            );
 
-                        card = card.child(form);
+                        section = section.child(form);
                     }
 
-                    card.into_element()
+                    section.into_element()
                 });
 
                 let copy_url = primary_endpoint.map(|ep| ep.url);
+                let has_copy_url = copy_url.is_some();
 
                 view()
                     .flex_col()
-                    .w(px(440.0))
-                    .p_5()
-                    .gap_3()
+                    .w(px(456.0))
+                    .app_class("max-w-[92%]")
                     .rounded(px(10.0))
                     .bg(move || active_theme().popover)
                     .border_1()
                     .border_color(move || active_theme().border)
-                    .child(section_title("手机连接"))
-                    .child(meta_text(status_line))
+                    .shadow_lg()
+                    .overflow_hidden()
                     .child(
-                        scroll().smooth_wheel(true).w_full().max_h(px(480.0)).child(
+                        view()
+                            .flex_col()
+                            .w_full()
+                            .px_5()
+                            .pt_5()
+                            .pb_3()
+                            .gap_1()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .child(
+                                                icon_svg("icons/smartphone.svg", 15.0).text_color(
+                                                    move || active_theme().muted_foreground,
+                                                ),
+                                            )
+                                            .child(section_title("手机连接")),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(status_badge)
+                                            .child(kumu_icon_button(
+                                                "关闭",
+                                                icon_svg("icons/x.svg", 13.0).text_color(
+                                                    move || active_theme().muted_foreground,
+                                                ),
+                                                ControlTone::Default,
+                                                move || send(&tx_close, DialogOutcome::Dismissed),
+                                            )),
+                                    ),
+                            )
+                            .child(meta_text(
+                                "使用 Kumu iOS 扫码连接，自动在局域网与外网中继之间切换。",
+                            )),
+                    )
+                    .child(
+                        scroll().smooth_wheel(true).w_full().max_h(px(460.0)).child(
                             view()
                                 .flex_col()
                                 .w_full()
-                                .gap_3()
+                                .px_5()
+                                .pb_4()
+                                .gap_4()
                                 .child(qr_block)
-                                .child(relay_card),
+                                .child(relay_section),
                         ),
                     )
                     .child(
                         view()
-                            .mt_1()
                             .flex_row()
                             .w_full()
+                            .px_5()
+                            .py_3()
                             .justify_between()
                             .items_center()
+                            .gap_2()
+                            .border_t_1()
+                            .border_t_color(move || active_theme().border)
+                            .bg(move || active_theme().muted.opacity(0.25))
                             .child(
-                                kumu_button("停止服务", ButtonVariant::Danger)
+                                kumu_button("停止服务", ButtonVariant::DangerGhost)
                                     .on_press(move || send(&tx_stop, DialogOutcome::StopRemote)),
                             )
                             .child(
                                 view()
                                     .flex_row()
+                                    .flex_shrink_0()
+                                    .items_center()
                                     .gap_2()
                                     .child(
-                                        kumu_button("复制链接", ButtonVariant::Outline).on_press(
+                                        kumu_button_with_icon(
+                                            "复制链接",
+                                            "icons/copy.svg",
+                                            false,
+                                            ButtonVariant::Outline,
+                                        )
+                                        .disabled(!has_copy_url)
+                                        .on_press(
                                             move || {
                                                 if let Some(url) = copy_url.as_ref() {
                                                     send(
@@ -670,9 +898,19 @@ mod view {
                                             },
                                         ),
                                     )
-                                    .child(kumu_button("完成", ButtonVariant::Primary).on_press(
-                                        move || send(&tx_done, DialogOutcome::Dismissed),
-                                    )),
+                                    .child(dynamic(move || {
+                                        let tx_d = tx_done.clone();
+                                        let variant = if show_custom_relay.get() {
+                                            ButtonVariant::Outline
+                                        } else {
+                                            ButtonVariant::Primary
+                                        };
+                                        kumu_button("完成", variant)
+                                            .on_press(move || {
+                                                send(&tx_d, DialogOutcome::Dismissed);
+                                            })
+                                            .into_element()
+                                    })),
                             ),
                     )
                     .into_element()
@@ -863,8 +1101,8 @@ mod tests {
             port: 9876,
             active_connections: 0,
             endpoints: vec![MobileConnectEndpoint {
-                label: "局域网 (192.168.1.10)".into(),
-                host: "192.168.1.10:9876".into(),
+                lan_address: Some("192.168.1.10:9876".into()),
+                relay_host: Some("kumu.yankewei.site".into()),
                 url: url.clone(),
                 qr_svg,
             }],
@@ -872,7 +1110,9 @@ mod tests {
                 custom_relay_url: String::new(),
                 default_relay_url: "https://kumu.yankewei.site".into(),
                 has_relay_key: false,
-                relay_status: "外网中继已就绪 · https://kumu.yankewei.site".into(),
+                relay_tone: RelayStatusTone::Connected,
+                relay_status: "外网中继已就绪 · kumu.yankewei.site".into(),
+                relay_error: None,
                 auto_start: false,
                 prevent_sleep: true,
             },
@@ -880,9 +1120,57 @@ mod tests {
         app.wait_for("手机连接").expect("title renders");
         app.wait_for("192.168.1.10:9876")
             .expect("qr host label renders inside scroll container");
-        app.wait_for("自定义中继 ▸")
+        app.wait_for("中继设置")
             .expect("custom relay toggle renders");
+
+        // All footer buttons share the exact same box height across variants.
+        let stop_h = app
+            .screen()
+            .layout("role:button[停止服务]")
+            .expect("query stop button layout")
+            .expect("stop button layout")
+            .bounds
+            .size
+            .height
+            .0;
+        let copy_h = app
+            .screen()
+            .layout("role:button[复制链接]")
+            .expect("query copy button layout")
+            .expect("copy button layout")
+            .bounds
+            .size
+            .height
+            .0;
+        let done_h = app
+            .screen()
+            .layout("role:button[完成]")
+            .expect("query done button layout")
+            .expect("done button layout")
+            .bounds
+            .size
+            .height
+            .0;
+        assert!((stop_h - copy_h).abs() < 0.5 && (copy_h - done_h).abs() < 0.5);
+
         app.press("复制链接").expect("press copy link");
         assert_eq!(rx.try_recv().ok(), Some(DialogOutcome::CopyRemoteUrl(url)));
+
+        app.press("中继设置").expect("expand relay settings");
+        app.wait_for("保存并重连")
+            .expect("relay settings form expands");
+        app.press("启动时自动开启")
+            .expect("toggle auto start switch");
+        app.press("保存并重连").expect("save relay config");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(DialogOutcome::SaveRemoteConfig {
+                custom_relay_url: String::new(),
+                relay_access_key: String::new(),
+                clear_relay_key: false,
+                auto_start: true,
+                prevent_sleep: true,
+            })
+        );
     }
 }
