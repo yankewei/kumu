@@ -917,6 +917,42 @@ impl Vt {
         value
     }
 
+    /// Query a DEC private mode (`CSI ? mode h/l`) from the terminal.
+    pub fn dec_mode(&self, mode: u16) -> bool {
+        let mut cfg = GhosttyTerminalModeConfig { mode, value: false };
+        let ok = unsafe {
+            ghostty_terminal_get(
+                self.term,
+                GHOSTTY_TERMINAL_DATA_MODE,
+                &mut cfg as *mut _ as *mut c_void,
+            ) == GHOSTTY_SUCCESS
+        };
+        ok && cfg.value
+    }
+
+    /// Read the interactive DEC private modes a remote terminal emulator has to
+    /// mirror (mouse tracking/format, alternate scroll, cursor-key mode,
+    /// bracketed paste) so it matches the host's input semantics.
+    ///
+    /// Stored on the [`Snapshot`](super::Snapshot) rather than encoded here, so
+    /// the paths that only have a published screen — the terminal thread having
+    /// already exited — still describe the same modes.
+    pub fn remote_modes(&self) -> RemoteModes {
+        RemoteModes {
+            mouse_x10: self.dec_mode(9),
+            mouse_normal: self.dec_mode(1000),
+            mouse_button: self.dec_mode(1002),
+            mouse_any: self.dec_mode(1003),
+            mouse_utf8: self.dec_mode(1005),
+            mouse_urxvt: self.dec_mode(1015),
+            mouse_sgr: self.dec_mode(1006),
+            mouse_sgr_pixels: self.dec_mode(1016),
+            alternate_scroll: self.dec_mode(1007),
+            cursor_keys: self.dec_mode(1),
+            bracketed_paste: self.dec_mode(2004),
+        }
+    }
+
     pub fn alt_screen(&self) -> bool {
         let mut screen: GhosttyTerminalScreen = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
         unsafe {

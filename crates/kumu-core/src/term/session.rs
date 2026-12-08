@@ -1295,6 +1295,9 @@ impl Running {
                         .map(|row| row.len() as u16)
                         .unwrap_or(80);
                     let rows = snapshot.rows;
+                    // `to_ansi` already carries the interactive DEC modes, so
+                    // the snapshot alone is enough to put a remote emulator in
+                    // sync before live PTY bytes start streaming.
                     let initial_ansi = snapshot.to_ansi();
                     let (tx, rx) = mpsc::sync_channel(PTY_SUBSCRIBER_QUEUE);
                     let lease = self.live.add_pty_subscriber(tx);
@@ -1794,12 +1797,12 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_pty_lease_clears_on_drop_and_preserves_alt_screen() {
+    fn subscribe_pty_lease_clears_on_drop_and_preserves_alt_screen_and_mouse_modes() {
         let (term, _wake) = Term::launch(
             "/bin/sh".into(),
             vec![
                 "-c".into(),
-                "printf '\\033[?1049h\\033[1;1HALT_OK'; sleep 2".into(),
+                "printf '\\033[?1049h\\033[?1002h\\033[?1006h\\033[1;1HALT_OK'; sleep 2".into(),
             ],
             std::env::temp_dir(),
             TermColors::default(),
@@ -1814,6 +1817,10 @@ mod tests {
         assert!(
             ansi.contains("\x1b[?1049h"),
             "expected alt screen enter: {ansi:?}"
+        );
+        assert!(
+            ansi.contains("\x1b[?1002h") && ansi.contains("\x1b[?1006h"),
+            "expected mouse tracking modes in initial snapshot: {ansi:?}"
         );
         assert!(
             !ansi.contains("\r\n"),

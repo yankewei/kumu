@@ -145,27 +145,13 @@ final class ProtocolTests: XCTestCase {
 
     @MainActor
     func testKumuTerminalViewSuppressesQueryRepliesAndKeepsAltScreenStable() async throws {
-        final class SpyDelegate: NSObject, TerminalViewDelegate {
-            var sent: [Data] = []
-            func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
-            func setTerminalTitle(source: TerminalView, title: String) {}
-            func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
-            func scrolled(source: TerminalView, position: Double) {}
-            func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}
-            func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
-            func clipboardCopy(source: TerminalView, content: Data) {}
-            func send(source: TerminalView, data: ArraySlice<UInt8>) {
-                sent.append(Data(data))
-            }
-        }
-
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
         let vc = UIViewController()
         window.rootViewController = vc
         window.makeKeyAndVisible()
 
         let tv = KumuTerminalView(frame: CGRect(x: 0, y: 0, width: 393, height: 560))
-        let spy = SpyDelegate()
+        let spy = SpyTerminalDelegate()
         tv.terminalDelegate = spy
         tv.font = UIFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         tv.contentInsetAdjustmentBehavior = .never
@@ -195,4 +181,168 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(shrunk.viewportRow, 0, "Alt screen must not scroll into primary scrollback")
         XCTAssertEqual(tv.contentOffset.y, 0, accuracy: 0.5)
     }
+
+    func testMouseReportSequenceFilter() {
+        let allowed = [
+            "\u{1B}[<64;12;8M",     // SGR wheel up
+            "\u{1B}[<65;12;8M",     // SGR wheel down
+            "\u{1B}[<0;5;3m",       // SGR button release
+            "\u{1B}[<35;1200;900M", // SGR-Pixels (mode 1016)
+            "\u{1B}[M !!",          // X10 mouse report
+            "\u{1B}[32;10;5M",      // URxvt mouse report
+        ]
+        for seq in allowed {
+            let bytes = [UInt8](seq.utf8)
+            XCTAssertTrue(KumuTerminalView.isMouseReportSequence(bytes[...]), "Expected mouse packet to pass: \(seq)")
+        }
+
+        // Mode 1005 encodes a coordinate past column 94 as a UTF-8 sequence, so
+        // the packet grows past four bytes. SwiftTerm's `.utf8` protocol emits
+        // exactly this shape, which is why the X10 branch cannot assume one
+        // byte per coordinate.
+        let utf8X10: [UInt8] = [0x1B, 0x5B, 0x4D, 0x20, 0xC3, 0xA9, 0x21]
+        XCTAssertTrue(
+            KumuTerminalView.isMouseReportSequence(utf8X10[...]),
+            "Expected a UTF-8 encoded X10 packet to pass"
+        )
+
+        let blocked = [
+            "\u{1B}[?62;4c",      // DA1 query reply
+            "\u{1B}[4;560;393t",  // CSI 14t reply
+            "\u{1B}[1;1R",        // CPR reply
+            "\u{1B}[I",           // Focus in
+            "\u{1B}[?997;1n",     // Color scheme report
+            "\u{1B}[48;24;80t",   // In-band resize report
+            "\u{1B}]10;rgb:ffff/ffff/ffff\u{1B}\\", // OSC 10 color reply
+            "\u{1B}[A",           // Arrow up
+            "\u{1B}[M",           // Truncated X10 packet
+            // SwiftTerm calls `sendResponse` once per event. A batch is rejected
+            // rather than half-forwarded, so a future batching dependency fails
+            // here instead of silently dropping clicks in the field.
+            "\u{1B}[<0;5;3M\u{1B}[<0;5;3m",
+        ]
+        for seq in blocked {
+            let bytes = [UInt8](seq.utf8)
+            XCTAssertFalse(KumuTerminalView.isMouseReportSequence(bytes[...]), "Expected non-mouse reply to be blocked: \(seq)")
+        }
+    }
+
+    @MainActor
+    func testKumuTerminalViewMirrorsInputModesForwardsMouseAndResetsOnReattach() async throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        let vc = UIViewController()
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+
+        let controller = TerminalController()
+        let tv = KumuTerminalView(frame: CGRect(x: 0, y: 0, width: 393, height: 560))
+        let spy = SpyTerminalDelegate()
+        tv.terminalDelegate = spy
+        tv.font = UIFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        tv.contentInsetAdjustmentBehavior = .never
+        vc.view.addSubview(tv)
+        window.layoutIfNeeded()
+        controller.attach(view: tv)
+
+        // An OpenCode-like attach snapshot: alt screen, button-event mouse
+        // tracking, application cursor keys and bracketed paste, plus VT queries
+        // whose automatic replies must stay suppressed.
+        let attachSeq = "\u{1B}[?1049h\u{1B}[2J\u{1B}[1;1HOpenCode"
+            + "\u{1B}[?1002h\u{1B}[?1006h\u{1B}[?1h\u{1B}[?2004h"
+            + "\u{1B}[14t\u{1B}[c\u{1B}[6n\u{1B}[?996n"
+        controller.receive(Data(attachSeq.utf8))
+
+        // Watch the terminal's own input state instead of sleeping a fixed
+        // time: it only changes once the feed queue has parsed the snapshot.
+        let mirrored = await waitUntil {
+            guard let modes = tv.terminalInputStateSnapshot() else { return false }
+            return modes.mouseMode == Terminal.MouseMode.buttonEventTracking
+                && modes.bracketedPasteMode
+        }
+        XCTAssertTrue(mirrored, "Attach snapshot never applied mouse tracking and bracketed paste")
+        XCTAssertEqual(tv.terminalInputStateSnapshot()?.applicationCursor, true)
+        XCTAssertTrue(
+            spy.leakedReplies.isEmpty,
+            "Automatic VT query replies must never reach the PTY: \(spy.describe())"
+        )
+
+        // A tap on a mouse-tracking TUI must reach the program as SGR.
+        spy.clear()
+        XCTAssertTrue(tv.forwardTap(at: CGPoint(x: 40, y: 40)))
+        let forwarded = await waitUntil { !spy.sent.isEmpty }
+        XCTAssertTrue(forwarded, "Expected an SGR mouse report")
+        let joined = spy.sent.compactMap { String(data: $0, encoding: .utf8) }.joined()
+        XCTAssertTrue(joined.contains("\u{1B}[<0;"), "Expected SGR mouse report, got: \(joined)")
+        XCTAssertTrue(
+            spy.leakedReplies.isEmpty,
+            "Only mouse reports may be forwarded: \(spy.describe())"
+        )
+
+        // Switching to a plain primary-screen pane must clear every mode and
+        // let taps fall back to local selection instead of forwarding packets.
+        spy.clear()
+        controller.resetForReattach()
+        controller.receive(Data("\u{1B}[?1049l\u{1B}[2J\u{1B}[1;1H$ ".utf8))
+
+        let cleared = await waitUntil {
+            guard let modes = tv.terminalInputStateSnapshot() else { return false }
+            return modes.mouseMode == Terminal.MouseMode.off
+                && !modes.bracketedPasteMode
+                && !modes.applicationCursor
+        }
+        XCTAssertTrue(cleared, "Input modes must not leak across a pane reattach")
+        XCTAssertFalse(
+            tv.forwardTap(at: CGPoint(x: 40, y: 40)),
+            "Mouse tracking must not leak across pane reattach"
+        )
+        XCTAssertTrue(spy.sent.isEmpty, "A cleared pane must forward nothing, got: \(spy.describe())")
+    }
+}
+
+/// Captures everything the terminal view forwards to its delegate — exactly the
+/// bytes that would reach the PTY.
+private final class SpyTerminalDelegate: NSObject, TerminalViewDelegate {
+    private(set) var sent: [Data] = []
+
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
+    func setTerminalTitle(source: TerminalView, title: String) {}
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    func scrolled(source: TerminalView, position: Double) {}
+    func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    func clipboardCopy(source: TerminalView, content: Data) {}
+
+    func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        sent.append(Data(data))
+    }
+
+    func clear() {
+        sent.removeAll()
+    }
+
+    /// Anything forwarded that is not a mouse report is a query reply that
+    /// escaped, which is exactly what the mobile filter exists to prevent.
+    var leakedReplies: [Data] {
+        sent.filter { !KumuTerminalView.isMouseReportSequence([UInt8]($0)[...]) }
+    }
+
+    func describe() -> String {
+        sent.compactMap { String(data: $0, encoding: .utf8) }.joined()
+    }
+}
+
+/// Polls `condition` until it holds or the timeout expires, instead of sleeping
+/// a fixed time: the feed queue and the main-thread hop both take a variable
+/// amount of time on a loaded machine.
+@MainActor
+private func waitUntil(
+    timeout: TimeInterval = 5,
+    _ condition: () -> Bool
+) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return condition()
 }

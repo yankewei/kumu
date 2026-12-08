@@ -132,18 +132,7 @@ impl Vt {
 
     /// Whether the program asked for bracketed paste (DEC private mode 2004).
     pub fn bracketed_paste(&self) -> bool {
-        let mut mode = GhosttyTerminalModeConfig {
-            mode: MODE_BRACKETED_PASTE,
-            value: false,
-        };
-        let ok = unsafe {
-            ghostty_terminal_get(
-                self.term,
-                GHOSTTY_TERMINAL_DATA_MODE,
-                &mut mode as *mut _ as *mut c_void,
-            ) == GHOSTTY_SUCCESS
-        };
-        ok && mode.value
+        self.dec_mode(MODE_BRACKETED_PASTE)
     }
 
     /// Pasting text for the PTY: control bytes stripped, wrapped in bracketed

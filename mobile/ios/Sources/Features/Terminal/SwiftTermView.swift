@@ -2,6 +2,35 @@ import SwiftUI
 import SwiftTerm
 import UIKit
 
+/// DEC private modes Kumu mirrors between the desktop VT and this emulator.
+///
+/// The desktop VT is the only side that answers the program's VT queries, so
+/// the phone must never reply to them (see `KumuTerminalView.send(source:data:)`).
+/// What the phone *does* have to mirror is the program's input modes — a
+/// mouse-tracking TUI renders fine either way, but ignores every tap unless the
+/// modes reach this side.
+///
+/// The sequence below must stay in step with `RemoteModes::ansi()` in
+/// `crates/kumu-core/src/term/vt/types.rs`. That encoder puts a freshly attached
+/// pane into the host's current modes; this one clears them before the next
+/// pane's snapshot arrives. A mode added on one side only leaks across a pane
+/// switch, so change both together.
+enum TerminalModes {
+    /// Drop a lingering synchronized-output hold, leave the alternate screen,
+    /// clear every mouse tracking and coordinate format (so a mouse-enabled TUI
+    /// cannot leave the next pane tracking), restore the default of the explicit
+    /// boolean input modes, reset scroll margins and origin, restore autowrap,
+    /// then wipe the screen and scrollback. The incoming snapshot ends by
+    /// re-asserting the real modes, so anything set here is only a floor.
+    static let resetOnReattach =
+        "\u{1B}[?2026l"
+        + "\u{1B}[?1049l"
+        + "\u{1B}[?9l\u{1B}[?1000l\u{1B}[?1002l\u{1B}[?1003l"
+        + "\u{1B}[?1005l\u{1B}[?1006l\u{1B}[?1015l\u{1B}[?1016l"
+        + "\u{1B}[?1007h\u{1B}[?1l\u{1B}[?2004l"
+        + "\u{1B}[r\u{1B}[?6l\u{1B}[?7h\u{1B}[0m\u{1B}[3J\u{1B}[2J\u{1B}[H"
+}
+
 /// Thread-safe bridge that lets WebSocket frames reach SwiftTerm without a hop
 /// to the main thread.
 ///
@@ -10,7 +39,7 @@ import UIKit
 /// bursts (build logs, `cat`) off the main thread while preserving byte order.
 final class TerminalFeed: @unchecked Sendable {
     private let lock = NSLock()
-    private weak var view: TerminalView?
+    private weak var view: KumuTerminalView?
     private var pending: [Data] = []
     private var generation: UInt64 = 0
     private let queue = DispatchQueue(
@@ -18,7 +47,7 @@ final class TerminalFeed: @unchecked Sendable {
         qos: .userInteractive
     )
 
-    func attach(view: TerminalView) {
+    func attach(view: KumuTerminalView) {
         lock.lock()
         self.view = view
         let buffered = pending
@@ -60,7 +89,7 @@ final class TerminalFeed: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, self.isCurrent(token), let view = self.currentView else { return }
             let bytes = [UInt8](data)
-            view.feed(byteArray: bytes[...])
+            view.feedFromHost(bytes[...])
         }
     }
 
@@ -70,7 +99,7 @@ final class TerminalFeed: @unchecked Sendable {
         return token == generation
     }
 
-    private var currentView: TerminalView? {
+    private var currentView: KumuTerminalView? {
         lock.lock()
         defer { lock.unlock() }
         return view
@@ -80,11 +109,11 @@ final class TerminalFeed: @unchecked Sendable {
 /// Live terminal controller bridging binary VT frames into SwiftTerm's `TerminalView`.
 @MainActor
 final class TerminalController {
-    fileprivate weak var view: TerminalView?
+    fileprivate weak var view: KumuTerminalView?
     fileprivate var latestGridSize: (cols: Int, rows: Int)?
     private let feed = TerminalFeed()
 
-    func attach(view: TerminalView) {
+    func attach(view: KumuTerminalView) {
         self.view = view
         feed.attach(view: view)
     }
@@ -100,10 +129,7 @@ final class TerminalController {
 
     func resetForReattach() {
         feed.reset()
-        // Cancel any lingering sync-output hold, exit alt-screen, reset scroll
-        // margins / origin / autowrap, and wipe scrollback before the next
-        // pane's snapshot arrives.
-        feed.feed(Data("\u{1B}[?2026l\u{1B}[?1049l\u{1B}[r\u{1B}[?6l\u{1B}[?7h\u{1B}[0m\u{1B}[3J\u{1B}[2J\u{1B}[H".utf8))
+        feed.feed(Data(TerminalModes.resetOnReattach.utf8))
     }
 
     func currentGridSize() -> (cols: Int, rows: Int)? {
@@ -133,14 +159,117 @@ final class TerminalController {
     }
 }
 
-/// `TerminalView` subclass that suppresses automatic VT query responses (DA1,
-/// CSI 14t, CPR, OSC 10/11, DECRQM, etc.). Kumu Desktop's Ghostty VT already
-/// answers PTY queries; forwarding a second reply from SwiftTerm injects
-/// duplicate/late escape sequences into TUIs like OpenCode. User keyboard,
-/// paste, and mouse events bypass this method and call `terminalDelegate?.send`
-/// directly.
+/// `TerminalView` subclass that suppresses automatic VT query and host-state
+/// responses (DA1, CSI 14t, CPR, OSC 10/11, DECRQM, focus/color/size reports,
+/// etc.) because Kumu Desktop's Ghostty VT already answers PTY queries;
+/// forwarding a second reply from SwiftTerm injects duplicate/late escape
+/// sequences into TUIs like OpenCode.
+///
+/// User keyboard and paste events bypass `send(source: Terminal, data:)` and
+/// call `terminalDelegate?.send` directly, whereas SwiftTerm's touch mouse
+/// clicks and wheel scrolls go through `Terminal.sendEvent -> sendResponse ->
+/// send(source: Terminal, data:)`. We therefore forward mouse report packets
+/// emitted outside host `feed` parsing so mouse-tracking TUIs scroll and click
+/// properly on mobile.
 final class KumuTerminalView: TerminalView {
-    nonisolated override func send(source: Terminal, data: ArraySlice<UInt8>) {}
+    private nonisolated static let feedingThreadKey = "one.kumu.mobile.terminal-feeding"
+
+    /// Feed bytes that came from the host PTY. While this runs, `send` drops
+    /// everything: any response `feed` provokes is a reply to a query the
+    /// desktop VT already answered.
+    ///
+    /// The flag lives in the thread dictionary because `feed(byteArray:)` is
+    /// `nonisolated` and parses synchronously on the calling thread, which is
+    /// the feed queue. If SwiftTerm ever moves parsing off that thread the flag
+    /// would stop covering it — the depth counter (rather than a bool) is there
+    /// so nested feeds, and a throw out of `feed`, restore the previous state
+    /// exactly.
+    nonisolated func feedFromHost(_ bytes: ArraySlice<UInt8>) {
+        let dict = Thread.current.threadDictionary
+        let depth = (dict[Self.feedingThreadKey] as? Int) ?? 0
+        dict[Self.feedingThreadKey] = depth + 1
+        defer {
+            if depth == 0 {
+                dict.removeObject(forKey: Self.feedingThreadKey)
+            } else {
+                dict[Self.feedingThreadKey] = depth
+            }
+        }
+        feed(byteArray: bytes)
+    }
+
+    nonisolated override func send(source: Terminal, data: ArraySlice<UInt8>) {
+        let isFeeding = ((Thread.current.threadDictionary[Self.feedingThreadKey] as? Int) ?? 0) > 0
+        guard !isFeeding, Self.isMouseReportSequence(data) else { return }
+        super.send(source: source, data: data)
+    }
+
+    /// Returns true for standard terminal mouse reports generated by SwiftTerm
+    /// (`mousePacketBytes`): X10/UTF-8 (`CSI M ...`), SGR/SGR-Pixels
+    /// (`CSI < Pb;Px;Py M/m`), and Urxvt (`CSI Pb;Px;Py M`).
+    ///
+    /// The whole slice must be exactly one packet. That holds because
+    /// SwiftTerm's `sendEvent`/`sendMotion` call `sendResponse` once per event;
+    /// a concatenated payload is rejected rather than half-forwarded, so a
+    /// future SwiftTerm that starts batching shows up as a failing test rather
+    /// than as dropped clicks.
+    nonisolated static func isMouseReportSequence(_ data: ArraySlice<UInt8>) -> Bool {
+        guard !data.isEmpty else { return false }
+        let start: Int
+        if data.count >= 2, data[data.startIndex] == 0x1B, data[data.index(after: data.startIndex)] == 0x5B {
+            start = data.index(data.startIndex, offsetBy: 2)
+        } else if data[data.startIndex] == 0x9B {
+            start = data.index(after: data.startIndex)
+        } else {
+            return false
+        }
+        let body = data[start...]
+        guard let first = body.first else { return false }
+
+        // X10 / UTF-8 mouse report: CSI M Cb Cx Cy (UTF-8 coords may be multi-byte).
+        if first == UInt8(ascii: "M") {
+            return body.count >= 4
+        }
+
+        // SGR / SGR-Pixels mouse report: CSI < Pb ; Px ; Py M/m
+        if first == UInt8(ascii: "<") {
+            guard let last = body.last,
+                  last == UInt8(ascii: "M") || last == UInt8(ascii: "m")
+            else {
+                return false
+            }
+            let params = body.dropFirst().dropLast()
+            return isThreeDecimalParams(params)
+        }
+
+        // URxvt mouse report: CSI Pb ; Px ; Py M
+        if body.last == UInt8(ascii: "M") {
+            return isThreeDecimalParams(body.dropLast())
+        }
+
+        return false
+    }
+
+    /// Exactly three decimal parameters separated by `;`. Deliberately exact
+    /// rather than "at least": this is the last gate before a byte reaches the
+    /// PTY, and a non-mouse reply that happened to carry three numbers would be
+    /// worse than dropping a mouse extension we do not speak.
+    private nonisolated static func isThreeDecimalParams(_ bytes: ArraySlice<UInt8>) -> Bool {
+        var semicolons = 0
+        var hasDigitInCurrent = false
+        for byte in bytes {
+            if byte >= UInt8(ascii: "0"), byte <= UInt8(ascii: "9") {
+                hasDigitInCurrent = true
+            } else if byte == UInt8(ascii: ";") {
+                guard hasDigitInCurrent else { return false }
+                semicolons += 1
+                hasDigitInCurrent = false
+            } else {
+                return false
+            }
+        }
+        return semicolons == 2 && hasDigitInCurrent
+    }
 }
 
 struct SwiftTermView: UIViewRepresentable {

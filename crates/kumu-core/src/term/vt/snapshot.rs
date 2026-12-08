@@ -196,6 +196,7 @@ impl Vt {
                 spawn_error: None,
                 mouse_tracking: self.mouse_tracking(),
                 alt_screen: self.alt_screen(),
+                remote_modes: self.remote_modes(),
                 search,
             }
         }

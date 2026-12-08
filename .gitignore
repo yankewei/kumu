@@ -17,3 +17,4 @@ mobile/ios/build/
 # Cloudflare Worker relay
 relay/node_modules/
 relay/.wrangler/
+/.alma-snapshots

@@ -120,6 +120,90 @@ pub struct Cursor {
     pub color: Rgb,
 }
 
+/// DEC private input modes a remote terminal emulator has to mirror so mouse,
+/// cursor-key and paste semantics stay identical to the host.
+///
+/// This is the exact set Kumu mirrors, not "every DEC mode": querying a mode
+/// the host terminal does not implement reads as `false`, so a mode left out
+/// stays off on the remote side instead of being wrongly enabled.
+///
+/// Focus reporting (`?1004`) is deliberately absent. The desktop answers the
+/// program's VT queries, and mirroring the mode would leave a TUI waiting for
+/// focus events the phone never sends — worse than never advertising it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemoteModes {
+    /// `?9` — X10 mouse reports (press only).
+    pub mouse_x10: bool,
+    /// `?1000` — VT200 mouse reports (press/release).
+    pub mouse_normal: bool,
+    /// `?1002` — button-event tracking (press/release/drag).
+    pub mouse_button: bool,
+    /// `?1003` — any-event tracking (adds motion).
+    pub mouse_any: bool,
+    /// `?1005` — UTF-8 coordinate encoding.
+    pub mouse_utf8: bool,
+    /// `?1015` — URXVT coordinate encoding.
+    pub mouse_urxvt: bool,
+    /// `?1006` — SGR coordinate encoding.
+    pub mouse_sgr: bool,
+    /// `?1016` — SGR-Pixels coordinate encoding.
+    pub mouse_sgr_pixels: bool,
+    /// `?1007` — alternate scroll sends arrow keys on the alt screen.
+    pub alternate_scroll: bool,
+    /// `?1` — DECCKM application cursor keys.
+    pub cursor_keys: bool,
+    /// `?2004` — bracketed paste.
+    pub bracketed_paste: bool,
+}
+
+impl RemoteModes {
+    /// Encode the modes as an idempotent VT sequence.
+    ///
+    /// Every mouse tracking and coordinate format is reset first, so
+    /// re-attaching from a mouse-enabled TUI to a plain shell cannot leave
+    /// stale modes behind. Tracking then goes out lowest capability first and
+    /// encodings legacy first, so if the host ever reports more than one bit
+    /// the broadest, most modern one wins on the remote side too.
+    pub fn ansi(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::from(
+            "\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l",
+        );
+        for (mode, enabled) in [
+            (9u16, self.mouse_x10),
+            (1000, self.mouse_normal),
+            (1002, self.mouse_button),
+            (1003, self.mouse_any),
+        ] {
+            if enabled {
+                let _ = write!(out, "\x1b[?{mode}h");
+            }
+        }
+        for (mode, enabled) in [
+            (1005u16, self.mouse_utf8),
+            (1015, self.mouse_urxvt),
+            (1006, self.mouse_sgr),
+            (1016, self.mouse_sgr_pixels),
+        ] {
+            if enabled {
+                let _ = write!(out, "\x1b[?{mode}h");
+            }
+        }
+        // Explicit booleans: the remote needs the "off" too, because it may
+        // still carry the mode from the pane it showed before this one.
+        for (mode, enabled) in [
+            (1007u16, self.alternate_scroll),
+            (1, self.cursor_keys),
+            (2004, self.bracketed_paste),
+        ] {
+            let suffix = if enabled { 'h' } else { 'l' };
+            let _ = write!(out, "\x1b[?{mode}{suffix}");
+        }
+        out
+    }
+}
+
 /// One published screen. Rows that libghostty kept clean reuse the same [`Arc`].
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -146,6 +230,11 @@ pub struct Snapshot {
     pub mouse_tracking: bool,
     /// The terminal is currently displaying the alternate screen buffer (CSI ?1049h).
     pub alt_screen: bool,
+    /// Input modes a remote emulator must mirror to render this screen with the
+    /// host's click, scroll, cursor-key and paste behaviour. Carried on the
+    /// snapshot so every attach path gets them, including the one that only has
+    /// the last published screen and no live terminal to query.
+    pub remote_modes: RemoteModes,
     /// Find bar results, present only while a search has a needle.
     pub search: Option<SearchView>,
 }
@@ -310,6 +399,10 @@ impl Snapshot {
         } else {
             out.push_str("\x1b[H");
         }
+        // Last, so the repaint above cannot be interpreted under a half-set
+        // mode, and so a remote that reattaches mid-session ends up with this
+        // pane's input modes rather than the previous pane's.
+        out.push_str(&self.remote_modes.ansi());
         out.into_bytes()
     }
 
@@ -334,6 +427,7 @@ impl Snapshot {
             spawn_error: None,
             mouse_tracking: false,
             alt_screen: false,
+            remote_modes: RemoteModes::default(),
             search: None,
         }
     }
@@ -465,7 +559,32 @@ mod tests {
         assert!(ansi.contains("\x1b[0m\x1b[1;1H"));
         assert!(ansi.contains("\x1b[0;1;38;2;106;196;106;48;2;58;95;138mY"));
         assert!(ansi.contains("中"));
-        assert!(ansi.ends_with("\x1b[0m\x1b[?7h\x1b[1;4H\x1b[?25h"));
+        assert!(ansi.contains("\x1b[0m\x1b[?7h\x1b[1;4H\x1b[?25h"));
+        // A blank snapshot carries no program-set modes, so every boolean
+        // mode is reset explicitly rather than left to the remote's default.
+        assert!(ansi.ends_with("\x1b[?1007l\x1b[?1l\x1b[?2004l"));
+    }
+
+    #[test]
+    fn snapshot_to_ansi_carries_remote_input_modes() {
+        // The modes ride on the snapshot so the attach path that only has a
+        // published screen still tells the remote how clicks and keys behave.
+        let mut snap = Snapshot::blank("opencode", "/tmp");
+        snap.remote_modes = RemoteModes {
+            mouse_button: true,
+            mouse_sgr: true,
+            cursor_keys: true,
+            bracketed_paste: true,
+            ..RemoteModes::default()
+        };
+
+        let ansi = String::from_utf8(snap.to_ansi()).expect("utf8");
+        assert!(ansi.contains("\x1b[?1002h"), "{ansi:?}");
+        assert!(ansi.contains("\x1b[?1006h"), "{ansi:?}");
+        assert!(ansi.contains("\x1b[?1h"), "{ansi:?}");
+        assert!(ansi.contains("\x1b[?2004h"), "{ansi:?}");
+        // Stale tracking from the previous pane is cleared first.
+        assert!(ansi.contains("\x1b[?1000l\x1b[?1002l"), "{ansi:?}");
     }
 
     #[test]
@@ -489,6 +608,7 @@ mod tests {
         assert!(ansi.contains("\x1b[0m\x1b[1;1H"));
         assert!(ansi.contains("\x1b[0m\x1b[3;1H"));
         assert!(!ansi.contains("\r\n"));
-        assert!(ansi.ends_with("\x1b[0m\x1b[?7h\x1b[H"));
+        assert!(ansi.contains("\x1b[0m\x1b[?7h\x1b[H"));
+        assert!(ansi.ends_with("\x1b[?1007l\x1b[?1l\x1b[?2004l"));
     }
 }

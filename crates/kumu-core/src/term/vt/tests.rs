@@ -717,3 +717,42 @@ fn key_specs_reject_unknown_keys_instead_of_silently_dropping_them() {
         assert!(parse_key_spec(bad).is_err(), "{bad:?} must be rejected");
     }
 }
+
+#[test]
+fn remote_modes_mirror_mouse_and_input_modes() {
+    let mut vt = Vt::new(80, 24);
+
+    let default_ansi = vt.remote_modes().ansi();
+    assert!(default_ansi.contains("\x1b[?1000l"));
+    assert!(default_ansi.contains("\x1b[?1006l"));
+    assert!(!default_ansi.contains("\x1b[?1000h"));
+    assert!(!default_ansi.contains("\x1b[?1002h"));
+    assert!(!default_ansi.contains("\x1b[?1003h"));
+    assert!(!default_ansi.contains("\x1b[?1006h"));
+    assert!(default_ansi.contains("\x1b[?1007h"));
+    assert!(default_ansi.contains("\x1b[?1l"));
+    assert!(default_ansi.contains("\x1b[?2004l"));
+
+    // Simulate a mouse-tracking full-screen TUI like OpenCode.
+    vt.write(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?1007l\x1b[?1h\x1b[?2004h");
+    let tui_ansi = vt.remote_modes().ansi();
+    assert!(tui_ansi.contains("\x1b[?1002h"), "{tui_ansi:?}");
+    assert!(tui_ansi.contains("\x1b[?1006h"), "{tui_ansi:?}");
+    assert!(tui_ansi.contains("\x1b[?1007l"), "{tui_ansi:?}");
+    assert!(tui_ansi.contains("\x1b[?1h"), "{tui_ansi:?}");
+    assert!(tui_ansi.contains("\x1b[?2004h"), "{tui_ansi:?}");
+
+    // Disabling mouse tracking clears the enable sequences on subsequent attaches.
+    vt.write(b"\x1b[?1002l\x1b[?1006l\x1b[?1007h\x1b[?1l\x1b[?2004l\x1b[?1049l");
+    let reset_ansi = vt.remote_modes().ansi();
+    assert!(!reset_ansi.contains("\x1b[?1002h"), "{reset_ansi:?}");
+    assert!(!reset_ansi.contains("\x1b[?1006h"), "{reset_ansi:?}");
+    assert!(reset_ansi.contains("\x1b[?1007h"), "{reset_ansi:?}");
+
+    // Focus reporting is deliberately not mirrored: the phone never sends
+    // focus events, so advertising the mode would strand a TUI waiting for
+    // them. Encode that decision here so it cannot be "fixed" by accident.
+    vt.write(b"\x1b[?1004h");
+    let focus_ansi = vt.remote_modes().ansi();
+    assert!(!focus_ansi.contains("\x1b[?1004"), "{focus_ansi:?}");
+}
