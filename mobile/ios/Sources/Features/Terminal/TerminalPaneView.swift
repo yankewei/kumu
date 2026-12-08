@@ -797,10 +797,11 @@ struct TerminalPaneView: View {
         errorMessage = nil
         controller.resetForReattach()
 
-        appState.registerTerminalHandler(paneId: paneId) { frame in
+        let terminalController = controller
+        appState.registerTerminalHandler(paneId: paneId) { [weak terminalController] frame in
             switch frame.kind {
             case .snapshot, .output:
-                controller.receive(frame.payload)
+                terminalController?.receive(frame.payload)
             case .input:
                 break
             }
