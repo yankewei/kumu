@@ -628,14 +628,19 @@ impl Render for TerminalView {
                                     .get()
                                     .is_none_or(|at| now.duration_since(at) >= PANEL_RESIZE_PACE);
                             if ready {
-                                sent.set(next);
-                                last_resize_at.set(Some(now));
                                 if has_project {
-                                    workspace.update(cx, |workspace, _| {
+                                    let applied = workspace.update(cx, |workspace, _| {
                                         workspace.terminal_resize(
                                             pane_term, cols, rows, cell_px.0, cell_px.1,
                                         )
                                     });
+                                    if applied {
+                                        sent.set(next);
+                                        last_resize_at.set(Some(now));
+                                    }
+                                } else {
+                                    sent.set(next);
+                                    last_resize_at.set(Some(now));
                                 }
                             }
                         }

@@ -294,6 +294,14 @@ struct PaneIdParams: Encodable {
     let pane: UInt64
 }
 
+/// Optional viewport so the desktop resizes before snapshotting; nil lets the
+/// server keep its current size.
+struct PaneAttachParams: Encodable {
+    let pane: UInt64
+    let cols: Int?
+    let rows: Int?
+}
+
 struct PaneSendParams: Encodable {
     let pane: UInt64
     let text: String

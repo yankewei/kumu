@@ -479,6 +479,7 @@ impl Drop for ConnectionGuard {
 
 struct AttachedSession {
     stop: Arc<AtomicBool>,
+    lease: kumu_core::term::PtyLease,
     orig_cols: u16,
     orig_rows: u16,
     resized: bool,
@@ -887,6 +888,7 @@ fn format_response(id: u64, result: Result<Value, ControlError>) -> String {
 
 fn detach_session(commands: &UnboundedSender<Command>, pane_id: u64, session: AttachedSession) {
     session.stop.store(true, Ordering::Relaxed);
+    drop(session.lease);
     if session.resized && session.orig_cols > 0 && session.orig_rows > 0 {
         let (reply_tx, reply_rx) = mpsc::channel();
         if commands
@@ -1211,10 +1213,25 @@ fn handle_attach(
             serde_json::from_value(value)
                 .map_err(|error| ControlError::new("badRequest", error.to_string()))
         })?;
+    // Optional viewport so the initial snapshot already matches the phone grid.
+    let size = match (
+        params.get("cols").and_then(Value::as_u64),
+        params.get("rows").and_then(Value::as_u64),
+    ) {
+        (Some(cols), Some(rows)) => {
+            let cols = u16::try_from(cols)
+                .map_err(|_| ControlError::new("badRequest", "invalid 'cols' parameter"))?;
+            let rows = u16::try_from(rows)
+                .map_err(|_| ControlError::new("badRequest", "invalid 'rows' parameter"))?;
+            Some((cols, rows))
+        }
+        _ => None,
+    };
     let (reply_tx, reply_rx) = mpsc::channel();
     commands
         .unbounded_send(Command::Attach {
             target,
+            size,
             reply: reply_tx,
         })
         .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;
@@ -1222,25 +1239,40 @@ fn handle_attach(
         pane,
         cols,
         rows,
+        orig_cols,
+        orig_rows,
         initial_ansi,
         rx,
+        lease,
     } = reply_rx
         .recv_timeout(COMMAND_TIMEOUT)
         .map_err(|_| ControlError::new("timeout", "attach timed out"))??;
 
     let pane_id = pane.id;
     let stop = Arc::new(AtomicBool::new(false));
-    if let Some(old_session) = attached.insert(
+    // Re-attaching the same pane (e.g. manual resync) must keep the desktop's
+    // pre-mobile dimensions so detach still restores the original viewport.
+    let (preserved_cols, preserved_rows, was_resized) =
+        if let Some(old_session) = attached.remove(&pane_id) {
+            old_session.stop.store(true, Ordering::Relaxed);
+            (
+                old_session.orig_cols,
+                old_session.orig_rows,
+                old_session.resized,
+            )
+        } else {
+            (orig_cols, orig_rows, false)
+        };
+    attached.insert(
         pane_id,
         AttachedSession {
             stop: Arc::clone(&stop),
-            orig_cols: cols,
-            orig_rows: rows,
-            resized: false,
+            lease,
+            orig_cols: preserved_cols,
+            orig_rows: preserved_rows,
+            resized: was_resized || cols != preserved_cols || rows != preserved_rows,
         },
-    ) {
-        old_session.stop.store(true, Ordering::Relaxed);
-    }
+    );
 
     // Queue the initial ANSI redraw snapshot right after the RPC reply so the
     // client's terminal emulator starts from an exact copy of the host screen.
@@ -1341,15 +1373,20 @@ mod tests {
                                 submitted: true,
                             }));
                         }
-                        Command::Attach { reply, .. } => {
+                        Command::Attach { size, reply, .. } => {
                             let (pty_tx, pty_rx) = mpsc::channel();
                             let _ = pty_tx.send(b"\x1b[32mlive\x1b[0m".to_vec());
+                            let (cols, rows) = size.unwrap_or((120, 38));
+                            assert_eq!((cols, rows), (52, 25), "attach viewport forwarded");
                             let _ = reply.send(Ok(AttachedPane {
                                 pane: summary(1),
-                                cols: 120,
-                                rows: 38,
+                                cols,
+                                rows,
+                                orig_cols: 120,
+                                orig_rows: 38,
                                 initial_ansi: b"\x1b[2Jinit".to_vec(),
                                 rx: pty_rx,
+                                lease: kumu_core::term::PtyLease::detached(),
                             }));
                         }
                         Command::Input { bytes, reply, .. } => {
@@ -1504,7 +1541,7 @@ mod tests {
 
         socket
             .send(Message::Text(
-                json!({"jsonrpc":"2.0","id":10,"method":"pane.attach","params":{"pane":1}})
+                json!({"jsonrpc":"2.0","id":10,"method":"pane.attach","params":{"pane":1,"cols":52,"rows":25}})
                     .to_string()
                     .into(),
             ))
@@ -1514,8 +1551,8 @@ mod tests {
             Message::Text(text) => serde_json::from_str(text.as_str()).expect("json"),
             other => panic!("expected text reply, got {other:?}"),
         };
-        assert_eq!(reply["result"]["cols"], 120);
-        assert_eq!(reply["result"]["rows"], 38);
+        assert_eq!(reply["result"]["cols"], 52);
+        assert_eq!(reply["result"]["rows"], 25);
 
         let snap = match socket.read().expect("snapshot frame") {
             Message::Binary(bytes) => bytes,

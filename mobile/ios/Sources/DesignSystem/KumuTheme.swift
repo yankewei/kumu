@@ -193,43 +193,27 @@ enum Haptics {
 struct StatusDot: View {
     let pane: PaneSummary
     var size: CGFloat = 8
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isPulsing = false
 
     private var color: Color {
         KumuTheme.statusColor(for: pane)
     }
 
-    private var shouldPulse: Bool {
-        !pane.exited && (pane.state == "running" || pane.state == "waiting") && !reduceMotion
-    }
-
     var body: some View {
         ZStack {
-            if shouldPulse {
+            // A quiet static halo marks the rows that need the user. The list
+            // can hold dozens of rows, so permanently pulsing every dot would
+            // keep the renderer busy forever and drain the battery.
+            if pane.needsAttention {
                 Circle()
-                    .fill(color.opacity(0.35))
+                    .fill(color.opacity(0.22))
                     .frame(width: size * 1.9, height: size * 1.9)
-                    .scaleEffect(isPulsing ? 1.15 : 0.7)
-                    .opacity(isPulsing ? 0.0 : 0.85)
-                    .animation(
-                        .easeOut(duration: 1.5).repeatForever(autoreverses: false),
-                        value: isPulsing
-                    )
             }
             Circle()
                 .fill(color)
                 .frame(width: size, height: size)
         }
         .frame(width: size * 1.9, height: size * 1.9)
-        .onAppear {
-            if shouldPulse {
-                isPulsing = true
-            }
-        }
-        .onChange(of: shouldPulse) { _, active in
-            isPulsing = active
-        }
+        .accessibilityHidden(true)
     }
 }
 

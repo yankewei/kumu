@@ -17,11 +17,19 @@ struct KumuMobileApp: App {
             .tint(KumuTheme.accent)
             .preferredColorScheme(appState.appearanceMode.colorScheme)
             .onOpenURL { url in
-                Task { await appState.connect(with: url.absoluteString) }
+                appState.handleOpenURL(url)
+            }
+            .task {
+                await appState.bootstrap()
             }
             .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active {
+                switch newPhase {
+                case .active:
                     appState.handleSceneDidBecomeActive()
+                case .background, .inactive:
+                    appState.setForeground(false)
+                @unknown default:
+                    break
                 }
             }
         }

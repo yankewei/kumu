@@ -14,6 +14,38 @@ enum ConnectionRoute: String, Equatable, Sendable {
     }
 }
 
+/// Thread-safe delivery of binary PTY frames from the WebSocket receive loop to
+/// the visible terminal, without hopping through the main actor per chunk.
+private final class FrameRouter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [UInt64: @Sendable (BinaryFrame) -> Void] = [:]
+
+    func set(_ handler: (@Sendable (BinaryFrame) -> Void)?, for paneId: UInt64) {
+        lock.lock()
+        handlers[paneId] = handler
+        lock.unlock()
+    }
+
+    func remove(_ paneId: UInt64) {
+        lock.lock()
+        handlers.removeValue(forKey: paneId)
+        lock.unlock()
+    }
+
+    func removeAll() {
+        lock.lock()
+        handlers.removeAll()
+        lock.unlock()
+    }
+
+    func dispatch(_ frame: BinaryFrame) {
+        lock.lock()
+        let handler = handlers[frame.paneId]
+        lock.unlock()
+        handler?(frame)
+    }
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -57,9 +89,16 @@ final class AppState {
 
     var isConnecting = false
     var isConnected = false
-    /// Stays true once user enters the workspace until they explicitly disconnect,
-    /// so transient background disconnects show a reconnect banner instead of kicking back to ConnectView.
-    var isInWorkspace = false
+    /// Stays true once the workspace is entered until the user explicitly
+    /// disconnects, so transient background disconnects show a reconnect banner
+    /// instead of kicking back to ConnectView. Persisted separately from the
+    /// pairing so an explicit "断开连接" is not undone by the next launch.
+    /// With a saved pairing it is restored during `init`, which makes cold
+    /// launch land straight in the inbox (served from the last cached snapshot)
+    /// while reconnecting.
+    var isInWorkspace = false {
+        didSet { UserDefaults.standard.set(isInWorkspace, forKey: "kumu.isInWorkspace") }
+    }
     var isReconnecting = false
     /// Incremented after every successful reconnect so open terminals and artifacts automatically refresh.
     var reconnectGeneration: Int = 0
@@ -67,15 +106,43 @@ final class AppState {
     var hostInfo: HostInfo?
     var connectionError: String?
 
-    var panes: [PaneSummary] = []
-    var projects: [ProjectSummary] = []
+    /// The last snapshot from the desktop, sorted once per change so views and
+    /// filters never re-sort the list on every body evaluation.
+    var panes: [PaneSummary] = [] {
+        didSet {
+            guard panes != oldValue else { return }
+            rebuildDerivedState()
+            scheduleCacheWrite()
+        }
+    }
+    var projects: [ProjectSummary] = [] {
+        didSet {
+            guard projects != oldValue else { return }
+            scheduleCacheWrite()
+        }
+    }
+    private(set) var sortedPanes: [PaneSummary] = []
+
     var isRefreshingPanes = false
     var isCreatingTerminal = false
     var lastError: String?
+    /// A pane requested by a deep link (notification tap), consumed by the
+    /// inbox once pane data is available.
+    var pendingDeepLinkPaneId: UInt64?
+
+    /// Whether the app is in the foreground. Polling pauses in the background
+    /// instead of waking the network every couple of seconds.
+    private(set) var isForeground = true
+    /// A terminal is on screen: live bytes flow over the PTY subscription, so
+    /// the inbox poll can back off.
+    private(set) var isTerminalActive = false
 
     private var pollTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
-    private var terminalCallbacks: [UInt64: @MainActor (BinaryFrame) -> Void] = [:]
+    private var refreshAfterSendTask: Task<Void, Never>?
+    private var cacheWriteTask: Task<Void, Never>?
+    private var hasLoadedProjects = false
+    private let frameRouter = FrameRouter()
 
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "one.kumu.mobile.path-monitor")
@@ -102,6 +169,18 @@ final class AppState {
         let storedFont = UserDefaults.standard.double(forKey: "kumu.terminalFontSize")
         self.terminalFontSize = storedFont >= 9 ? min(20, storedFont) : 12
 
+        // Restore the last inbox snapshot so launch paints content immediately.
+        if let cached = Self.loadCachedSnapshot() {
+            self.panes = cached.panes
+            self.projects = cached.projects
+        }
+        // Older installs predate the persisted flag: treat a saved pairing as
+        // "wants the workspace", but keep an explicit disconnect sticky.
+        let storedWorkspace = UserDefaults.standard.object(forKey: "kumu.isInWorkspace") as? Bool
+        self.isInWorkspace = (storedWorkspace ?? hasSavedPairing)
+            && hasSavedPairing
+            && canQuickReconnect
+        rebuildDerivedState()
         startPathMonitor()
     }
 
@@ -141,10 +220,6 @@ final class AppState {
         return parts.joined(separator: " · ")
     }
 
-    var sortedPanes: [PaneSummary] {
-        PaneSummary.sortForInbox(panes)
-    }
-
     var attentionCount: Int {
         panes.filter { $0.isAgent && $0.needsAttention }.count
     }
@@ -171,6 +246,55 @@ final class AppState {
 
     var canQuickReconnect: Bool {
         hasSavedPairing && (hasLanCredentials || hasRemoteCredentials)
+    }
+
+    /// Called once when the first workspace view appears. Cold launch restores
+    /// the cached inbox instantly and connects here instead of waiting for a tap.
+    func bootstrap() async {
+        #if DEBUG
+        // Simulator/dev hook: skip the system "open in Kumu?" prompt when a URL
+        // is supplied at launch (`SIMCTL_CHILD_KUMU_CONNECT_URL=...`).
+        if let raw = ProcessInfo.processInfo.environment["KUMU_CONNECT_URL"],
+           !raw.isEmpty,
+           !isConnected {
+            if let rawPane = ProcessInfo.processInfo.environment["KUMU_OPEN_PANE"],
+               let paneId = UInt64(rawPane) {
+                pendingDeepLinkPaneId = paneId
+            }
+            await connect(with: raw)
+            return
+        }
+        #endif
+        guard isInWorkspace, !isConnected, !isConnecting else { return }
+        await reconnectNow()
+        if !isConnected {
+            scheduleAutoReconnect()
+        }
+    }
+
+    /// `kumu://pane/<id>` jumps straight to one terminal; every other Kumu link
+    /// is a pairing link.
+    func handleOpenURL(_ url: URL) {
+        if let paneId = Self.paneId(from: url) {
+            pendingDeepLinkPaneId = paneId
+            return
+        }
+        Task { await connect(with: url.absoluteString) }
+    }
+
+    private static func paneId(from url: URL) -> UInt64? {
+        guard url.scheme?.lowercased() == "kumu", url.host?.lowercased() == "pane" else {
+            return nil
+        }
+        let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if let id = UInt64(path) {
+            return id
+        }
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name == "id" })?
+            .value
+        return query.flatMap(UInt64.init)
     }
 
     func connect() async {
@@ -269,8 +393,9 @@ final class AppState {
                 self.isInWorkspace = true
                 self.isReconnecting = false
                 self.lastError = nil
+                self.reconnectGeneration += 1
                 Haptics.success()
-                await refreshPanes()
+                await refreshPanes(forceProjects: true)
                 startPolling()
                 return true
             } catch {
@@ -316,7 +441,7 @@ final class AppState {
                 self.connectionError = nil
                 self.lastError = nil
                 self.reconnectGeneration += 1
-                await refreshPanes()
+                await refreshPanes(forceProjects: true)
                 startPolling()
                 return
             } catch {
@@ -332,8 +457,10 @@ final class AppState {
     }
 
     func handleSceneDidBecomeActive() {
+        setForeground(true)
         guard isInWorkspace else { return }
         if !isConnected {
+            guard !isConnecting else { return }
             Task { await reconnectNow() }
         } else {
             Task {
@@ -348,12 +475,25 @@ final class AppState {
         }
     }
 
+    func setForeground(_ active: Bool) {
+        isForeground = active
+    }
+
+    func setTerminalActive(_ active: Bool) {
+        guard isTerminalActive != active else { return }
+        isTerminalActive = active
+    }
+
     func disconnect(forgetPairing: Bool = false) async {
         pollTask?.cancel()
         pollTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
-        terminalCallbacks.removeAll()
+        refreshAfterSendTask?.cancel()
+        refreshAfterSendTask = nil
+        cacheWriteTask?.cancel()
+        cacheWriteTask = nil
+        frameRouter.removeAll()
         await client.disconnect()
         isConnected = false
         isInWorkspace = false
@@ -375,20 +515,37 @@ final class AppState {
             remoteToken = ""
             KeychainStore.deleteToken()
             KeychainStore.deleteRemoteToken()
+            Self.clearCachedSnapshot()
         }
     }
 
-    func refreshPanes() async {
+    /// Refreshes pane state in one round trip. `project.list` only changes when
+    /// the desktop opens/closes projects, so it is fetched on reconnect and on
+    /// explicit pull-to-refresh instead of on every poll.
+    func refreshPanes(forceProjects: Bool = false) async {
         guard isConnected, !isRefreshingPanes else { return }
         isRefreshingPanes = true
         defer { isRefreshingPanes = false }
         do {
             async let paneFetch = client.paneList()
-            async let projectFetch = client.projectList()
-            let (list, projectList) = try await (paneFetch, projectFetch)
-            self.panes = list
-            self.projects = projectList
-            self.lastError = nil
+            var projectList: [ProjectSummary]?
+            if forceProjects || !hasLoadedProjects {
+                projectList = try await client.projectList()
+            }
+            let list = try await paneFetch
+
+            // Only publish real changes: replacing an equal array would still
+            // invalidate every observing SwiftUI view twice a second.
+            if list != panes {
+                panes = list
+            }
+            if let projectList {
+                hasLoadedProjects = true
+                if projectList != projects {
+                    projects = projectList
+                }
+            }
+            lastError = nil
         } catch {
             if let clientError = error as? KumuClientError {
                 switch clientError {
@@ -410,8 +567,9 @@ final class AppState {
         defer { isCreatingTerminal = false }
         do {
             let pane = try await client.paneNew(projectId: projectId)
+            apply(pane)
             Haptics.lightTap()
-            await refreshPanes()
+            await refreshPanes(forceProjects: true)
             return pane
         } catch {
             self.lastError = error.localizedDescription
@@ -423,9 +581,10 @@ final class AppState {
     func sendQuickKey(paneId: UInt64, key: String) async {
         guard isConnected else { return }
         do {
-            _ = try await client.sendKey(paneId: paneId, key: key)
+            let pane = try await client.sendKey(paneId: paneId, key: key)
+            apply(pane)
             Haptics.lightTap()
-            await refreshPanes()
+            scheduleRefreshAfterSend()
         } catch {
             self.lastError = error.localizedDescription
             Haptics.error()
@@ -435,22 +594,97 @@ final class AppState {
     func sendQuickText(paneId: UInt64, text: String, enter: Bool = true) async {
         guard isConnected else { return }
         do {
-            _ = try await client.sendText(paneId: paneId, text: text, enter: enter)
+            let result = try await client.sendText(paneId: paneId, text: text, enter: enter)
+            apply(result.pane)
             Haptics.lightTap()
-            await refreshPanes()
+            scheduleRefreshAfterSend()
         } catch {
             self.lastError = error.localizedDescription
             Haptics.error()
         }
     }
 
-    func registerTerminalHandler(paneId: UInt64, handler: @escaping @MainActor (BinaryFrame) -> Void) {
-        terminalCallbacks[paneId] = handler
+    /// Hook-driven state changes land a moment after the keystroke, so refresh
+    /// once shortly after instead of a full poll round trip per tap.
+    private func scheduleRefreshAfterSend() {
+        refreshAfterSendTask?.cancel()
+        refreshAfterSendTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshPanes()
+        }
+    }
+
+    func registerTerminalHandler(paneId: UInt64, handler: @escaping @Sendable (BinaryFrame) -> Void) {
+        frameRouter.set(handler, for: paneId)
     }
 
     func unregisterTerminalHandler(paneId: UInt64) {
-        terminalCallbacks.removeValue(forKey: paneId)
+        frameRouter.remove(paneId)
     }
+
+    // MARK: - Local snapshot + cache
+
+    private func apply(_ pane: PaneSummary) {
+        if let index = panes.firstIndex(where: { $0.id == pane.id }) {
+            guard panes[index] != pane else { return }
+            panes[index] = pane
+        } else {
+            panes = panes + [pane]
+        }
+    }
+
+    private func rebuildDerivedState() {
+        sortedPanes = PaneSummary.sortForInbox(panes)
+    }
+
+    private struct CachedSnapshot {
+        let panes: [PaneSummary]
+        let projects: [ProjectSummary]
+    }
+
+    private static func loadCachedSnapshot() -> CachedSnapshot? {
+        let defaults = UserDefaults.standard
+        guard let paneData = defaults.data(forKey: "kumu.cachedPanes"),
+              let paneList = try? JSONDecoder().decode([PaneSummary].self, from: paneData) else {
+            return nil
+        }
+        let projectList: [ProjectSummary]
+        if let projectData = defaults.data(forKey: "kumu.cachedProjects"),
+           let decoded = try? JSONDecoder().decode([ProjectSummary].self, from: projectData) {
+            projectList = decoded
+        } else {
+            projectList = []
+        }
+        return CachedSnapshot(panes: paneList, projects: projectList)
+    }
+
+    private func scheduleCacheWrite() {
+        cacheWriteTask?.cancel()
+        cacheWriteTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let self else { return }
+            self.writeCache()
+        }
+    }
+
+    private func writeCache() {
+        let defaults = UserDefaults.standard
+        if let data = try? JSONEncoder().encode(panes) {
+            defaults.set(data, forKey: "kumu.cachedPanes")
+        }
+        if let data = try? JSONEncoder().encode(projects) {
+            defaults.set(data, forKey: "kumu.cachedProjects")
+        }
+    }
+
+    private static func clearCachedSnapshot() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "kumu.cachedPanes")
+        defaults.removeObject(forKey: "kumu.cachedProjects")
+    }
+
+    // MARK: - Networking internals
 
     private func orderedCandidates(
         lan: (KumuEndpoint, String)?,
@@ -501,10 +735,11 @@ final class AppState {
     }
 
     private func installClientHandlers() async {
-        await client.setFrameHandler { [weak self] frame in
-            Task { @MainActor [weak self] in
-                self?.terminalCallbacks[frame.paneId]?(frame)
-            }
+        // The frame handler stays on the WebSocket actor's thread: the terminal
+        // parses PTY bytes on its own serial queue, so no main-thread hop is
+        // needed for every output chunk.
+        await client.setFrameHandler { [frameRouter] frame in
+            frameRouter.dispatch(frame)
         }
         await client.setDisconnectHandler { [weak self] reason in
             Task { @MainActor [weak self] in
@@ -517,11 +752,23 @@ final class AppState {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                let interval: Duration = self?.activeRoute == .remote ? .seconds(4) : .seconds(2)
+                let interval = self?.pollInterval ?? .seconds(2)
                 try? await Task.sleep(for: interval)
-                guard !Task.isCancelled else { break }
-                await self?.refreshPanes()
+                guard !Task.isCancelled, let self else { break }
+                guard self.isForeground, self.isConnected else { continue }
+                await self.refreshPanes()
             }
+        }
+    }
+
+    /// Polling only keeps the inbox/status fresh; live terminal bytes arrive on
+    /// the PTY subscription, so an open terminal backs the poll off.
+    private var pollInterval: Duration {
+        switch (activeRoute, isTerminalActive) {
+        case (.remote, true): return .seconds(8)
+        case (.remote, false): return .seconds(4)
+        case (_, true): return .seconds(5)
+        default: return .seconds(2)
         }
     }
 

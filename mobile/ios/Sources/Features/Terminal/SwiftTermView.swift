@@ -2,45 +2,122 @@ import SwiftUI
 import SwiftTerm
 import UIKit
 
-/// Live terminal controller bridging binary VT frames into SwiftTerm's `TerminalView`.
-@MainActor
-final class TerminalController {
-    fileprivate weak var view: TerminalView?
-    fileprivate var latestGridSize: (cols: Int, rows: Int)?
-    private var pendingChunks: [Data] = []
+/// Thread-safe bridge that lets WebSocket frames reach SwiftTerm without a hop
+/// to the main thread.
+///
+/// `TerminalView.feed` is explicitly `nonisolated` in SwiftTerm and parses on
+/// the calling thread, so feeding on a dedicated serial queue keeps large PTY
+/// bursts (build logs, `cat`) off the main thread while preserving byte order.
+final class TerminalFeed: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var view: TerminalView?
+    private var pending: [Data] = []
+    private var generation: UInt64 = 0
+    private let queue = DispatchQueue(
+        label: "one.kumu.mobile.terminal-feed",
+        qos: .userInteractive
+    )
 
     func attach(view: TerminalView) {
+        lock.lock()
         self.view = view
-        if !pendingChunks.isEmpty {
-            let chunks = pendingChunks
-            pendingChunks.removeAll()
-            for chunk in chunks {
-                feed(chunk)
-            }
+        let buffered = pending
+        pending.removeAll(keepingCapacity: true)
+        lock.unlock()
+        for chunk in buffered {
+            enqueue(chunk)
         }
     }
 
     func feed(_ data: Data) {
         guard !data.isEmpty else { return }
-        guard let view else {
-            pendingChunks.append(data)
+        lock.lock()
+        if view == nil {
+            // Cap the backlog: if the view never attaches, do not grow forever.
+            if pending.count < 512 {
+                pending.append(data)
+            }
+            lock.unlock()
             return
         }
-        let bytes = [UInt8](data)
-        view.feed(byteArray: bytes[...])
+        lock.unlock()
+        enqueue(data)
     }
 
-    func clearScreen() {
-        feed(Data("\u{1B}[2J\u{1B}[H".utf8))
+    /// Drops buffered and in-flight bytes from a previous attachment so a
+    /// reconnect cannot replay stale output after the new snapshot.
+    func reset() {
+        lock.lock()
+        pending.removeAll(keepingCapacity: true)
+        generation &+= 1
+        lock.unlock()
+    }
+
+    private func enqueue(_ data: Data) {
+        lock.lock()
+        let token = generation
+        lock.unlock()
+        queue.async { [weak self] in
+            guard let self, self.isCurrent(token), let view = self.currentView else { return }
+            let bytes = [UInt8](data)
+            view.feed(byteArray: bytes[...])
+        }
+    }
+
+    private func isCurrent(_ token: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return token == generation
+    }
+
+    private var currentView: TerminalView? {
+        lock.lock()
+        defer { lock.unlock() }
+        return view
+    }
+}
+
+/// Live terminal controller bridging binary VT frames into SwiftTerm's `TerminalView`.
+@MainActor
+final class TerminalController {
+    fileprivate weak var view: TerminalView?
+    fileprivate var latestGridSize: (cols: Int, rows: Int)?
+    private let feed = TerminalFeed()
+
+    func attach(view: TerminalView) {
+        self.view = view
+        feed.attach(view: view)
+    }
+
+    /// Called from the WebSocket receive loop; never blocks the main thread.
+    nonisolated func receive(_ data: Data) {
+        feed.feed(data)
+    }
+
+    nonisolated func clearScreen() {
+        feed.feed(Data("\u{1B}[2J\u{1B}[H".utf8))
     }
 
     func resetForReattach() {
-        pendingChunks.removeAll()
-        clearScreen()
+        feed.reset()
+        // Cancel any lingering sync-output hold, exit alt-screen, reset scroll
+        // margins / origin / autowrap, and wipe scrollback before the next
+        // pane's snapshot arrives.
+        feed.feed(Data("\u{1B}[?2026l\u{1B}[?1049l\u{1B}[r\u{1B}[?6l\u{1B}[?7h\u{1B}[0m\u{1B}[3J\u{1B}[2J\u{1B}[H".utf8))
     }
 
     func currentGridSize() -> (cols: Int, rows: Int)? {
-        latestGridSize
+        if let latestGridSize {
+            return latestGridSize
+        }
+        guard let view, view.bounds.width > 0, view.bounds.height > 0 else {
+            return nil
+        }
+        let dims = view.terminalDimensions
+        guard dims.cols >= 20, dims.rows >= 5 else {
+            return nil
+        }
+        return (cols: dims.cols, rows: dims.rows)
     }
 
     func focusKeyboard() {
@@ -54,6 +131,16 @@ final class TerminalController {
     var isTerminalFirstResponder: Bool {
         view?.isFirstResponder ?? false
     }
+}
+
+/// `TerminalView` subclass that suppresses automatic VT query responses (DA1,
+/// CSI 14t, CPR, OSC 10/11, DECRQM, etc.). Kumu Desktop's Ghostty VT already
+/// answers PTY queries; forwarding a second reply from SwiftTerm injects
+/// duplicate/late escape sequences into TUIs like OpenCode. User keyboard,
+/// paste, and mouse events bypass this method and call `terminalDelegate?.send`
+/// directly.
+final class KumuTerminalView: TerminalView {
+    nonisolated override func send(source: Terminal, data: ArraySlice<UInt8>) {}
 }
 
 struct SwiftTermView: UIViewRepresentable {
@@ -75,15 +162,22 @@ struct SwiftTermView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> TerminalView {
-        let tv = TerminalView(frame: .zero)
+        let tv = KumuTerminalView(frame: .zero)
         tv.terminalDelegate = context.coordinator
         tv.font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         // Do NOT set `tv.backgroundColor`: SwiftTerm relies on `isOpaque = false`
         // + `layer.backgroundColor` so `context.clear(dirtyRect)` stays transparent
         // instead of clearing an opaque backing store to black.
         tv.isOpaque = false
+        // Prevent UIKit's NavigationStack safe-area auto-insets from shifting
+        // the scroll view's contentOffset on full-screen TUIs.
+        tv.contentInsetAdjustmentBehavior = .never
         tv.inputAccessoryView = nil
         tv.isUserInteractionEnabled = true
+        // The GPU renderer keeps scrolling and long output at display refresh
+        // speed instead of rebuilding Core Graphics text runs every frame.
+        // Fall back silently to the Core Graphics path when Metal is unavailable.
+        try? tv.setUseMetal(true)
         applyTheme(to: tv, scheme: colorScheme)
         controller.attach(view: tv)
         return tv
@@ -186,7 +280,7 @@ struct SwiftTermView: UIViewRepresentable {
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
             guard newCols > 0, newRows > 0 else { return }
             DispatchQueue.main.async { [controller, onResize] in
-                controller.latestGridSize = (newCols, newRows)
+                controller.latestGridSize = (cols: newCols, rows: newRows)
                 onResize(newCols, newRows)
             }
         }

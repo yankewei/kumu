@@ -159,12 +159,28 @@ private struct ArtifactRow: View {
 
 private func formatRelativeTimestamp(_ iso: String) -> String {
     guard !iso.isEmpty else { return "" }
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    let date = formatter.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+    let date = Formatters.isoFractional.date(from: iso) ?? Formatters.isoPlain.date(from: iso)
     guard let date else { return String(iso.prefix(16)) }
-    let relative = RelativeDateTimeFormatter()
-    relative.locale = Locale(identifier: "zh_CN")
-    relative.unitsStyle = .short
-    return relative.localizedString(for: date, relativeTo: Date())
+    return Formatters.relative.localizedString(for: date, relativeTo: Date())
+}
+
+/// Formatters are expensive to build; artifact lists rebuild rows while
+/// scrolling, so share one instance per kind (main-thread only).
+private enum Formatters {
+    static let isoFractional: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    static let isoPlain: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+    static let relative: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.unitsStyle = .short
+        return formatter
+    }()
 }

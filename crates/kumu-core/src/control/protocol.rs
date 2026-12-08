@@ -289,10 +289,15 @@ pub struct ResizeResult {
 /// Live PTY stream handle returned to a remote client on `pane.attach`.
 pub struct AttachedPane {
     pub pane: PaneSummary,
+    /// Viewport the attached client renders (after an optional attach-time resize).
     pub cols: u16,
     pub rows: u16,
+    /// Viewport before the attach-time resize, so detach can restore the desktop.
+    pub orig_cols: u16,
+    pub orig_rows: u16,
     pub initial_ansi: Vec<u8>,
     pub rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    pub lease: crate::term::PtyLease,
 }
 
 #[derive(Clone, Debug)]
@@ -365,8 +370,11 @@ pub enum Command {
         reply: Sender<Result<PaneSummary, ControlError>>,
     },
     /// Attach to a pane's raw PTY output byte stream (initial ANSI snapshot + live chunks).
+    /// `size` resizes the PTY before the snapshot is taken, so a remote client
+    /// receives a screen that already matches its viewport in one round trip.
     Attach {
         target: PaneTarget,
+        size: Option<(u16, u16)>,
         reply: Sender<Result<AttachedPane, ControlError>>,
     },
     /// Write raw terminal input bytes (UTF-8 text or VT escape sequences) to an agent pane.

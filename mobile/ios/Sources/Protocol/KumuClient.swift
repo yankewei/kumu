@@ -28,6 +28,13 @@ public enum KumuClientError: Error, LocalizedError {
 
 /// WebSocket JSON-RPC + Binary PTY stream client.
 public actor KumuClient {
+    private let sessionConfiguration: URLSessionConfiguration = {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = false
+        // Keep session idle timeout generous; initial connection timeout is enforced by hostInfo(timeoutSeconds:).
+        config.timeoutIntervalForRequest = 60
+        return config
+    }()
     private var session: URLSession?
     private var socket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
@@ -35,6 +42,8 @@ public actor KumuClient {
     private var pending: [UInt64: CheckedContinuation<Data, Error>] = [:]
     private var frameHandler: (@Sendable (BinaryFrame) -> Void)?
     private var disconnectHandler: (@Sendable (String) -> Void)?
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
 
     public init() {}
 
@@ -61,10 +70,7 @@ public actor KumuClient {
         var request = URLRequest(url: url)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-        let config = URLSessionConfiguration.default
-        config.waitsForConnectivity = false
-        // Keep session idle timeout generous; initial connection timeout is enforced by hostInfo(timeoutSeconds:).
-        config.timeoutIntervalForRequest = 60
+        let config = sessionConfiguration
         let urlSession = URLSession(configuration: config)
         let ws = urlSession.webSocketTask(with: request)
         ws.maximumMessageSize = 4 * 1024 * 1024
@@ -120,8 +126,11 @@ public actor KumuClient {
         try await call(method: "pane.new", params: PaneNewParams(project: projectId))
     }
 
-    public func paneAttach(paneId: UInt64) async throws -> AttachResult {
-        try await call(method: "pane.attach", params: PaneIdParams(pane: paneId))
+    public func paneAttach(paneId: UInt64, cols: Int? = nil, rows: Int? = nil) async throws -> AttachResult {
+        try await call(
+            method: "pane.attach",
+            params: PaneAttachParams(pane: paneId, cols: cols, rows: rows)
+        )
     }
 
     public func paneDetach(paneId: UInt64) async throws {
@@ -237,7 +246,7 @@ public actor KumuClient {
         nextId += 1
 
         let envelope = RpcRequestEnvelope(id: id, method: method, params: params)
-        let data = try JSONEncoder().encode(envelope)
+        let data = try encoder.encode(envelope)
         guard let text = String(data: data, encoding: .utf8) else {
             throw KumuClientError.missingResult
         }
@@ -260,7 +269,7 @@ public actor KumuClient {
             }
         }
 
-        let decoded = try JSONDecoder().decode(RpcResponseEnvelope<ResultType>.self, from: rawResponse)
+        let decoded = try decoder.decode(RpcResponseEnvelope<ResultType>.self, from: rawResponse)
         if let err = decoded.error {
             throw KumuClientError.rpc(err)
         }
@@ -283,7 +292,7 @@ public actor KumuClient {
                 switch message {
                 case .string(let text):
                     if let data = text.data(using: .utf8),
-                       let peek = try? JSONDecoder().decode(RpcIdPeek.self, from: data),
+                       let peek = try? self.decoder.decode(RpcIdPeek.self, from: data),
                        let cont = pending.removeValue(forKey: peek.id) {
                         cont.resume(returning: data)
                     }

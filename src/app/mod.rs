@@ -384,9 +384,16 @@ impl Workspace {
             .terminal_scroll(pane, lines, x, y, cell_w, cell_h, mods);
     }
 
-    pub fn terminal_resize(&mut self, pane: u64, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
+    pub fn terminal_resize(
+        &mut self,
+        pane: u64,
+        cols: u16,
+        rows: u16,
+        cell_w: u32,
+        cell_h: u32,
+    ) -> bool {
         self.lock()
-            .terminal_resize(pane, cols, rows, cell_w, cell_h);
+            .terminal_resize(pane, cols, rows, cell_w, cell_h)
     }
 
     /// A pane's terminal, whether the project is showing or the process is

@@ -90,13 +90,39 @@ pub struct ScrollOutcome {
 /// local desktop terminal.
 const PTY_SUBSCRIBER_QUEUE: usize = 256;
 
+/// RAII guard that unregisters one remote PTY subscriber when dropped, so
+/// [`Term::has_remote_subscribers`] clears immediately on detach even if the
+/// PTY produces no further output.
+pub struct PtyLease {
+    inner: Option<(Arc<Live>, u64)>,
+}
+
+impl PtyLease {
+    /// No-op lease for tests and fallback closed subscriptions.
+    pub fn detached() -> Self {
+        Self { inner: None }
+    }
+}
+
+impl Drop for PtyLease {
+    fn drop(&mut self) {
+        if let Some((live, id)) = self.inner.take() {
+            live.remove_pty_subscriber(id);
+        }
+    }
+}
+
 /// Live attachment to a pane's raw PTY byte stream, seeded with an ANSI
 /// redraw snapshot of the current screen.
 pub struct PtySubscription {
     pub cols: u16,
     pub rows: u16,
+    /// Viewport before an optional attach-time resize.
+    pub orig_cols: u16,
+    pub orig_rows: u16,
     pub initial_ansi: Vec<u8>,
     pub rx: mpsc::Receiver<Vec<u8>>,
+    pub lease: PtyLease,
 }
 
 struct Live {
@@ -104,7 +130,8 @@ struct Live {
     notifications: Mutex<VecDeque<TermNotification>>,
     program_statuses: Mutex<VecDeque<TermProgramStatus>>,
     clipboard: Mutex<Option<String>>,
-    pty_subscribers: Mutex<Vec<SyncSender<Vec<u8>>>>,
+    pty_subscribers: Mutex<Vec<(u64, SyncSender<Vec<u8>>)>>,
+    next_subscriber_id: AtomicU64,
     queued: AtomicBool,
     /// Monotonic counter bumped on every published snapshot, used by control
     /// requests to observe TUI redraws even on hidden/parked panes.
@@ -142,7 +169,33 @@ impl Live {
         if subs.is_empty() {
             return;
         }
-        subs.retain(|tx| tx.try_send(bytes.to_vec()).is_ok());
+        subs.retain(|(_, tx)| tx.try_send(bytes.to_vec()).is_ok());
+    }
+
+    fn add_pty_subscriber(self: &Arc<Self>, tx: SyncSender<Vec<u8>>) -> PtyLease {
+        let id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
+        self.pty_subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, tx));
+        PtyLease {
+            inner: Some((Arc::clone(self), id)),
+        }
+    }
+
+    fn remove_pty_subscriber(&self, id: u64) {
+        self.pty_subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(sub_id, _)| *sub_id != id);
+    }
+
+    fn has_pty_subscribers(&self) -> bool {
+        !self
+            .pty_subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 }
 
@@ -235,6 +288,20 @@ impl Inbox {
         state.pty_bytes.push_back(chunk);
         self.item_cv.notify_one();
         true
+    }
+
+    /// Return unprocessed chunks from a time-sliced batch to the front of the
+    /// queue in original byte order so bursts never drop bytes mid-sequence.
+    fn requeue_pty_front(&self, chunks: Vec<Vec<u8>>) {
+        if chunks.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for chunk in chunks.into_iter().rev() {
+            state.pty_queued_bytes += chunk.len();
+            state.pty_bytes.push_front(chunk);
+        }
+        self.item_cv.notify_one();
     }
 
     fn push_eof(&self) {
@@ -351,6 +418,9 @@ enum Msg {
         reply: Sender<Option<String>>,
     },
     SubscribePty {
+        /// Resize the PTY before snapshotting, so the initial ANSI frame already
+        /// matches a remote viewport (and no follow-up resize/redraw is needed).
+        size: Option<(u16, u16)>,
         reply: Sender<PtySubscription>,
     },
     /// Scroll the viewport (primary screen) or send arrows / mouse wheel.
@@ -440,6 +510,7 @@ impl Term {
             program_statuses: Mutex::new(VecDeque::new()),
             clipboard: Mutex::new(None),
             pty_subscribers: Mutex::new(Vec::new()),
+            next_subscriber_id: AtomicU64::new(1),
             queued: AtomicBool::new(false),
             frame_rev: AtomicU64::new(0),
             pid: AtomicU64::new(0),
@@ -495,11 +566,13 @@ impl Term {
     /// Subscribe to raw PTY output bytes for remote terminal rendering.
     /// Executed atomically on the terminal thread (snapshot then register) so
     /// no PTY chunk is ever duplicated in both `initial_ansi` and `rx` or lost
-    /// between them.
-    pub fn subscribe_pty(&self) -> PtySubscription {
+    /// between them. `size` resizes before the snapshot is taken.
+    pub fn subscribe_pty(&self, size: Option<(u16, u16)>) -> PtySubscription {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.inbox
-            .send_control(Msg::SubscribePty { reply: reply_tx });
+        self.inbox.send_control(Msg::SubscribePty {
+            size,
+            reply: reply_tx,
+        });
         if let Ok(sub) = reply_rx.recv_timeout(CONTENT_TIMEOUT) {
             return sub;
         }
@@ -517,9 +590,19 @@ impl Term {
         PtySubscription {
             cols,
             rows,
+            orig_cols: cols,
+            orig_rows: rows,
             initial_ansi,
             rx,
+            lease: PtyLease::detached(),
         }
+    }
+
+    /// True while at least one remote client is actively attached to this
+    /// terminal's PTY stream. Desktop layout resizes yield to the remote
+    /// viewport until all remote leases are dropped.
+    pub fn has_remote_subscribers(&self) -> bool {
+        self.live.has_pty_subscribers()
     }
 
     /// The per-pane token that authenticates `kumu-session:` reports from this
@@ -1040,11 +1123,16 @@ impl Running {
                 }
                 NextWork::PtyBatch(chunks) => {
                     let started = Instant::now();
-                    for chunk in chunks {
+                    let mut iter = chunks.into_iter();
+                    while let Some(chunk) = iter.next() {
                         self.live.broadcast_pty(&chunk);
                         self.vt.write(&chunk);
                         self.flush_replies();
                         if started.elapsed() >= MAX_BATCH_TIME {
+                            let rest: Vec<Vec<u8>> = iter.collect();
+                            if !rest.is_empty() {
+                                inbox.requeue_pty_front(rest);
+                            }
                             break;
                         }
                     }
@@ -1175,7 +1263,31 @@ impl Running {
                 NextWork::Control(Msg::Content { history, reply }) => {
                     let _ = reply.send(Some(self.vt.content_text(history)));
                 }
-                NextWork::Control(Msg::SubscribePty { reply }) => {
+                NextWork::Control(Msg::SubscribePty { size, reply }) => {
+                    let orig_cols = self.vt.cols();
+                    let orig_rows = self.vt.rows();
+                    if let Some((cols, rows)) = size {
+                        let cols = cols.max(1);
+                        let rows = rows.max(1);
+                        if cols != orig_cols || rows != orig_rows {
+                            self.autoscroll = None;
+                            let (cell_w, cell_h) = self.vt.cell_pixel_size();
+                            let (cell_w, cell_h) = (cell_w.max(1.0) as u32, cell_h.max(1.0) as u32);
+                            let _ = self.pty.master.resize(PtySize {
+                                rows,
+                                cols,
+                                pixel_width: u16::try_from(cell_w)
+                                    .unwrap_or(u16::MAX)
+                                    .saturating_mul(cols),
+                                pixel_height: u16::try_from(cell_h)
+                                    .unwrap_or(u16::MAX)
+                                    .saturating_mul(rows),
+                            });
+                            self.vt.resize(cols, rows, cell_w, cell_h);
+                            self.flush_replies();
+                            self.publish(false);
+                        }
+                    }
                     let snapshot = self.vt.snapshot(&self.command, &self.cwd, self.exited);
                     let cols = snapshot
                         .cells
@@ -1185,16 +1297,15 @@ impl Running {
                     let rows = snapshot.rows;
                     let initial_ansi = snapshot.to_ansi();
                     let (tx, rx) = mpsc::sync_channel(PTY_SUBSCRIBER_QUEUE);
-                    self.live
-                        .pty_subscribers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(tx);
+                    let lease = self.live.add_pty_subscriber(tx);
                     let _ = reply.send(PtySubscription {
                         cols,
                         rows,
+                        orig_cols,
+                        orig_rows,
                         initial_ansi,
                         rx,
+                        lease,
                     });
                 }
                 NextWork::Control(Msg::Scroll {
@@ -1302,6 +1413,17 @@ impl Running {
                     if cols != self.vt.cols() || rows != self.vt.rows() {
                         self.autoscroll = None;
                     }
+                    let (fallback_w, fallback_h) = self.vt.cell_pixel_size();
+                    let cell_w = if cell_w == 0 {
+                        fallback_w.max(1.0) as u32
+                    } else {
+                        cell_w
+                    };
+                    let cell_h = if cell_h == 0 {
+                        fallback_h.max(1.0) as u32
+                    } else {
+                        cell_h
+                    };
                     let _ = self.pty.master.resize(PtySize {
                         rows,
                         cols,
@@ -1669,5 +1791,56 @@ mod tests {
             "B must stay alive; grid:\n{}",
             b.snapshot().plain_text()
         );
+    }
+
+    #[test]
+    fn subscribe_pty_lease_clears_on_drop_and_preserves_alt_screen() {
+        let (term, _wake) = Term::launch(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf '\\033[?1049h\\033[1;1HALT_OK'; sleep 2".into(),
+            ],
+            std::env::temp_dir(),
+            TermColors::default(),
+        );
+        let text = wait_text(&term, "ALT_OK");
+        assert!(text.contains("ALT_OK"), "grid was:\n{text}");
+        assert!(!term.has_remote_subscribers());
+
+        let sub = term.subscribe_pty(Some((52, 24)));
+        assert!(term.has_remote_subscribers());
+        let ansi = String::from_utf8(sub.initial_ansi).expect("utf8");
+        assert!(
+            ansi.contains("\x1b[?1049h"),
+            "expected alt screen enter: {ansi:?}"
+        );
+        assert!(
+            !ansi.contains("\r\n"),
+            "snapshot should use CUP, not CRLF: {ansi:?}"
+        );
+
+        drop(sub.lease);
+        assert!(!term.has_remote_subscribers());
+    }
+
+    #[test]
+    fn requeue_pty_front_preserves_chunk_order() {
+        let inbox = Inbox::new();
+        assert!(inbox.push_pty(b"chunk-3".to_vec()));
+        inbox.requeue_pty_front(vec![b"chunk-1".to_vec(), b"chunk-2".to_vec()]);
+        match inbox.next(Some(Duration::from_millis(50))) {
+            NextWork::PtyBatch(chunks) => {
+                assert_eq!(
+                    chunks,
+                    vec![
+                        b"chunk-1".to_vec(),
+                        b"chunk-2".to_vec(),
+                        b"chunk-3".to_vec()
+                    ]
+                );
+            }
+            _ => panic!("expected PtyBatch"),
+        }
     }
 }

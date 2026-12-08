@@ -69,18 +69,13 @@ struct TerminalPaneView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !appState.isConnected {
-                disconnectedBanner
-            } else if let errorMessage {
-                errorBanner(errorMessage)
-            }
-
             paneModeBar
 
             // Keep the full terminal + bottom composer mounted at a constant size
             // underneath overlays so switching to Artifacts/Git never triggers a
-            // spurious `pane.resize` or TUI redraw.
-            ZStack {
+            // spurious `pane.resize` or TUI redraw. Connection banners overlay the
+            // canvas for the same reason: connecting must not reflow the PTY.
+            ZStack(alignment: .top) {
                 VStack(spacing: 0) {
                     ZStack {
                         SwiftTermView(
@@ -128,9 +123,7 @@ struct TerminalPaneView: View {
                                     .transition(.move(edge: .bottom).combined(with: .opacity))
                             }
                             Divider()
-                            developerKeyBar
-                            Divider()
-                            composeBar
+                            composerPanel
                         }
                         .background(.bar)
                         .animation(.easeInOut(duration: 0.18), value: livePane.isWaiting)
@@ -181,6 +174,14 @@ struct TerminalPaneView: View {
                     )
                     .transition(.opacity)
                 }
+
+                if !appState.isConnected {
+                    disconnectedBanner
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                } else if let errorMessage {
+                    errorBanner(errorMessage)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
             }
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -223,9 +224,17 @@ struct TerminalPaneView: View {
         }
         .task(id: attachTaskKey) {
             await attach(paneId: activePaneId)
+            // Artifact badges are nice-to-have: load them after the terminal has
+            // painted so they never compete with the attach round trip.
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled, paneMode == .terminal else { return }
             await loadArtifacts()
         }
+        .onAppear {
+            appState.setTerminalActive(true)
+        }
         .onDisappear {
+            appState.setTerminalActive(false)
             detach(paneId: activePaneId)
         }
     }
@@ -519,63 +528,56 @@ struct TerminalPaneView: View {
 
     // MARK: - Developer Key Bar & Compose Bar
 
+    /// One compact panel: the key row yields space to the compose field while
+    /// the keyboard is up, so typing never pushes the terminal out of view.
+    private var composerPanel: some View {
+        VStack(spacing: 0) {
+            if !isComposeFocused {
+                developerKeyBar
+                    .transition(.opacity)
+                Divider()
+            }
+            composeBar
+        }
+        .animation(.easeOut(duration: 0.12), value: isComposeFocused)
+    }
+
     private var developerKeyBar: some View {
-        HStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    keyButton("Esc", key: "escape")
-                    keyButton("Tab", key: "tab")
-                    rawKeyButton("⇧Tab", bytes: Data("\u{1B}[Z".utf8))
-                    keyButton("Ctrl-C", key: "ctrl-c", tint: KumuTheme.statusFailed)
-                    rawKeyButton("Ctrl-D", bytes: Data([0x04]))
-                    Divider().frame(height: 16)
-                    keyButton("↑", key: "up")
-                    keyButton("↓", key: "down")
-                    keyButton("←", key: "left")
-                    keyButton("→", key: "right")
-                    keyButton("⏎", key: "enter", tint: KumuTheme.accent)
-                }
-                .padding(.leading, 10)
-                .padding(.trailing, 8)
-                .padding(.vertical, 6)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                keyButton("Esc", key: "escape")
+                keyButton("Tab", key: "tab")
+                rawKeyButton("⇧Tab", bytes: Data("\u{1B}[Z".utf8))
+                keyButton("Ctrl-C", key: "ctrl-c", tint: KumuTheme.statusFailed)
+                rawKeyButton("Ctrl-D", bytes: Data([0x04]))
+                Divider().frame(height: 16)
+                keyButton("↑", key: "up")
+                keyButton("↓", key: "down")
+                keyButton("←", key: "left")
+                keyButton("→", key: "right")
+                keyButton("⏎", key: "enter", tint: KumuTheme.accent)
             }
-
-            Divider().frame(height: 20)
-
-            HStack(spacing: 4) {
-                Button {
-                    Haptics.lightTap()
-                    isComposeFocused = false
-                    controller.focusKeyboard()
-                } label: {
-                    Image(systemName: "keyboard")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 30, height: 28)
-                        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("直连终端键盘")
-
-                Button {
-                    Haptics.lightTap()
-                    dismissAllKeyboards()
-                } label: {
-                    Image(systemName: "keyboard.chevron.compact.down")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 30, height: 28)
-                        .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("收起键盘")
-            }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
         }
     }
 
     private var composeBar: some View {
         HStack(alignment: .bottom, spacing: 8) {
+            Button {
+                Haptics.lightTap()
+                isComposeFocused = false
+                controller.focusKeyboard()
+            } label: {
+                Image(systemName: "keyboard")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .frame(width: 34, height: 34)
+                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("直连终端键盘")
+
             TextField("输入回复或 /命令…", text: $composeText, axis: .vertical)
                 .focused($isComposeFocused)
                 .textInputAutocapitalization(.never)
@@ -591,15 +593,21 @@ struct TerminalPaneView: View {
                 .background(KumuTheme.secondarySurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             Button {
-                sendCompose()
+                if isComposeFocused {
+                    isComposeFocused = false
+                    controller.dismissKeyboard()
+                } else {
+                    sendCompose()
+                }
             } label: {
-                Image(systemName: "arrow.up.circle.fill")
+                Image(systemName: isComposeFocused && composeText.isEmpty ? "keyboard.chevron.compact.down" : "arrow.up.circle.fill")
                     .font(.system(size: 30))
                     .foregroundStyle(composeText.isEmpty ? Color.secondary.opacity(0.45) : KumuTheme.accent)
+                    .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(.plain)
-            .disabled(composeText.isEmpty || !appState.isConnected)
-            .accessibilityLabel("发送")
+            .disabled(composeText.isEmpty && !isComposeFocused)
+            .accessibilityLabel(isComposeFocused ? "收起键盘" : "发送")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
@@ -613,9 +621,10 @@ struct TerminalPaneView: View {
             Text(label)
                 .font(.caption.monospaced().weight(.semibold))
                 .foregroundStyle(tint)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
+                .frame(minWidth: 30, minHeight: 30)
+                .padding(.horizontal, 8)
                 .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -628,9 +637,10 @@ struct TerminalPaneView: View {
             Text(label)
                 .font(.caption.monospaced().weight(.semibold))
                 .foregroundStyle(tint)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
+                .frame(minWidth: 30, minHeight: 30)
+                .padding(.horizontal, 8)
                 .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -702,7 +712,7 @@ struct TerminalPaneView: View {
     }
 
     private func loadArtifacts() async {
-        guard appState.isConnected else { return }
+        guard appState.isConnected, !isLoadingArtifacts else { return }
         let pane = livePane
         isLoadingArtifacts = true
         artifactError = nil
@@ -724,7 +734,7 @@ struct TerminalPaneView: View {
     }
 
     private func loadGitChanges() async {
-        guard appState.isConnected else { return }
+        guard appState.isConnected, !isLoadingGitChanges else { return }
         let pane = livePane
         isLoadingGitChanges = true
         gitError = nil
@@ -776,11 +786,12 @@ struct TerminalPaneView: View {
     }
 
     private func attach(paneId: UInt64) async {
+        isAttaching = true
         guard appState.isConnected else {
-            isAttaching = false
+            // Stay on the "syncing" overlay; a successful (re)connect bumps
+            // `reconnectGeneration`, which re-runs this task.
             return
         }
-        isAttaching = true
         isAttached = false
         lastSentSize = nil
         errorMessage = nil
@@ -789,21 +800,36 @@ struct TerminalPaneView: View {
         appState.registerTerminalHandler(paneId: paneId) { frame in
             switch frame.kind {
             case .snapshot, .output:
-                controller.feed(frame.payload)
+                controller.receive(frame.payload)
             case .input:
                 break
             }
         }
+        // Attaching with the phone grid means the desktop resizes *before* it
+        // takes the snapshot: one round trip, no clear + resize + TUI redraw.
+        let grid: (cols: Int, rows: Int)?
+        if let current = controller.currentGridSize() {
+            grid = current
+        } else {
+            grid = await waitForGridSize()
+        }
         do {
-            let result = try await appState.client.paneAttach(paneId: paneId)
+            let result = try await appState.client.paneAttach(
+                paneId: paneId,
+                cols: grid?.cols,
+                rows: grid?.rows
+            )
             guard !Task.isCancelled, activePaneId == paneId else { return }
             sizeLabel = "\(result.cols)×\(result.rows)"
+            lastSentSize = (Int(result.cols), Int(result.rows))
             isAttaching = false
             isAttached = true
-            // Take over the PTY viewport size so full-screen TUIs redraw cleanly
-            // for the phone's exact column/row grid without cursor misalignment.
-            if let grid = controller.currentGridSize() {
-                scheduleResize(cols: grid.cols, rows: grid.rows)
+            // Reconcile immediately if SwiftTerm's layout settled or changed
+            // while `paneAttach` was in flight (earlier `sizeChanged` callbacks
+            // are skipped while `isAttached == false`).
+            if let currentGrid = controller.currentGridSize(),
+               currentGrid.cols != Int(result.cols) || currentGrid.rows != Int(result.rows) {
+                scheduleResize(cols: currentGrid.cols, rows: currentGrid.rows, immediate: true)
             }
         } catch {
             guard !Task.isCancelled, activePaneId == paneId else { return }
@@ -812,7 +838,22 @@ struct TerminalPaneView: View {
         }
     }
 
-    private func scheduleResize(cols: Int, rows: Int) {
+    /// Wait (briefly) for SwiftUI to lay the terminal out so the first attach
+    /// already carries the real column/row grid.
+    private func waitForGridSize() async -> (cols: Int, rows: Int)? {
+        if let grid = controller.currentGridSize() {
+            return grid
+        }
+        for _ in 0..<8 {
+            try? await Task.sleep(for: .milliseconds(16))
+            if let grid = controller.currentGridSize() {
+                return grid
+            }
+        }
+        return nil
+    }
+
+    private func scheduleResize(cols: Int, rows: Int, immediate: Bool = false) {
         guard isAttached, cols >= 20, rows >= 5 else { return }
         if let last = lastSentSize, last.cols == cols, last.rows == rows {
             return
@@ -820,10 +861,13 @@ struct TerminalPaneView: View {
         let targetPaneId = activePaneId
         resizeTask?.cancel()
         resizeTask = Task {
-            try? await Task.sleep(for: .milliseconds(120))
+            if !immediate {
+                // Debounce layout churn (rotation, pinch-to-zoom): only the final
+                // grid is sent, so the TUI redraws once.
+                try? await Task.sleep(for: .milliseconds(250))
+            }
             guard !Task.isCancelled, isAttached, activePaneId == targetPaneId else { return }
             do {
-                controller.clearScreen()
                 let res = try await appState.client.paneResize(
                     paneId: targetPaneId,
                     cols: UInt16(clamping: cols),

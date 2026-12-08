@@ -195,6 +195,7 @@ impl Vt {
                 exited,
                 spawn_error: None,
                 mouse_tracking: self.mouse_tracking(),
+                alt_screen: self.alt_screen(),
                 search,
             }
         }

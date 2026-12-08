@@ -12,7 +12,7 @@ pub mod shell_env;
 mod vt;
 
 pub use pty::SESSION_TOKEN_ENV;
-pub use session::{PtySubscription, Term};
+pub use session::{PtyLease, PtySubscription, Term};
 pub use vt::{
     Cell, CursorShape, Hyperlink, KeyInput, MouseAction, MouseButton, MouseInput, MouseMods,
     ProgramBlockKind, ProgramState, Rgb, SelectStep, Snapshot, TermColors, TermNotification,

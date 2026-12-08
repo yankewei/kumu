@@ -144,6 +144,8 @@ pub struct Snapshot {
     pub spawn_error: Option<String>,
     /// The program asked for mouse reports (click goes to it unless Shift).
     pub mouse_tracking: bool,
+    /// The terminal is currently displaying the alternate screen buffer (CSI ?1049h).
+    pub alt_screen: bool,
     /// Find bar results, present only while a search has a needle.
     pub search: Option<SearchView>,
 }
@@ -219,13 +221,20 @@ impl Snapshot {
         }
 
         let mut out = String::with_capacity(self.cells.len() * 64);
-        // Hide cursor, reset SGR, clear screen, move to home.
-        out.push_str("\x1b[?25l\x1b[0m\x1b[2J\x1b[H");
+        // Cancel any lingering synchronized-output hold, match the host's
+        // screen buffer (alt vs primary), reset scroll margins and origin mode
+        // on the active buffer, then repaint each row at an explicit cursor
+        // row with autowrap disabled so full-width TUI rows can never
+        // cascade-wrap or scroll the viewport.
+        out.push_str("\x1b[?2026l");
+        if self.alt_screen {
+            out.push_str("\x1b[?1049h");
+        } else {
+            out.push_str("\x1b[?1049l");
+        }
+        out.push_str("\x1b[r\x1b[?6l\x1b[?25l\x1b[0m\x1b[2J\x1b[?7l");
 
         for (row_idx, row) in self.cells.iter().enumerate() {
-            if row_idx > 0 {
-                out.push_str("\x1b[0m\r\n");
-            }
             // Trim trailing blank cells that carry no background fill so narrow
             // viewports don't wrap trailing whitespace unnecessarily.
             let last_meaningful = row
@@ -235,6 +244,7 @@ impl Snapshot {
                 continue;
             };
 
+            let _ = write!(out, "\x1b[0m\x1b[{};1H", row_idx + 1);
             let mut current: Option<Style> = None;
             let mut skip_wide_tail = false;
 
@@ -292,11 +302,13 @@ impl Snapshot {
             }
         }
 
-        out.push_str("\x1b[0m");
+        out.push_str("\x1b[0m\x1b[?7h");
         if let Some(cursor) = self.cursor {
             let _ = write!(out, "\x1b[{};{}H\x1b[?25h", cursor.y + 1, cursor.x + 1);
         } else if let Some((x, y)) = self.cursor_cell {
             let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+        } else {
+            out.push_str("\x1b[H");
         }
         out.into_bytes()
     }
@@ -321,6 +333,7 @@ impl Snapshot {
             exited: false,
             spawn_error: None,
             mouse_tracking: false,
+            alt_screen: false,
             search: None,
         }
     }
@@ -446,9 +459,36 @@ mod tests {
         });
 
         let ansi = String::from_utf8(snap.to_ansi()).expect("utf8");
-        assert!(ansi.starts_with("\x1b[?25l\x1b[0m\x1b[2J\x1b[H"));
+        assert!(
+            ansi.starts_with("\x1b[?2026l\x1b[?1049l\x1b[r\x1b[?6l\x1b[?25l\x1b[0m\x1b[2J\x1b[?7l")
+        );
+        assert!(ansi.contains("\x1b[0m\x1b[1;1H"));
         assert!(ansi.contains("\x1b[0;1;38;2;106;196;106;48;2;58;95;138mY"));
         assert!(ansi.contains("中"));
-        assert!(ansi.ends_with("\x1b[0m\x1b[1;4H\x1b[?25h"));
+        assert!(ansi.ends_with("\x1b[0m\x1b[?7h\x1b[1;4H\x1b[?25h"));
+    }
+
+    #[test]
+    fn snapshot_to_ansi_enters_alt_screen_and_uses_explicit_row_positions() {
+        let mut snap = Snapshot::blank("opencode", "/tmp");
+        snap.alt_screen = true;
+        let mut r0 = blank_cell(snap.fg);
+        r0.text = "A".into();
+        let mut r2 = blank_cell(snap.fg);
+        r2.text = "B".into();
+        snap.cells = vec![
+            Arc::new(vec![r0]),
+            Arc::new(vec![blank_cell(snap.fg)]),
+            Arc::new(vec![r2]),
+        ];
+
+        let ansi = String::from_utf8(snap.to_ansi()).expect("utf8");
+        assert!(
+            ansi.starts_with("\x1b[?2026l\x1b[?1049h\x1b[r\x1b[?6l\x1b[?25l\x1b[0m\x1b[2J\x1b[?7l")
+        );
+        assert!(ansi.contains("\x1b[0m\x1b[1;1H"));
+        assert!(ansi.contains("\x1b[0m\x1b[3;1H"));
+        assert!(!ansi.contains("\r\n"));
+        assert!(ansi.ends_with("\x1b[0m\x1b[?7h\x1b[H"));
     }
 }

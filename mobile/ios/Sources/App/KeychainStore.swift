@@ -45,7 +45,16 @@ enum KeychainStore {
         var addQuery = query
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(addQuery as CFDictionary, nil)
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        #if DEBUG
+        // Unsigned simulator builds can lack a keychain entitlement. Keep a
+        // debug-only fallback so pairing still survives relaunch in development.
+        if status != errSecSuccess {
+            UserDefaults.standard.set(value, forKey: debugKey(account))
+        } else {
+            UserDefaults.standard.removeObject(forKey: debugKey(account))
+        }
+        #endif
     }
 
     private static func load(account: String) -> String? {
@@ -58,10 +67,15 @@ enum KeychainStore {
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            return nil
+        if status == errSecSuccess, let data = result as? Data {
+            return String(data: data, encoding: .utf8)
         }
-        return String(data: data, encoding: .utf8)
+        #if DEBUG
+        if let fallback = UserDefaults.standard.string(forKey: debugKey(account)), !fallback.isEmpty {
+            return fallback
+        }
+        #endif
+        return nil
     }
 
     private static func delete(account: String) {
@@ -71,5 +85,14 @@ enum KeychainStore {
             kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
+        #if DEBUG
+        UserDefaults.standard.removeObject(forKey: debugKey(account))
+        #endif
     }
+
+    #if DEBUG
+    private static func debugKey(_ account: String) -> String {
+        "kumu.debug.keychain.\(account)"
+    }
+    #endif
 }

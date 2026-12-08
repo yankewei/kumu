@@ -311,7 +311,11 @@ impl KumuApp {
                 });
                 let _ = reply.send(answer);
             }
-            Command::Attach { target, reply } => {
+            Command::Attach {
+                target,
+                size,
+                reply,
+            } => {
                 let answer = self.control_resolve(&target, None, cx).and_then(|pane| {
                     let term = self.workspace.read(cx).terminal_for_pane(pane.0);
                     let (Some(term), Some(summary)) = (term, self.control_summary(pane, cx)) else {
@@ -320,13 +324,17 @@ impl KumuApp {
                             format!("pane {} is not running", pane.0),
                         ));
                     };
-                    let sub = term.subscribe_pty();
+                    let size = size.map(|(cols, rows)| (cols.clamp(20, 300), rows.clamp(5, 120)));
+                    let sub = term.subscribe_pty(size);
                     Ok(crate::control::AttachedPane {
                         pane: summary,
                         cols: sub.cols,
                         rows: sub.rows,
+                        orig_cols: sub.orig_cols,
+                        orig_rows: sub.orig_rows,
                         initial_ansi: sub.initial_ansi,
                         rx: sub.rx,
+                        lease: sub.lease,
                     })
                 });
                 let _ = reply.send(answer);

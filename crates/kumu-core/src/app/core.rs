@@ -1045,10 +1045,24 @@ impl WorkspaceCore {
         }
     }
 
-    pub fn terminal_resize(&mut self, pane: u64, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
-        if let Some(live) = self.shown_term(pane) {
-            live.term.resize(cols, rows, cell_w, cell_h);
+    /// Resize the visible terminal unless a remote client currently owns its
+    /// viewport. Returns `true` when the desktop resize was applied.
+    pub fn terminal_resize(
+        &mut self,
+        pane: u64,
+        cols: u16,
+        rows: u16,
+        cell_w: u32,
+        cell_h: u32,
+    ) -> bool {
+        let Some(live) = self.shown_term(pane) else {
+            return false;
+        };
+        if live.term.has_remote_subscribers() {
+            return false;
         }
+        live.term.resize(cols, rows, cell_w, cell_h);
+        true
     }
 
     /// A pane's terminal, whether the project is showing or the process is

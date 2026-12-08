@@ -1,3 +1,5 @@
+import SwiftTerm
+import UIKit
 import XCTest
 @testable import KumuMobile
 
@@ -139,5 +141,58 @@ final class ProtocolTests: XCTestCase {
 
         XCTAssertEqual(files[1].path, "中文.png")
         XCTAssertTrue(files[1].isBinary)
+    }
+
+    @MainActor
+    func testKumuTerminalViewSuppressesQueryRepliesAndKeepsAltScreenStable() async throws {
+        final class SpyDelegate: NSObject, TerminalViewDelegate {
+            var sent: [Data] = []
+            func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
+            func setTerminalTitle(source: TerminalView, title: String) {}
+            func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+            func scrolled(source: TerminalView, position: Double) {}
+            func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}
+            func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+            func clipboardCopy(source: TerminalView, content: Data) {}
+            func send(source: TerminalView, data: ArraySlice<UInt8>) {
+                sent.append(Data(data))
+            }
+        }
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        let vc = UIViewController()
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+
+        let tv = KumuTerminalView(frame: CGRect(x: 0, y: 0, width: 393, height: 560))
+        let spy = SpyDelegate()
+        tv.terminalDelegate = spy
+        tv.font = UIFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        tv.contentInsetAdjustmentBehavior = .never
+        vc.view.addSubview(tv)
+        window.layoutIfNeeded()
+
+        let dims = tv.terminalDimensions
+        // Simulate Kumu's alt-screen Snapshot::to_ansi() followed by OpenCode's
+        // post-SIGWINCH queries (`CSI 14 t` + `CSI c`).
+        var seq = "\u{1B}[?2026l\u{1B}[?1049h\u{1B}[r\u{1B}[?6l\u{1B}[?25l\u{1B}[0m\u{1B}[2J\u{1B}[?7l"
+        for row in 1...dims.rows {
+            seq += "\u{1B}[0m\u{1B}[\(row);1H\u{1B}[48;2;8;8;8m" + String(repeating: " ", count: dims.cols)
+        }
+        seq += "\u{1B}[0m\u{1B}[?7h\u{1B}[1;1H\u{1B}[14t\u{1B}[c"
+
+        let bytes = [UInt8](seq.utf8)
+        tv.feed(byteArray: bytes[...])
+        try await Task.sleep(for: .milliseconds(150))
+
+        XCTAssertTrue(spy.sent.isEmpty, "Automatic VT query replies must not be forwarded to PTY")
+
+        // Simulate keyboard shrinking and restoring viewport height.
+        tv.frame = CGRect(x: 0, y: 0, width: 393, height: 280)
+        tv.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        let shrunk = tv.terminalStateSnapshot()
+        XCTAssertEqual(shrunk.viewportRow, 0, "Alt screen must not scroll into primary scrollback")
+        XCTAssertEqual(tv.contentOffset.y, 0, accuracy: 0.5)
     }
 }
