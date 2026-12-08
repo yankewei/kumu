@@ -430,4 +430,185 @@ impl Vt {
             lines.join("\n")
         }
     }
+
+    /// Encode the active primary screen preceded by up to `max_history_rows`
+    /// rows of scrollback as a styled VT stream for remote attach, staying
+    /// within `max_bytes`.
+    ///
+    /// Returns `None` on the alternate screen (no scrollback — callers should
+    /// use `Snapshot::to_ansi()`) or if formatting cannot fit within
+    /// `max_bytes`.
+    ///
+    /// Formatted directly from Ghostty's grid so desktop viewport scrollback
+    /// offsets cannot hide the live active screen or cursor.
+    pub fn remote_attach_ansi(
+        &mut self,
+        max_history_rows: usize,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        if self.alt_screen() || self.cols == 0 || self.rows == 0 {
+            return None;
+        }
+        let bar = self.scrollbar()?;
+        let total = bar.total as usize;
+        let view = (bar.len as usize).max(usize::from(self.rows));
+        if total == 0 {
+            return None;
+        }
+        let bottom = total.saturating_sub(view);
+        let end_row = total - 1;
+        let available_history = bottom.min(max_history_rows);
+
+        const HEADER: &[u8] =
+            b"\x1b[?2026l\x1b[?1049l\x1b[r\x1b[?6l\x1b[?25l\x1b[0m\x1b[3J\x1b[2J\x1b[H\x1b[?7l";
+        let trailer = self.remote_attach_trailer();
+        let overhead = HEADER.len() + trailer.len();
+        if overhead >= max_bytes {
+            return None;
+        }
+        let body_budget = max_bytes - overhead;
+
+        let mut history = available_history;
+        loop {
+            let start_row = bottom.saturating_sub(history);
+            if let Some(body) = self.format_vt_rows(start_row, end_row)
+                && body.len() <= body_budget
+            {
+                let mut out = Vec::with_capacity(overhead + body.len());
+                out.extend_from_slice(HEADER);
+                out.extend_from_slice(&body);
+                out.extend_from_slice(&trailer);
+                return Some(out);
+            }
+            if history == 0 {
+                return None;
+            }
+            history /= 2;
+        }
+    }
+
+    fn remote_attach_trailer(&self) -> Vec<u8> {
+        use std::fmt::Write as _;
+
+        let mut cursor_x: u16 = 0;
+        let mut cursor_y: u16 = 0;
+        let mut cursor_visible = self.dec_mode(25);
+        unsafe {
+            let _ = ghostty_terminal_get(
+                self.term,
+                GHOSTTY_TERMINAL_DATA_CURSOR_X,
+                &mut cursor_x as *mut _ as *mut c_void,
+            );
+            let _ = ghostty_terminal_get(
+                self.term,
+                GHOSTTY_TERMINAL_DATA_CURSOR_Y,
+                &mut cursor_y as *mut _ as *mut c_void,
+            );
+            let _ = ghostty_terminal_get(
+                self.term,
+                GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE,
+                &mut cursor_visible as *mut _ as *mut c_void,
+            );
+        }
+        let mut out = String::with_capacity(64);
+        out.push_str("\x1b[0m\x1b[?7h");
+        let _ = write!(
+            out,
+            "\x1b[{};{}H",
+            u32::from(cursor_y) + 1,
+            u32::from(cursor_x) + 1
+        );
+        if cursor_visible {
+            out.push_str("\x1b[?25h");
+        }
+        out.push_str(&self.remote_modes().ansi());
+        out.into_bytes()
+    }
+
+    fn format_vt_rows(&mut self, start_row: usize, end_row: usize) -> Option<Vec<u8>> {
+        unsafe {
+            let mut start_ref = GhosttyGridRef::default();
+            let mut start_pt = GhosttyPoint {
+                tag: GHOSTTY_POINT_TAG_SCREEN,
+                ..Default::default()
+            };
+            start_pt.value.coordinate = GhosttyPointCoordinate {
+                x: 0,
+                y: start_row.min(u32::MAX as usize) as u32,
+            };
+            let mut end_ref = GhosttyGridRef::default();
+            let mut end_pt = GhosttyPoint {
+                tag: GHOSTTY_POINT_TAG_SCREEN,
+                ..Default::default()
+            };
+            end_pt.value.coordinate = GhosttyPointCoordinate {
+                x: self.cols.saturating_sub(1),
+                y: end_row.min(u32::MAX as usize) as u32,
+            };
+            if ghostty_terminal_grid_ref(self.term, start_pt, &mut start_ref) != GHOSTTY_SUCCESS
+                || ghostty_terminal_grid_ref(self.term, end_pt, &mut end_ref) != GHOSTTY_SUCCESS
+            {
+                return None;
+            }
+            let mut formatter = std::ptr::null_mut();
+            if ghostty_formatter_terminal_new(std::ptr::null(), &mut formatter, self.term)
+                != GHOSTTY_SUCCESS
+            {
+                return None;
+            }
+            let emit = GHOSTTY_FORMATTER_FORMAT_VT;
+            let unwrap = false;
+            let trim = false;
+            let extras: GhosttyFormatterExtras = GHOSTTY_FORMATTER_EXTRAS_NONE;
+            let selection = GhosttySelection {
+                start: start_ref,
+                end: end_ref,
+                rectangle: false,
+            };
+            ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_EMIT,
+                &emit as *const _ as *const c_void,
+            );
+            ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_UNWRAP,
+                &unwrap as *const _ as *const c_void,
+            );
+            ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_TRIM,
+                &trim as *const _ as *const c_void,
+            );
+            ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_EXTRAS,
+                &extras as *const _ as *const c_void,
+            );
+            ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_SELECTION,
+                &selection as *const _ as *const c_void,
+            );
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut len = 0usize;
+            let status =
+                ghostty_formatter_format_alloc(formatter, std::ptr::null(), &mut ptr, &mut len);
+            let bytes = if status == GHOSTTY_SUCCESS {
+                let slice = if !ptr.is_null() && len > 0 {
+                    std::slice::from_raw_parts(ptr, len).to_vec()
+                } else {
+                    Vec::new()
+                };
+                if !ptr.is_null() {
+                    ghostty_free(std::ptr::null(), ptr, len);
+                }
+                Some(slice)
+            } else {
+                None
+            };
+            ghostty_formatter_free(formatter);
+            bytes
+        }
+    }
 }

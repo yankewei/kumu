@@ -756,3 +756,76 @@ fn remote_modes_mirror_mouse_and_input_modes() {
     let focus_ansi = vt.remote_modes().ansi();
     assert!(!focus_ansi.contains("\x1b[?1004"), "{focus_ansi:?}");
 }
+
+#[test]
+fn remote_attach_ansi_replays_primary_scrollback_even_when_desktop_scrolled_up() {
+    let mut source = Vt::new(20, 5);
+    for i in 1..=11 {
+        source.write(format!("\x1b[32mline-{i:02}\x1b[0m\r\n").as_bytes());
+    }
+    // Include an exact full-width line to verify autowrap suppression prevents
+    // double-wrapping during replay, plus an active prompt on the last row.
+    source.write(b"01234567890123456789\r\nprompt> ");
+
+    // Scroll desktop up into history before attaching: mobile must still get
+    // the live active screen + scrollback and active cursor.
+    source.scroll_to_row(0);
+    assert_eq!(source.scrollbar().expect("scrollbar").offset, 0);
+
+    let ansi = source
+        .remote_attach_ansi(100, 64 * 1024)
+        .expect("primary screen should produce attach stream");
+
+    let mut remote = Vt::new(20, 5);
+    remote.write(&ansi);
+
+    assert_eq!(
+        remote.content_text(usize::MAX),
+        source.content_text(usize::MAX),
+        "replayed scrollback + active screen must match host"
+    );
+    assert_eq!(
+        remote.content_text(0),
+        source.content_text(0),
+        "remote viewport must land on the active bottom screen"
+    );
+    let remote_snap = remote.snapshot("sh", "/", false);
+    let cursor = remote_snap.cursor.expect("visible cursor restored");
+    assert_eq!((cursor.x, cursor.y), (8, 4));
+}
+
+#[test]
+fn remote_attach_ansi_respects_byte_budget_and_skips_alt_screen() {
+    let mut vt = Vt::new(30, 5);
+    for i in 1..=60 {
+        vt.write(format!("agent-history-row-{i:03}\r\n").as_bytes());
+    }
+    vt.write(b"latest-row");
+
+    let full = vt
+        .remote_attach_ansi(100, 64 * 1024)
+        .expect("full attach stream");
+    let tight_budget = (full.len() / 2).max(256);
+    let trimmed = vt
+        .remote_attach_ansi(100, tight_budget)
+        .expect("trimmed attach stream");
+    assert!(
+        trimmed.len() <= tight_budget,
+        "trimmed len {} exceeded budget {}",
+        trimmed.len(),
+        tight_budget
+    );
+    let mut remote = Vt::new(30, 5);
+    remote.write(&trimmed);
+    let text = remote.content_text(usize::MAX);
+    assert!(text.contains("latest-row"), "newest line must survive trim");
+    assert!(
+        !text.contains("agent-history-row-001"),
+        "oldest lines should be trimmed first"
+    );
+
+    // Alt-screen TUIs have no scrollback and must return None so callers use
+    // Snapshot::to_ansi().
+    vt.write(b"\x1b[?1049hOpenCode");
+    assert!(vt.remote_attach_ansi(100, 64 * 1024).is_none());
+}

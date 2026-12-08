@@ -386,6 +386,58 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(focusEvents, [true, false])
         XCTAssertEqual(state.focus, .none)
     }
+
+    @MainActor
+    func testKumuTerminalViewPreservesPrimaryScrollbackFromAttachSnapshot() async {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        let vc = UIViewController()
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+
+        let controller = TerminalController()
+        let tv = KumuTerminalView(
+            frame: CGRect(x: 0, y: 0, width: 393, height: 420),
+            font: UIFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+            options: TerminalOptions(scrollback: SwiftTermView.scrollbackLines)
+        )
+        tv.contentInsetAdjustmentBehavior = .never
+        vc.view.addSubview(tv)
+        window.layoutIfNeeded()
+        controller.attach(view: tv)
+
+        let dims = tv.terminalDimensions
+        let totalLines = dims.rows + 60
+        var payload = "\u{1B}[?2026l\u{1B}[?1049l\u{1B}[r\u{1B}[?6l\u{1B}[?25l\u{1B}[0m\u{1B}[3J\u{1B}[2J\u{1B}[H\u{1B}[?7l"
+        for i in 1...totalLines {
+            payload += String(format: "agent-line-%03d", i)
+            if i < totalLines {
+                payload += "\r\n"
+            }
+        }
+        payload += "\u{1B}[0m\u{1B}[?7h\u{1B}[\(dims.rows);15H\u{1B}[?25h"
+
+        controller.resetForReattach()
+        controller.receive(Data(payload.utf8))
+
+        let synced = await waitUntil {
+            tv.terminalStateSnapshot().viewportRow >= 55
+        }
+        XCTAssertTrue(synced, "Primary attach snapshot must populate SwiftTerm scrollback")
+
+        let bottomRows = tv.visibleRowsText(0..<dims.rows)
+        XCTAssertTrue(
+            bottomRows.contains(where: { $0.contains(String(format: "agent-line-%03d", totalLines)) }),
+            "Latest active line must be visible at the bottom: \(bottomRows)"
+        )
+
+        // Scrolling to the top of scrollback must reveal the very first agent line.
+        tv.scrollTo(row: 0)
+        let topRows = tv.visibleRowsText(0..<dims.rows)
+        XCTAssertTrue(
+            topRows.first?.contains("agent-line-001") == true,
+            "Earliest scrollback line must be visible at row 0: \(topRows)"
+        )
+    }
 }
 
 /// Captures everything the terminal view forwards to its delegate — exactly the

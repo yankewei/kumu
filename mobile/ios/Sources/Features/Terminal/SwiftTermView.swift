@@ -433,10 +433,17 @@ struct SwiftTermView: UIViewRepresentable {
         )
     }
 
+    /// Hold the initial attach scrollback (up to 1,500 rows) plus subsequent
+    /// live agent output without prematurely evicting earlier lines.
+    static let scrollbackLines = 2_500
+
     func makeUIView(context: Context) -> TerminalView {
-        let tv = KumuTerminalView(frame: .zero)
+        let tv = KumuTerminalView(
+            frame: .zero,
+            font: UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular),
+            options: TerminalOptions(scrollback: Self.scrollbackLines)
+        )
         tv.terminalDelegate = context.coordinator
-        tv.font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         // Do NOT set `tv.backgroundColor`: SwiftTerm relies on `isOpaque = false`
         // + `layer.backgroundColor` so `context.clear(dirtyRect)` stays transparent
         // instead of clearing an opaque backing store to black.

@@ -1295,10 +1295,18 @@ impl Running {
                         .map(|row| row.len() as u16)
                         .unwrap_or(80);
                     let rows = snapshot.rows;
-                    // `to_ansi` already carries the interactive DEC modes, so
-                    // the snapshot alone is enough to put a remote emulator in
-                    // sync before live PTY bytes start streaming.
-                    let initial_ansi = snapshot.to_ansi();
+                    // On primary screens, prepend recent scrollback so mobile users can
+                    // scroll back to the start of long agent output; alt-screen TUIs
+                    // stay on the exact viewport snapshot.
+                    const REMOTE_ATTACH_SCROLLBACK_ROWS: usize = 1_500;
+                    const MAX_REMOTE_SNAPSHOT_BYTES: usize = 512 * 1024;
+                    let initial_ansi = self
+                        .vt
+                        .remote_attach_ansi(
+                            REMOTE_ATTACH_SCROLLBACK_ROWS,
+                            MAX_REMOTE_SNAPSHOT_BYTES,
+                        )
+                        .unwrap_or_else(|| snapshot.to_ansi());
                     let (tx, rx) = mpsc::sync_channel(PTY_SUBSCRIBER_QUEUE);
                     let lease = self.live.add_pty_subscriber(tx);
                     let _ = reply.send(PtySubscription {
