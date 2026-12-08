@@ -106,6 +106,95 @@ final class TerminalFeed: @unchecked Sendable {
     }
 }
 
+enum TerminalKeyboardFocus: Equatable {
+    case none
+    case compose
+    case terminal
+}
+
+enum TerminalFocusRequestOutcome: Equatable {
+    case allow
+    case dismissCompose
+}
+
+enum ComposerPanelMode: Equatable {
+    /// No active input focus: show developer key strip above the compose bar.
+    case idle
+    /// Compose TextField is focused: show single-row compose bar.
+    case compose
+    /// Terminal view is direct first responder: show single-row developer key bar
+    /// with pinned compose-switch and keyboard-dismiss controls.
+    case terminalDirect
+}
+
+/// Pure keyboard & responder state machine for `TerminalPaneView`.
+///
+/// Separates logical input focus (`focus`: where keystrokes go) from system
+/// soft-keyboard visibility (`isSoftKeyboardVisible`: whether an on-screen
+/// dismiss button should be shown, so attached hardware keyboards do not get a
+/// no-op dismiss button).
+struct TerminalKeyboardState: Equatable {
+    var focus: TerminalKeyboardFocus = .none
+    var isSoftKeyboardVisible: Bool = false
+
+    var panelMode: ComposerPanelMode {
+        switch focus {
+        case .none:
+            return .idle
+        case .compose:
+            return .compose
+        case .terminal:
+            return .terminalDirect
+        }
+    }
+
+    var showsDismissButton: Bool {
+        isSoftKeyboardVisible
+    }
+
+    mutating func setComposeFocused(_ focused: Bool) {
+        if focused {
+            focus = .compose
+        } else if focus == .compose {
+            focus = .none
+        }
+    }
+
+    mutating func setTerminalFocused(_ focused: Bool) {
+        if focused {
+            focus = .terminal
+        } else if focus == .terminal {
+            focus = .none
+        }
+    }
+
+    mutating func applyKeyboardWillShow(frameHeight: CGFloat) {
+        if frameHeight > 0 {
+            isSoftKeyboardVisible = true
+        }
+    }
+
+    mutating func applyKeyboardWillHide() {
+        isSoftKeyboardVisible = false
+    }
+
+    mutating func clearFocus() {
+        focus = .none
+    }
+
+    /// Gate for `KumuTerminalView.becomeFirstResponder()`.
+    /// Tapping a plain shell while typing in the compose box should dismiss the
+    /// compose keyboard instead of switching silently into direct terminal input.
+    /// Explicit programmatic switches (e.g. the direct-keyboard button) bypass
+    /// the gate.
+    func decideTerminalFocusRequest(isProgrammatic: Bool) -> TerminalFocusRequestOutcome {
+        if !isProgrammatic && focus == .compose {
+            return .dismissCompose
+        }
+        return .allow
+    }
+}
+
 /// Live terminal controller bridging binary VT frames into SwiftTerm's `TerminalView`.
 @MainActor
 final class TerminalController {
@@ -146,8 +235,12 @@ final class TerminalController {
         return (cols: dims.cols, rows: dims.rows)
     }
 
-    func focusKeyboard() {
-        _ = view?.becomeFirstResponder()
+    /// Explicitly focuses the terminal for direct keyboard input, bypassing the
+    /// compose-active focus gate (used by the direct-keyboard button).
+    @discardableResult
+    func focusKeyboardProgrammatically() -> Bool {
+        guard let view else { return false }
+        return view.focusProgrammatically()
     }
 
     func dismissKeyboard() {
@@ -173,6 +266,50 @@ final class TerminalController {
 /// properly on mobile.
 final class KumuTerminalView: TerminalView {
     private nonisolated static let feedingThreadKey = "one.kumu.mobile.terminal-feeding"
+
+    /// Gate evaluated before accepting first responder. Return `false` to reject
+    /// focus (for example, to dismiss the compose keyboard when single-tapping a
+    /// non-mouse-tracking shell). Note that SwiftTerm only calls
+    /// `becomeFirstResponder()` on plain-shell single-tap, mouse-tracking
+    /// double-tap, and long-press (whose return value SwiftTerm ignores before
+    /// showing its context menu), so plain-shell double-tap word selection does
+    /// not pass through this gate. `isProgrammatic` is `true` only for
+    /// `focusProgrammatically()`.
+    var onWillBecomeFirstResponder: ((_ isProgrammatic: Bool) -> Bool)?
+
+    /// Called when `becomeFirstResponder()` or `resignFirstResponder()` actually
+    /// succeeds so SwiftUI can mirror responder state accurately.
+    var onFirstResponderChanged: ((Bool) -> Void)?
+
+    private var allowNextProgrammaticFocus = false
+
+    @discardableResult
+    func focusProgrammatically() -> Bool {
+        allowNextProgrammaticFocus = true
+        defer { allowNextProgrammaticFocus = false }
+        return becomeFirstResponder()
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let isProgrammatic = allowNextProgrammaticFocus
+        allowNextProgrammaticFocus = false
+        if let gate = onWillBecomeFirstResponder, !gate(isProgrammatic) {
+            return false
+        }
+        let became = super.becomeFirstResponder()
+        if became {
+            onFirstResponderChanged?(true)
+        }
+        return became
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned {
+            onFirstResponderChanged?(false)
+        }
+        return resigned
+    }
 
     /// Feed bytes that came from the host PTY. While this runs, `send` drops
     /// everything: any response `feed` provokes is a reply to a query the
@@ -277,16 +414,22 @@ struct SwiftTermView: UIViewRepresentable {
     let fontSize: CGFloat
     let colorScheme: ColorScheme
     let isInteractive: Bool
+    let keyboardState: TerminalKeyboardState
     let onResize: (Int, Int) -> Void
     let onSendBytes: (Data) -> Void
+    let onTerminalFocusChanged: (Bool) -> Void
+    let onDismissCompose: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             controller: controller,
             isInteractive: isInteractive,
             colorScheme: colorScheme,
+            keyboardState: keyboardState,
             onResize: onResize,
-            onSendBytes: onSendBytes
+            onSendBytes: onSendBytes,
+            onTerminalFocusChanged: onTerminalFocusChanged,
+            onDismissCompose: onDismissCompose
         )
     }
 
@@ -302,7 +445,29 @@ struct SwiftTermView: UIViewRepresentable {
         // the scroll view's contentOffset on full-screen TUIs.
         tv.contentInsetAdjustmentBehavior = .never
         tv.inputAccessoryView = nil
+        // Dismiss the software keyboard when dragging scrollback in a plain shell.
+        // Mouse-tracking TUIs switch UIScrollView's pan to 2 touches and handle
+        // single-finger drags via `panMouseGesture`, so TUI scrolling is unaffected.
+        tv.keyboardDismissMode = .onDrag
         tv.isUserInteractionEnabled = true
+        let coordinator = context.coordinator
+        tv.onWillBecomeFirstResponder = { [weak coordinator] isProgrammatic in
+            guard let coordinator else { return true }
+            switch coordinator.keyboardState.decideTerminalFocusRequest(isProgrammatic: isProgrammatic) {
+            case .allow:
+                return true
+            case .dismissCompose:
+                DispatchQueue.main.async {
+                    coordinator.onDismissCompose()
+                }
+                return false
+            }
+        }
+        tv.onFirstResponderChanged = { [weak coordinator] isFocused in
+            DispatchQueue.main.async {
+                coordinator?.onTerminalFocusChanged(isFocused)
+            }
+        }
         // The GPU renderer keeps scrolling and long output at display refresh
         // speed instead of rebuilding Core Graphics text runs every frame.
         // Fall back silently to the Core Graphics path when Metal is unavailable.
@@ -314,8 +479,11 @@ struct SwiftTermView: UIViewRepresentable {
 
     func updateUIView(_ uiView: TerminalView, context: Context) {
         context.coordinator.isInteractive = isInteractive
+        context.coordinator.keyboardState = keyboardState
         context.coordinator.onResize = onResize
         context.coordinator.onSendBytes = onSendBytes
+        context.coordinator.onTerminalFocusChanged = onTerminalFocusChanged
+        context.coordinator.onDismissCompose = onDismissCompose
 
         if abs(uiView.font.pointSize - fontSize) > 0.1 {
             uiView.font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
@@ -389,21 +557,30 @@ struct SwiftTermView: UIViewRepresentable {
         let controller: TerminalController
         var isInteractive: Bool
         var colorScheme: ColorScheme
+        var keyboardState: TerminalKeyboardState
         var onResize: (Int, Int) -> Void
         var onSendBytes: (Data) -> Void
+        var onTerminalFocusChanged: (Bool) -> Void
+        var onDismissCompose: () -> Void
 
         init(
             controller: TerminalController,
             isInteractive: Bool,
             colorScheme: ColorScheme,
+            keyboardState: TerminalKeyboardState,
             onResize: @escaping (Int, Int) -> Void,
-            onSendBytes: @escaping (Data) -> Void
+            onSendBytes: @escaping (Data) -> Void,
+            onTerminalFocusChanged: @escaping (Bool) -> Void,
+            onDismissCompose: @escaping () -> Void
         ) {
             self.controller = controller
             self.isInteractive = isInteractive
             self.colorScheme = colorScheme
+            self.keyboardState = keyboardState
             self.onResize = onResize
             self.onSendBytes = onSendBytes
+            self.onTerminalFocusChanged = onTerminalFocusChanged
+            self.onDismissCompose = onDismissCompose
         }
 
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {

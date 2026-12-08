@@ -297,6 +297,95 @@ final class ProtocolTests: XCTestCase {
         )
         XCTAssertTrue(spy.sent.isEmpty, "A cleared pane must forward nothing, got: \(spy.describe())")
     }
+
+    func testTerminalKeyboardStateTransitionsAndFocusGate() {
+        var state = TerminalKeyboardState()
+        XCTAssertEqual(state.panelMode, .idle)
+        XCTAssertFalse(state.showsDismissButton)
+        XCTAssertEqual(state.decideTerminalFocusRequest(isProgrammatic: false), .allow)
+
+        // Compose focus + soft keyboard visibility
+        state.setComposeFocused(true)
+        XCTAssertEqual(state.panelMode, .compose)
+        XCTAssertEqual(state.decideTerminalFocusRequest(isProgrammatic: false), .dismissCompose)
+        XCTAssertEqual(state.decideTerminalFocusRequest(isProgrammatic: true), .allow)
+
+        // Zero-height notification (e.g. hardware keyboard without shortcut bar) must not show dismiss.
+        state.applyKeyboardWillShow(frameHeight: 0)
+        XCTAssertFalse(state.showsDismissButton)
+        state.applyKeyboardWillShow(frameHeight: 300)
+        XCTAssertTrue(state.showsDismissButton)
+
+        // Switching compose -> terminal must survive a late compose-blur callback.
+        state.setTerminalFocused(true)
+        state.setComposeFocused(false)
+        XCTAssertEqual(state.focus, .terminal)
+        XCTAssertEqual(state.panelMode, .terminalDirect)
+
+        // Switching terminal -> compose must survive a late terminal-resign callback.
+        state.setComposeFocused(true)
+        state.setTerminalFocused(false)
+        XCTAssertEqual(state.focus, .compose)
+
+        // External keyboard hide clears dismiss button even if focus remains active.
+        state.applyKeyboardWillHide()
+        XCTAssertFalse(state.showsDismissButton)
+        state.clearFocus()
+        XCTAssertEqual(state.panelMode, .idle)
+    }
+
+    @MainActor
+    func testKumuTerminalViewFocusGateAndResponderCallbacks() {
+        // Unattached view fails becomeFirstResponder and must not emit a false-positive focus event.
+        let detached = KumuTerminalView(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        var detachedEvents: [Bool] = []
+        detached.onFirstResponderChanged = { detachedEvents.append($0) }
+        XCTAssertFalse(detached.becomeFirstResponder())
+        XCTAssertTrue(detachedEvents.isEmpty)
+
+        // Attached view enforces the non-programmatic gate and notifies on real responder transitions.
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        let vc = UIViewController()
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+
+        let controller = TerminalController()
+        let tv = KumuTerminalView(frame: CGRect(x: 0, y: 0, width: 393, height: 560))
+        vc.view.addSubview(tv)
+        window.layoutIfNeeded()
+        controller.attach(view: tv)
+
+        var state = TerminalKeyboardState(focus: .compose, isSoftKeyboardVisible: true)
+        var gateCalls: [Bool] = []
+        var focusEvents: [Bool] = []
+        tv.onWillBecomeFirstResponder = { isProgrammatic in
+            gateCalls.append(isProgrammatic)
+            return state.decideTerminalFocusRequest(isProgrammatic: isProgrammatic) == .allow
+        }
+        tv.onFirstResponderChanged = { isFocused in
+            focusEvents.append(isFocused)
+            state.setTerminalFocused(isFocused)
+        }
+
+        // Plain-shell tap while compose is active must be rejected.
+        XCTAssertFalse(tv.becomeFirstResponder())
+        XCTAssertFalse(tv.isFirstResponder)
+        XCTAssertEqual(gateCalls, [false])
+        XCTAssertTrue(focusEvents.isEmpty)
+
+        // Explicit programmatic switch bypasses the gate and becomes first responder.
+        XCTAssertTrue(controller.focusKeyboardProgrammatically())
+        XCTAssertTrue(tv.isFirstResponder)
+        XCTAssertEqual(gateCalls, [false, true])
+        XCTAssertEqual(focusEvents, [true])
+        XCTAssertEqual(state.focus, .terminal)
+
+        // Dismiss resigns first responder and clears terminal focus.
+        controller.dismissKeyboard()
+        XCTAssertFalse(tv.isFirstResponder)
+        XCTAssertEqual(focusEvents, [true, false])
+        XCTAssertEqual(state.focus, .none)
+    }
 }
 
 /// Captures everything the terminal view forwards to its delegate — exactly the

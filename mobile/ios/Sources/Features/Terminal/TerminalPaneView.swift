@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private enum PaneMode: String, CaseIterable, Identifiable {
     case terminal
@@ -18,6 +19,7 @@ struct TerminalPaneView: View {
     @State private var activePaneId: UInt64
     @State private var paneMode: PaneMode = .terminal
     @State private var controller = TerminalController()
+    @State private var keyboardState = TerminalKeyboardState()
     @State private var isAttaching = true
     @State private var isAttached = false
     @State private var errorMessage: String?
@@ -83,11 +85,18 @@ struct TerminalPaneView: View {
                             fontSize: CGFloat(appState.terminalFontSize),
                             colorScheme: colorScheme,
                             isInteractive: paneMode == .terminal && !livePane.exited && appState.isConnected,
+                            keyboardState: keyboardState,
                             onResize: { cols, rows in
                                 scheduleResize(cols: cols, rows: rows)
                             },
                             onSendBytes: { data in
                                 sendRawBytes(data)
+                            },
+                            onTerminalFocusChanged: { isFocused in
+                                keyboardState.setTerminalFocused(isFocused)
+                            },
+                            onDismissCompose: {
+                                dismissAllKeyboards()
                             }
                         )
                         .background(terminalBgColor)
@@ -211,6 +220,17 @@ struct TerminalPaneView: View {
                     paneMode = .terminal
                 }
             )
+        }
+        .onChange(of: isComposeFocused) { _, focused in
+            keyboardState.setComposeFocused(focused)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { notification in
+            guard paneMode == .terminal, selectedArtifact == nil, selectedDiff == nil else { return }
+            let height = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect)?.height ?? 0
+            keyboardState.applyKeyboardWillShow(frameHeight: height)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardState.applyKeyboardWillHide()
         }
         .onChange(of: paneMode) { _, mode in
             if mode != .terminal {
@@ -528,55 +548,145 @@ struct TerminalPaneView: View {
 
     // MARK: - Developer Key Bar & Compose Bar
 
-    /// One compact panel: the key row yields space to the compose field while
-    /// the keyboard is up, so typing never pushes the terminal out of view.
+    private static let singleRowBarHeight: CGFloat = 48
+
+    /// Compact bottom panel:
+    /// - Idle: developer key strip stacked above the compose bar.
+    /// - Compose focused: single-row compose bar (left dismiss, text field, right send).
+    /// - Direct terminal focused: single-row developer key bar with pinned
+    ///   compose-switch and keyboard-dismiss buttons at the same height, so
+    ///   switching between compose and direct input avoids extra PTY resizes.
     private var composerPanel: some View {
-        VStack(spacing: 0) {
-            if !isComposeFocused {
+        let isDirect = keyboardState.panelMode == .terminalDirect
+        return VStack(spacing: 0) {
+            if keyboardState.panelMode == .idle {
                 developerKeyBar
                     .transition(.opacity)
                 Divider()
             }
-            composeBar
+
+            ZStack {
+                // Keep `composeBar` mounted underneath direct mode so tapping
+                // "switch to compose" transfers first responder immediately
+                // without bouncing the keyboard or losing draft text.
+                composeBar
+                    .frame(maxHeight: isDirect ? Self.singleRowBarHeight : nil)
+                    .clipped()
+                    .opacity(isDirect ? 0 : 1)
+                    .allowsHitTesting(!isDirect)
+                    .accessibilityHidden(isDirect)
+
+                if isDirect {
+                    directTerminalBar
+                        .transition(.opacity)
+                }
+            }
         }
-        .animation(.easeOut(duration: 0.12), value: isComposeFocused)
+        .animation(.easeOut(duration: 0.12), value: keyboardState.panelMode)
     }
 
     private var developerKeyBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                keyButton("Esc", key: "escape")
-                keyButton("Tab", key: "tab")
-                rawKeyButton("⇧Tab", bytes: Data("\u{1B}[Z".utf8))
-                keyButton("Ctrl-C", key: "ctrl-c", tint: KumuTheme.statusFailed)
-                rawKeyButton("Ctrl-D", bytes: Data([0x04]))
-                Divider().frame(height: 16)
-                keyButton("↑", key: "up")
-                keyButton("↓", key: "down")
-                keyButton("←", key: "left")
-                keyButton("→", key: "right")
-                keyButton("⏎", key: "enter", tint: KumuTheme.accent)
+            developerKeyRow
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+        }
+    }
+
+    private var directTerminalBar: some View {
+        HStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                developerKeyRow
+                    .padding(.leading, 10)
+                    .padding(.trailing, 8)
+                    .padding(.vertical, 7)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+
+            Divider()
+                .frame(height: 22)
+
+            HStack(spacing: 6) {
+                Button {
+                    Haptics.lightTap()
+                    focusComposeFromDirectMode()
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "text.bubble")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(composeText.isEmpty ? Color.primary : KumuTheme.accent)
+                            .frame(width: 34, height: 34)
+                            .background(
+                                (composeText.isEmpty ? Color.secondary.opacity(0.14) : KumuTheme.accent.opacity(0.14)),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                        if !composeText.isEmpty {
+                            Circle()
+                                .fill(KumuTheme.accent)
+                                .frame(width: 7, height: 7)
+                                .offset(x: 2, y: -2)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(composeText.isEmpty ? "切换到输入框" : "切换到输入框，有未发送草稿")
+
+                if keyboardState.showsDismissButton {
+                    Button {
+                        Haptics.lightTap()
+                        dismissAllKeyboards()
+                    } label: {
+                        Image(systemName: "keyboard.chevron.compact.down")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .frame(width: 34, height: 34)
+                            .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("收起键盘")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+        }
+        .frame(minHeight: Self.singleRowBarHeight)
+    }
+
+    private var developerKeyRow: some View {
+        HStack(spacing: 6) {
+            keyButton("Esc", key: "escape")
+            keyButton("Tab", key: "tab")
+            rawKeyButton("⇧Tab", bytes: Data("\u{1B}[Z".utf8))
+            keyButton("Ctrl-C", key: "ctrl-c", tint: KumuTheme.statusFailed)
+            rawKeyButton("Ctrl-D", bytes: Data([0x04]))
+            Divider().frame(height: 16)
+            keyButton("↑", key: "up")
+            keyButton("↓", key: "down")
+            keyButton("←", key: "left")
+            keyButton("→", key: "right")
+            keyButton("⏎", key: "enter", tint: KumuTheme.accent)
         }
     }
 
     private var composeBar: some View {
-        HStack(alignment: .bottom, spacing: 8) {
+        let showDismissButton = keyboardState.showsDismissButton
+        return HStack(alignment: .bottom, spacing: 8) {
             Button {
                 Haptics.lightTap()
-                isComposeFocused = false
-                controller.focusKeyboard()
+                if showDismissButton {
+                    dismissAllKeyboards()
+                } else {
+                    focusDirectTerminal()
+                }
             } label: {
-                Image(systemName: "keyboard")
+                Image(systemName: showDismissButton ? "keyboard.chevron.compact.down" : "keyboard")
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.primary)
                     .frame(width: 34, height: 34)
                     .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("直连终端键盘")
+            .accessibilityLabel(showDismissButton ? "收起键盘" : "直连终端键盘")
 
             TextField("输入回复或 /命令…", text: $composeText, axis: .vertical)
                 .focused($isComposeFocused)
@@ -593,24 +703,19 @@ struct TerminalPaneView: View {
                 .background(KumuTheme.secondarySurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             Button {
-                if isComposeFocused {
-                    isComposeFocused = false
-                    controller.dismissKeyboard()
-                } else {
-                    sendCompose()
-                }
+                sendCompose()
             } label: {
-                Image(systemName: isComposeFocused && composeText.isEmpty ? "keyboard.chevron.compact.down" : "arrow.up.circle.fill")
+                Image(systemName: "arrow.up.circle.fill")
                     .font(.system(size: 30))
                     .foregroundStyle(composeText.isEmpty ? Color.secondary.opacity(0.45) : KumuTheme.accent)
-                    .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(.plain)
-            .disabled(composeText.isEmpty && !isComposeFocused)
-            .accessibilityLabel(isComposeFocused ? "收起键盘" : "发送")
+            .disabled(composeText.isEmpty)
+            .accessibilityLabel("发送")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
+        .frame(minHeight: Self.singleRowBarHeight)
     }
 
     private func keyButton(_ label: String, key: String, tint: Color = .primary) -> some View {
@@ -783,6 +888,31 @@ struct TerminalPaneView: View {
     private func dismissAllKeyboards() {
         isComposeFocused = false
         controller.dismissKeyboard()
+        // Synchronously resign SwiftUI's multi-line TextField backing responder
+        // (`isComposeFocused = false` applies asynchronously). Guard against
+        // presented covers (e.g. DiffViewer's comment sheet) so we never dismiss
+        // an unrelated responder above this pane.
+        if selectedArtifact == nil && selectedDiff == nil {
+            UIApplication.shared.sendAction(
+                #selector(UIResponder.resignFirstResponder),
+                to: nil,
+                from: nil,
+                for: nil
+            )
+        }
+        keyboardState.clearFocus()
+    }
+
+    private func focusDirectTerminal() {
+        isComposeFocused = false
+        if controller.focusKeyboardProgrammatically() {
+            keyboardState.setTerminalFocused(true)
+        }
+    }
+
+    private func focusComposeFromDirectMode() {
+        keyboardState.setComposeFocused(true)
+        isComposeFocused = true
     }
 
     private func attach(paneId: UInt64) async {
