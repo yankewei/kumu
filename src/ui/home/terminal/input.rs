@@ -20,6 +20,7 @@ impl TerminalView {
         if self.project.is_none() || text.is_empty() {
             return;
         }
+        self.reclaim_viewport_if_needed(cx);
         let pane = self.pane.0;
         self.workspace.update(cx, |workspace, _| {
             workspace.terminal_write(pane, text.as_bytes().to_vec())
@@ -131,6 +132,7 @@ impl TerminalView {
         let Some(project) = self.project else {
             return;
         };
+        self.reclaim_viewport_if_needed(cx);
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
@@ -156,6 +158,7 @@ impl TerminalView {
                                 if this.project != Some(project) {
                                     return;
                                 }
+                                this.reclaim_viewport_if_needed(cx);
                                 let pane = this.pane.0;
                                 this.workspace.update(cx, |workspace, _| {
                                     workspace.terminal_paste(pane, escaped)
@@ -183,6 +186,7 @@ impl TerminalView {
         if self.project.is_none() {
             return;
         }
+        self.reclaim_viewport_if_needed(cx);
         let Some(text) = format_dropped_paths(paths.paths()) else {
             return;
         };

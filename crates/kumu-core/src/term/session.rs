@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
@@ -114,7 +114,7 @@ struct PendingRemoteGuard(Arc<Live>);
 
 impl Drop for PendingRemoteGuard {
     fn drop(&mut self) {
-        self.0.pending_remote_leases.fetch_sub(1, Ordering::AcqRel);
+        self.0.release_pending_remote_lease();
     }
 }
 
@@ -131,7 +131,8 @@ enum AttachPrepare {
 
 /// RAII guard that unregisters one remote PTY subscriber when dropped, so
 /// [`Term::has_remote_subscribers`] clears immediately on detach even if the
-/// PTY produces no further output.
+/// PTY produces no further output, and the last lease restores the desktop
+/// viewport automatically.
 pub struct PtyLease {
     inner: Option<(Arc<Live>, u64)>,
 }
@@ -140,6 +141,22 @@ impl PtyLease {
     /// No-op lease for tests and fallback closed subscriptions.
     pub fn detached() -> Self {
         Self { inner: None }
+    }
+
+    /// Re-assert this remote client's viewport if the desktop reclaimed it
+    /// while the client remained attached and its stream is still active.
+    pub fn reclaim_remote_viewport(&self, cols: u16, rows: u16) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let Some((live, id)) = &self.inner else {
+            return;
+        };
+        if live.reclaim_remote_viewport_for(*id)
+            && let Some(inbox) = live.inbox.upgrade()
+        {
+            inbox.send_control(Msg::ResizeRemote { cols, rows });
+        }
     }
 }
 
@@ -171,6 +188,13 @@ struct Live {
     clipboard: Mutex<Option<String>>,
     pty_subscribers: Mutex<Vec<(u64, SyncSender<Vec<u8>>)>>,
     pending_remote_leases: AtomicUsize,
+    /// True while remote clients hold viewport ownership; cleared when the
+    /// last lease drops or when the user interacts with the desktop pane.
+    remote_viewport_active: AtomicBool,
+    /// Authoritative desktop viewport `(cols, rows, cell_w, cell_h)` restored
+    /// when the last remote lease drops. Never overwritten by remote resizes.
+    desktop_size: Mutex<Option<(u16, u16, u32, u32)>>,
+    inbox: Weak<Inbox>,
     next_subscriber_id: AtomicU64,
     queued: AtomicBool,
     /// Monotonic counter bumped on every published snapshot, used by control
@@ -198,6 +222,34 @@ impl Live {
         let _ = self.wake.unbounded_send(());
     }
 
+    fn set_desktop_size(&self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        *self.desktop_size.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((cols, rows, cell_w, cell_h));
+    }
+
+    fn init_desktop_size_if_unset(&self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let mut slot = self.desktop_size.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some((cols, rows, cell_w, cell_h));
+        }
+    }
+
+    fn desktop_size(&self) -> Option<(u16, u16, u32, u32)> {
+        *self.desktop_size.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn request_restore_desktop(&self) {
+        if let Some(inbox) = self.inbox.upgrade() {
+            inbox.send_control(Msg::RestoreDesktop);
+        }
+    }
+
     fn broadcast_pty(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -214,25 +266,92 @@ impl Live {
 
     fn add_pty_subscriber(self: &Arc<Self>, tx: SyncSender<Vec<u8>>) -> PtyLease {
         let id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
-        self.pty_subscribers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((id, tx));
+        {
+            let mut subs = self
+                .pty_subscribers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            subs.push((id, tx));
+            self.remote_viewport_active.store(true, Ordering::Release);
+        }
         PtyLease {
             inner: Some((Arc::clone(self), id)),
         }
     }
 
     fn remove_pty_subscriber(&self, id: u64) {
-        self.pty_subscribers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(sub_id, _)| *sub_id != id);
+        let now_empty = {
+            let mut subs = self
+                .pty_subscribers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            subs.retain(|(sub_id, _)| *sub_id != id);
+            let empty = subs.is_empty() && self.pending_remote_leases.load(Ordering::Acquire) == 0;
+            if empty {
+                self.remote_viewport_active.store(false, Ordering::Release);
+            }
+            empty
+        };
+        if now_empty {
+            self.request_restore_desktop();
+        }
     }
 
     fn acquire_pending_remote_lease(self: &Arc<Self>) -> PendingRemoteGuard {
-        self.pending_remote_leases.fetch_add(1, Ordering::AcqRel);
+        {
+            let _subs = self
+                .pty_subscribers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.pending_remote_leases.fetch_add(1, Ordering::AcqRel);
+            self.remote_viewport_active.store(true, Ordering::Release);
+        }
         PendingRemoteGuard(Arc::clone(self))
+    }
+
+    fn release_pending_remote_lease(&self) {
+        let now_empty = {
+            let subs = self
+                .pty_subscribers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = self.pending_remote_leases.fetch_sub(1, Ordering::AcqRel);
+            let empty = prev == 1 && subs.is_empty();
+            if empty {
+                self.remote_viewport_active.store(false, Ordering::Release);
+            }
+            empty
+        };
+        if now_empty {
+            self.request_restore_desktop();
+        }
+    }
+
+    /// Re-activate remote viewport ownership for a still-live subscriber `id`.
+    /// Returns `true` only when ownership transitioned from desktop to remote.
+    fn reclaim_remote_viewport_for(&self, id: u64) -> bool {
+        let subs = self
+            .pty_subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !subs.iter().any(|(sub_id, _)| *sub_id == id) {
+            return false;
+        }
+        !self.remote_viewport_active.swap(true, Ordering::AcqRel)
+    }
+
+    /// Activate remote viewport ownership for an explicit remote resize only if
+    /// at least one remote lease is currently held.
+    fn activate_remote_viewport_if_subscribed(&self) -> bool {
+        let subs = self
+            .pty_subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if subs.is_empty() && self.pending_remote_leases.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.remote_viewport_active.store(true, Ordering::Release);
+        true
     }
 
     fn has_pty_subscribers(&self) -> bool {
@@ -242,6 +361,10 @@ impl Live {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
+    }
+
+    fn has_remote_viewport(&self) -> bool {
+        self.remote_viewport_active.load(Ordering::Acquire) && self.has_pty_subscribers()
     }
 }
 
@@ -302,6 +425,10 @@ impl Inbox {
                 .find(|queued| matches!(queued, Msg::Resize { .. }))
         {
             *existing = msg;
+        } else if let Msg::ResizeRemote { .. } = msg
+            && let Some(back @ Msg::ResizeRemote { .. }) = state.control.back_mut()
+        {
+            *back = msg;
         } else {
             state.control.push_back(msg);
         }
@@ -498,6 +625,14 @@ enum Msg {
         cell_w: u32,
         cell_h: u32,
     },
+    /// Resize initiated by a remote mobile client; does not overwrite the
+    /// remembered desktop viewport.
+    ResizeRemote {
+        cols: u16,
+        rows: u16,
+    },
+    /// Restore the remembered desktop viewport after the last remote lease drops.
+    RestoreDesktop,
     Colors(TermColors),
     /// Clear retained OSC 7501 records after an agent exits or switches inside
     /// a shell pane so stale child records cannot leak into the next program.
@@ -562,6 +697,9 @@ impl Term {
             clipboard: Mutex::new(None),
             pty_subscribers: Mutex::new(Vec::new()),
             pending_remote_leases: AtomicUsize::new(0),
+            remote_viewport_active: AtomicBool::new(false),
+            desktop_size: Mutex::new(None),
+            inbox: Arc::downgrade(&inbox),
             next_subscriber_id: AtomicU64::new(1),
             queued: AtomicBool::new(false),
             frame_rev: AtomicU64::new(0),
@@ -723,10 +861,62 @@ impl Term {
     }
 
     /// True while at least one remote client is actively attached to this
-    /// terminal's PTY stream. Desktop layout resizes yield to the remote
-    /// viewport until all remote leases are dropped.
+    /// terminal's PTY stream.
     pub fn has_remote_subscribers(&self) -> bool {
         self.live.has_pty_subscribers()
+    }
+
+    /// True while a remote client currently owns this terminal's viewport.
+    /// Desktop layout resizes yield until all remote leases drop or the user
+    /// interacts directly with the desktop pane.
+    pub fn has_remote_viewport(&self) -> bool {
+        self.live.has_remote_viewport()
+    }
+
+    /// Remember the latest desktop canvas dimensions without applying them yet
+    /// (used while a remote client owns the viewport so detach restores the
+    /// up-to-date desktop geometry).
+    pub fn set_desktop_size(&self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
+        self.live.set_desktop_size(cols, rows, cell_w, cell_h);
+    }
+
+    /// Resize from the desktop UI and record these dimensions as the
+    /// authoritative desktop viewport to restore after remote sessions end.
+    pub fn resize_desktop(&self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
+        self.live.set_desktop_size(cols, rows, cell_w, cell_h);
+        self.resize(cols, rows, cell_w, cell_h);
+    }
+
+    /// Resize from a remote client; activates remote viewport ownership
+    /// without overwriting the remembered desktop dimensions. Ignored when no
+    /// remote lease is currently held.
+    pub fn resize_remote(&self, cols: u16, rows: u16) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        if !self.live.activate_remote_viewport_if_subscribed() {
+            return;
+        }
+        self.inbox.send_control(Msg::ResizeRemote { cols, rows });
+    }
+
+    /// Reclaim viewport ownership for the desktop after direct user interaction
+    /// (click, key, scroll, IME) while a remote client may still be attached.
+    /// Returns `true` if the viewport was reclaimed and resized to desktop size.
+    pub fn reclaim_desktop_viewport(&self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) -> bool {
+        if cols == 0 || rows == 0 {
+            return false;
+        }
+        if !self
+            .live
+            .remote_viewport_active
+            .swap(false, Ordering::AcqRel)
+        {
+            return false;
+        }
+        self.live.set_desktop_size(cols, rows, cell_w, cell_h);
+        self.resize(cols, rows, cell_w, cell_h);
+        true
     }
 
     /// The per-pane token that authenticates `kumu-session:` reports from this
@@ -1176,7 +1366,12 @@ impl Running {
             .map(|row| row.len() as u16)
             .unwrap_or(80);
         let rows = snapshot.rows;
-        let (orig_cols, orig_rows) = orig_override.unwrap_or((self.vt.cols(), self.vt.rows()));
+        let (orig_cols, orig_rows) = orig_override.unwrap_or_else(|| {
+            self.live
+                .desktop_size()
+                .map(|(c, r, _, _)| (c, r))
+                .unwrap_or((self.vt.cols(), self.vt.rows()))
+        });
         // On primary screens, prepend recent scrollback so mobile users can
         // scroll back to the start of long agent output; alt-screen TUIs
         // stay on the exact viewport snapshot.
@@ -1419,30 +1614,26 @@ impl Running {
                     let _ = reply.send(Some(self.vt.content_text(history)));
                 }
                 NextWork::Control(Msg::PrepareRemoteAttachResize { cols, rows, reply }) => {
-                    let orig_cols = self.vt.cols();
-                    let orig_rows = self.vt.rows();
+                    let cur_cols = self.vt.cols();
+                    let cur_rows = self.vt.rows();
+                    let (cell_w, cell_h) = self.vt.cell_pixel_size();
+                    let (cell_w, cell_h) = (cell_w.max(1.0) as u32, cell_h.max(1.0) as u32);
+                    if !self.exited {
+                        self.live
+                            .init_desktop_size_if_unset(cur_cols, cur_rows, cell_w, cell_h);
+                    }
+                    let (orig_cols, orig_rows) = self
+                        .live
+                        .desktop_size()
+                        .map(|(c, r, _, _)| (c, r))
+                        .unwrap_or((cur_cols, cur_rows));
                     let cols = cols.max(1);
                     let rows = rows.max(1);
-                    if self.exited || (cols == orig_cols && rows == orig_rows) {
-                        let sub = self.build_pty_subscription(None);
+                    if self.exited || (cols == cur_cols && rows == cur_rows) {
+                        let sub = self.build_pty_subscription(Some((orig_cols, orig_rows)));
                         let _ = reply.send(AttachPrepare::Ready(sub));
                     } else {
-                        self.autoscroll = None;
-                        let (cell_w, cell_h) = self.vt.cell_pixel_size();
-                        let (cell_w, cell_h) = (cell_w.max(1.0) as u32, cell_h.max(1.0) as u32);
-                        let _ = self.pty.master.resize(PtySize {
-                            rows,
-                            cols,
-                            pixel_width: u16::try_from(cell_w)
-                                .unwrap_or(u16::MAX)
-                                .saturating_mul(cols),
-                            pixel_height: u16::try_from(cell_h)
-                                .unwrap_or(u16::MAX)
-                                .saturating_mul(rows),
-                        });
-                        self.vt.resize(cols, rows, cell_w, cell_h);
-                        self.flush_replies();
-                        self.publish(false);
+                        self.apply_resize(cols, rows, cell_w, cell_h);
                         let after_rev = self.live.frame_rev.load(Ordering::Acquire);
                         let _ = reply.send(AttachPrepare::Resized {
                             orig_cols,
@@ -1560,33 +1751,33 @@ impl Running {
                     cell_w,
                     cell_h,
                 }) => {
-                    if cols != self.vt.cols() || rows != self.vt.rows() {
-                        self.autoscroll = None;
+                    self.apply_resize(cols, rows, cell_w, cell_h);
+                }
+                NextWork::Control(Msg::ResizeRemote { cols, rows }) => {
+                    if !self.exited {
+                        let (cell_w, cell_h) = self.vt.cell_pixel_size();
+                        let (cell_w, cell_h) = (cell_w.max(1.0) as u32, cell_h.max(1.0) as u32);
+                        self.live.init_desktop_size_if_unset(
+                            self.vt.cols(),
+                            self.vt.rows(),
+                            cell_w,
+                            cell_h,
+                        );
+                        self.apply_resize(cols.max(1), rows.max(1), 0, 0);
                     }
-                    let (fallback_w, fallback_h) = self.vt.cell_pixel_size();
-                    let cell_w = if cell_w == 0 {
-                        fallback_w.max(1.0) as u32
-                    } else {
-                        cell_w
-                    };
-                    let cell_h = if cell_h == 0 {
-                        fallback_h.max(1.0) as u32
-                    } else {
-                        cell_h
-                    };
-                    let _ = self.pty.master.resize(PtySize {
-                        rows,
-                        cols,
-                        pixel_width: u16::try_from(cell_w)
-                            .unwrap_or(u16::MAX)
-                            .saturating_mul(cols),
-                        pixel_height: u16::try_from(cell_h)
-                            .unwrap_or(u16::MAX)
-                            .saturating_mul(rows),
-                    });
-                    self.vt.resize(cols, rows, cell_w, cell_h);
-                    self.flush_replies();
-                    self.publish(false);
+                }
+                NextWork::Control(Msg::RestoreDesktop) => {
+                    if !self.exited
+                        && !self.live.has_remote_viewport()
+                        && let Some((cols, rows, cell_w, cell_h)) = self.live.desktop_size()
+                    {
+                        let (cur_w, cur_h) = self.vt.cell_pixel_size();
+                        let cell_changed = (cell_w > 0 && cell_w != cur_w.max(1.0) as u32)
+                            || (cell_h > 0 && cell_h != cur_h.max(1.0) as u32);
+                        if cols != self.vt.cols() || rows != self.vt.rows() || cell_changed {
+                            self.apply_resize(cols, rows, cell_w, cell_h);
+                        }
+                    }
                 }
                 NextWork::Control(Msg::Colors(colors)) => {
                     self.vt.set_colors(colors);
@@ -1608,6 +1799,36 @@ impl Running {
                 NextWork::Shutdown => break,
             }
         }
+    }
+
+    fn apply_resize(&mut self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
+        if cols != self.vt.cols() || rows != self.vt.rows() {
+            self.autoscroll = None;
+        }
+        let (fallback_w, fallback_h) = self.vt.cell_pixel_size();
+        let cell_w = if cell_w == 0 {
+            fallback_w.max(1.0) as u32
+        } else {
+            cell_w
+        };
+        let cell_h = if cell_h == 0 {
+            fallback_h.max(1.0) as u32
+        } else {
+            cell_h
+        };
+        let _ = self.pty.master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: u16::try_from(cell_w)
+                .unwrap_or(u16::MAX)
+                .saturating_mul(cols),
+            pixel_height: u16::try_from(cell_h)
+                .unwrap_or(u16::MAX)
+                .saturating_mul(rows),
+        });
+        self.vt.resize(cols, rows, cell_w, cell_h);
+        self.flush_replies();
+        self.publish(false);
     }
 
     fn flush_replies(&mut self) {
@@ -2005,6 +2226,103 @@ mod tests {
 
         drop(sub.lease);
         assert!(!term.has_remote_subscribers());
+    }
+
+    #[test]
+    fn remote_reconnect_and_resize_preserve_desktop_size_until_last_lease_drops() {
+        let (term, _wake) = Term::launch(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "trap 'printf \"SIZE=%s\\n\" \"$(stty size)\"' WINCH; printf 'READY\\n'; while true; do sleep 1; done".into(),
+            ],
+            std::env::temp_dir(),
+            TermColors::default(),
+        );
+        assert!(wait_text(&term, "READY").contains("READY"));
+
+        // Desktop establishes initial viewport.
+        term.resize_desktop(120, 35, 8, 16);
+        assert!(wait_text(&term, "SIZE=35 120").contains("SIZE=35 120"));
+
+        // First remote client attaches and later sends a remote resize.
+        let sub1 = term.subscribe_pty(Some((44, 30)));
+        assert_eq!((sub1.orig_cols, sub1.orig_rows), (120, 35));
+        assert!(wait_text(&term, "SIZE=30 44").contains("SIZE=30 44"));
+
+        term.resize_remote(50, 28);
+        assert!(wait_text(&term, "SIZE=28 50").contains("SIZE=28 50"));
+
+        // Second remote client reconnects while the first lease is still held:
+        // original desktop dimensions must not be overwritten with 50x28.
+        let sub2 = term.subscribe_pty(Some((50, 28)));
+        assert_eq!((sub2.orig_cols, sub2.orig_rows), (120, 35));
+
+        // Desktop window resizes while mobile is attached; remembered for restore.
+        term.set_desktop_size(132, 38, 8, 16);
+
+        // Dropping the first lease keeps the second client's viewport intact.
+        drop(sub1.lease);
+        assert!(term.has_remote_subscribers());
+        assert!(term.has_remote_viewport());
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(term.snapshot().rows, 28);
+
+        // Dropping the last lease automatically restores the latest desktop size.
+        drop(sub2.lease);
+        assert!(!term.has_remote_subscribers());
+        assert!(!term.has_remote_viewport());
+        assert!(
+            wait_text(&term, "SIZE=38 132").contains("SIZE=38 132"),
+            "grid:\n{}",
+            term.snapshot().plain_text()
+        );
+    }
+
+    #[test]
+    fn desktop_interaction_reclaims_viewport_and_remote_input_reasserts_it() {
+        let (term, _wake) = Term::launch(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "trap 'printf \"SIZE=%s\\n\" \"$(stty size)\"' WINCH; printf 'READY\\n'; while true; do sleep 1; done".into(),
+            ],
+            std::env::temp_dir(),
+            TermColors::default(),
+        );
+        assert!(wait_text(&term, "READY").contains("READY"));
+
+        term.resize_desktop(110, 32, 8, 16);
+        assert!(wait_text(&term, "SIZE=32 110").contains("SIZE=32 110"));
+
+        let sub = term.subscribe_pty(Some((46, 26)));
+        assert!(term.has_remote_viewport());
+        assert!(wait_text(&term, "SIZE=26 46").contains("SIZE=26 46"));
+
+        // Direct desktop interaction reclaims viewport even while lease lives.
+        assert!(term.reclaim_desktop_viewport(110, 32, 8, 16));
+        assert!(!term.has_remote_viewport());
+        assert!(term.has_remote_subscribers());
+        assert!(wait_text(&term, "SIZE=32 110").contains("SIZE=32 110"));
+
+        // A second desktop interaction is a no-op once desktop owns viewport.
+        assert!(!term.reclaim_desktop_viewport(110, 32, 8, 16));
+
+        // Subsequent remote input re-asserts mobile dimensions cleanly.
+        sub.lease.reclaim_remote_viewport(46, 26);
+        assert!(term.has_remote_viewport());
+        let start = Instant::now();
+        while term.snapshot().rows != 26 && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(term.snapshot().rows, 26);
+
+        drop(sub.lease);
+        let start = Instant::now();
+        while term.snapshot().rows != 32 && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(term.snapshot().rows, 32);
     }
 
     #[test]

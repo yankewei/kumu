@@ -389,7 +389,7 @@ impl KumuApp {
                     } else {
                         (cols.max(1), rows.max(1))
                     };
-                    term.resize(cols, rows, 0, 0);
+                    term.resize_remote(cols, rows);
                     let summary = self.control_summary(pane, cx).ok_or_else(|| {
                         ControlError::new("paneGone", format!("pane {} is not running", pane.0))
                     })?;

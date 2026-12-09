@@ -37,8 +37,37 @@ const PEEK_HEAD_LIMIT: usize = 8 * 1024;
 const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Bounded queue for async I/O RPC jobs (artifact.* / git.*) per client.
 const ASYNC_RPC_QUEUE_CAPACITY: usize = 32;
-/// An idle phone connection is dropped rather than held forever.
+/// An idle unattached phone connection is dropped rather than held forever.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Interval before sending a WebSocket Ping to a quiet direct-LAN client with
+/// attached panes, probing for half-open sockets after phone lock/network drop.
+const LAN_PING_INTERVAL: Duration = Duration::from_secs(20);
+/// Direct-LAN connection with attached panes is dropped if no inbound frame
+/// (including Pong) arrives within this window.
+const LAN_DEAD_TIMEOUT: Duration = Duration::from_secs(45);
+/// Proxied (Relay) connection with attached panes is dropped if no inbound
+/// client message arrives within this window (the iOS client polls every 5–8s
+/// while in the foreground; WS Ping is answered locally by the relay bridge).
+/// Closing the socket ensures the mobile client detects the disconnect and
+/// re-attaches cleanly when returning to the foreground.
+const PROXIED_ATTACHED_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(Clone, Copy)]
+struct KeepalivePolicy {
+    idle_timeout: Duration,
+    lan_ping_interval: Duration,
+    lan_dead_timeout: Duration,
+    proxied_attached_idle_timeout: Duration,
+}
+
+impl KeepalivePolicy {
+    const DEFAULT: Self = Self {
+        idle_timeout: IDLE_TIMEOUT,
+        lan_ping_interval: LAN_PING_INTERVAL,
+        lan_dead_timeout: LAN_DEAD_TIMEOUT,
+        proxied_attached_idle_timeout: PROXIED_ATTACHED_IDLE_TIMEOUT,
+    };
+}
 /// Short socket poll slice so server-pushed PTY binary frames flush promptly
 /// while waiting for client messages.
 const POLL_SLICE: Duration = Duration::from_millis(10);
@@ -398,6 +427,29 @@ fn start_with_store(
     prevent_sleep: bool,
     store_root: PathBuf,
 ) -> std::io::Result<RemoteHandle> {
+    start_with_store_and_policy(
+        commands,
+        bind_all,
+        port,
+        lan_token,
+        public_token,
+        prevent_sleep,
+        store_root,
+        KeepalivePolicy::DEFAULT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_with_store_and_policy(
+    commands: UnboundedSender<Command>,
+    bind_all: bool,
+    port: u16,
+    lan_token: String,
+    public_token: String,
+    prevent_sleep: bool,
+    store_root: PathBuf,
+    policy: KeepalivePolicy,
+) -> std::io::Result<RemoteHandle> {
     if lan_token.is_empty() || public_token.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -452,6 +504,7 @@ fn start_with_store(
                             client_stop,
                             client_store,
                             client_registry,
+                            policy,
                         );
                     });
             }
@@ -480,9 +533,8 @@ impl Drop for ConnectionGuard {
 struct AttachedSession {
     stop: Arc<AtomicBool>,
     lease: kumu_core::term::PtyLease,
-    orig_cols: u16,
-    orig_rows: u16,
-    resized: bool,
+    cols: u16,
+    rows: u16,
 }
 
 struct AsyncRpcJob {
@@ -634,6 +686,7 @@ fn handle_tcp_connection(
     server_stop: Arc<AtomicBool>,
     store_root: Arc<PathBuf>,
     registry: Arc<Mutex<artifacts::ArtifactRegistry>>,
+    policy: KeepalivePolicy,
 ) {
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
@@ -651,6 +704,7 @@ fn handle_tcp_connection(
             server_stop,
             store_root,
             registry,
+            policy,
         ),
         IncomingRoute::Health => {
             let mut drain = [0u8; 1024];
@@ -693,13 +747,19 @@ fn serve_websocket(
     server_stop: Arc<AtomicBool>,
     store_root: Arc<PathBuf>,
     registry: Arc<Mutex<artifacts::ArtifactRegistry>>,
+    policy: KeepalivePolicy,
 ) {
     let session_generation = auth.generation();
+    let is_proxied = Arc::new(AtomicBool::new(false));
     let is_proxied_https = Arc::new(AtomicBool::new(false));
     let handshake_auth = auth.clone();
+    let handshake_proxied = Arc::clone(&is_proxied);
     let handshake_https = Arc::clone(&is_proxied_https);
     let callback = move |request: &Request, response: Response| {
         let proxied = is_proxied_request(request);
+        if proxied {
+            handshake_proxied.store(true, Ordering::Release);
+        }
         if is_https_request(request) {
             handshake_https.store(true, Ordering::Release);
         }
@@ -718,6 +778,7 @@ fn serve_websocket(
         Ok(socket) => socket,
         Err(_) => return,
     };
+    let proxied = is_proxied.load(Ordering::Acquire);
     let _ = socket.get_mut().set_read_timeout(Some(POLL_SLICE));
     let _ = socket.get_mut().set_write_timeout(Some(WRITE_TIMEOUT));
     let (out_tx, out_rx) = mpsc::sync_channel::<Message>(OUTGOING_QUEUE_CAPACITY);
@@ -726,7 +787,9 @@ fn serve_websocket(
         guard.register_owner(owner_id);
     }
     let mut attached: HashMap<u64, AttachedSession> = HashMap::new();
-    let mut last_activity = Instant::now();
+    let mut last_inbound_at = Instant::now();
+    let mut last_client_msg_at = Instant::now();
+    let mut last_ping_sent_at: Option<Instant> = None;
 
     // Dedicated per-client worker thread for disk/git I/O RPCs so slow
     // operations never stall the WebSocket pump or overflow PTY output frames.
@@ -772,25 +835,23 @@ fn serve_websocket(
             let _ = socket.close(None);
             break;
         }
-        let mut flushed_any = false;
         while let Ok(msg) = out_rx.try_recv() {
-            flushed_any = true;
             if socket.send(msg).is_err() {
                 drop(job_tx);
                 if let Ok(mut guard) = registry.lock() {
                     guard.close_owner(owner_id);
                 }
-                detach_all(&commands, &mut attached);
+                detach_all(&mut attached);
                 return;
             }
-        }
-        if flushed_any {
-            last_activity = Instant::now();
         }
 
         match socket.read() {
             Ok(Message::Text(text)) => {
-                last_activity = Instant::now();
+                let now = Instant::now();
+                last_inbound_at = now;
+                last_client_msg_at = now;
+                last_ping_sent_at = None;
                 if let Some(reply) = handle(
                     &commands,
                     text.as_str(),
@@ -804,19 +865,51 @@ fn serve_websocket(
                 }
             }
             Ok(Message::Binary(bytes)) => {
-                last_activity = Instant::now();
-                handle_binary(&commands, bytes.as_ref());
+                let now = Instant::now();
+                last_inbound_at = now;
+                last_client_msg_at = now;
+                last_ping_sent_at = None;
+                handle_binary(&commands, bytes.as_ref(), &attached);
             }
             Ok(Message::Ping(payload)) => {
-                last_activity = Instant::now();
-                let _ = socket.send(Message::Pong(payload));
+                last_inbound_at = Instant::now();
+                last_ping_sent_at = None;
+                if socket.send(Message::Pong(payload)).is_err() {
+                    break;
+                }
+            }
+            Ok(Message::Pong(_)) => {
+                last_inbound_at = Instant::now();
+                last_ping_sent_at = None;
             }
             Ok(Message::Close(_)) => break,
             Ok(_) => {}
             Err(tungstenite::Error::Io(ref err))
                 if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
             {
-                if attached.is_empty() && last_activity.elapsed() >= IDLE_TIMEOUT {
+                if !attached.is_empty() {
+                    if !proxied {
+                        if last_inbound_at.elapsed() >= policy.lan_dead_timeout {
+                            break;
+                        }
+                        if last_inbound_at.elapsed() >= policy.lan_ping_interval
+                            && last_ping_sent_at
+                                .is_none_or(|sent| sent.elapsed() >= policy.lan_ping_interval)
+                        {
+                            if socket.send(Message::Ping(Vec::new().into())).is_err() {
+                                break;
+                            }
+                            last_ping_sent_at = Some(Instant::now());
+                        }
+                    } else if last_client_msg_at.elapsed() >= policy.proxied_attached_idle_timeout {
+                        // Through Relay, local WS Ping is answered by the local
+                        // relay bridge rather than the phone. Close the session
+                        // after prolonged client silence so desktop recovers
+                        // and the phone auto-reattaches on foreground resume.
+                        let _ = socket.close(None);
+                        break;
+                    }
+                } else if last_inbound_at.elapsed() >= policy.idle_timeout {
                     break;
                 }
             }
@@ -827,7 +920,7 @@ fn serve_websocket(
     if let Ok(mut guard) = registry.lock() {
         guard.close_owner(owner_id);
     }
-    detach_all(&commands, &mut attached);
+    detach_all(&mut attached);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -886,38 +979,45 @@ fn format_response(id: u64, result: Result<Value, ControlError>) -> String {
     serialize(response)
 }
 
-fn detach_session(commands: &UnboundedSender<Command>, pane_id: u64, session: AttachedSession) {
+fn detach_session(session: AttachedSession) {
     session.stop.store(true, Ordering::Relaxed);
     drop(session.lease);
-    if session.resized && session.orig_cols > 0 && session.orig_rows > 0 {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if commands
-            .unbounded_send(Command::Resize {
-                target: PaneTarget::Id(pane_id),
-                cols: session.orig_cols,
-                rows: session.orig_rows,
-                clamp: false,
-                reply: reply_tx,
-            })
-            .is_ok()
-        {
-            let _ = reply_rx.recv_timeout(COMMAND_TIMEOUT);
-        }
+}
+
+fn detach_all(attached: &mut HashMap<u64, AttachedSession>) {
+    for (_, session) in attached.drain() {
+        detach_session(session);
     }
 }
 
-fn detach_all(commands: &UnboundedSender<Command>, attached: &mut HashMap<u64, AttachedSession>) {
-    for (pane_id, session) in attached.drain() {
-        detach_session(commands, pane_id, session);
+fn reclaim_remote_viewport_for_target(
+    attached: &HashMap<u64, AttachedSession>,
+    target: &PaneTarget,
+) {
+    if let PaneTarget::Id(pane_id) = target
+        && let Some(session) = attached.get(pane_id)
+    {
+        session
+            .lease
+            .reclaim_remote_viewport(session.cols, session.rows);
     }
 }
 
-fn handle_binary(commands: &UnboundedSender<Command>, bytes: &[u8]) {
+fn handle_binary(
+    commands: &UnboundedSender<Command>,
+    bytes: &[u8],
+    attached: &HashMap<u64, AttachedSession>,
+) {
     let Some((kind, pane_id, payload)) = decode_binary_frame(bytes) else {
         return;
     };
     if kind != FRAME_INPUT || payload.is_empty() {
         return;
+    }
+    if let Some(session) = attached.get(&pane_id) {
+        session
+            .lease
+            .reclaim_remote_viewport(session.cols, session.rows);
     }
     let (reply_tx, reply_rx) = mpsc::channel();
     if commands
@@ -1097,10 +1197,10 @@ fn dispatch(
     if method == "pane.detach" {
         if let Some(pane_id) = params.get("pane").and_then(Value::as_u64) {
             if let Some(session) = attached.remove(&pane_id) {
-                detach_session(commands, pane_id, session);
+                detach_session(session);
             }
         } else {
-            detach_all(commands, attached);
+            detach_all(attached);
         }
         return Ok(json!({ "detached": true }));
     }
@@ -1115,6 +1215,7 @@ fn dispatch(
             text,
             enter,
         } => {
+            reclaim_remote_viewport_for_target(attached, &pane);
             let (reply_tx, reply_rx) = mpsc::channel();
             commands
                 .unbounded_send(Command::Send {
@@ -1133,6 +1234,7 @@ fn dispatch(
                 .map_err(|error| ControlError::new("internal", error.to_string()))
         }
         kumu_protocol::Request::Key { pane, from, key } => {
+            reclaim_remote_viewport_for_target(attached, &pane);
             let (reply_tx, reply_rx) = mpsc::channel();
             commands
                 .unbounded_send(Command::Key {
@@ -1177,6 +1279,14 @@ fn handle_resize(
         .and_then(|v| u16::try_from(v).ok())
         .ok_or_else(|| ControlError::new("badRequest", "invalid 'rows' parameter"))?;
 
+    let is_attached = matches!(&target, PaneTarget::Id(pane_id) if attached.contains_key(pane_id));
+    if !is_attached {
+        return Err(ControlError::new(
+            "notAttached",
+            "pane is not attached on this connection",
+        ));
+    }
+
     let (reply_tx, reply_rx) = mpsc::channel();
     commands
         .unbounded_send(Command::Resize {
@@ -1192,7 +1302,8 @@ fn handle_resize(
         .map_err(|_| ControlError::new("timeout", "resize timed out"))??;
 
     if let Some(session) = attached.get_mut(&resized.pane.id) {
-        session.resized = true;
+        session.cols = resized.cols;
+        session.rows = resized.rows;
     }
 
     serde_json::to_value(resized).map_err(|error| ControlError::new("internal", error.to_string()))
@@ -1239,40 +1350,29 @@ fn handle_attach(
         pane,
         cols,
         rows,
-        orig_cols,
-        orig_rows,
         initial_ansi,
         rx,
         lease,
+        ..
     } = reply_rx
         .recv_timeout(COMMAND_TIMEOUT)
         .map_err(|_| ControlError::new("timeout", "attach timed out"))??;
 
     let pane_id = pane.id;
     let stop = Arc::new(AtomicBool::new(false));
-    // Re-attaching the same pane (e.g. manual resync) must keep the desktop's
-    // pre-mobile dimensions so detach still restores the original viewport.
-    let (preserved_cols, preserved_rows, was_resized) =
-        if let Some(old_session) = attached.remove(&pane_id) {
-            old_session.stop.store(true, Ordering::Relaxed);
-            (
-                old_session.orig_cols,
-                old_session.orig_rows,
-                old_session.resized,
-            )
-        } else {
-            (orig_cols, orig_rows, false)
-        };
-    attached.insert(
+    // Insert the new lease before dropping any replaced session on the same
+    // connection so the subscriber count never dips to zero mid-resync.
+    if let Some(old_session) = attached.insert(
         pane_id,
         AttachedSession {
             stop: Arc::clone(&stop),
             lease,
-            orig_cols: preserved_cols,
-            orig_rows: preserved_rows,
-            resized: was_resized || cols != preserved_cols || rows != preserved_rows,
+            cols,
+            rows,
         },
-    );
+    ) {
+        detach_session(old_session);
+    }
 
     // Queue the initial ANSI redraw snapshot right after the RPC reply so the
     // client's terminal emulator starts from an exact copy of the host screen.
@@ -1936,5 +2036,226 @@ mod tests {
             ),
             IncomingRoute::NotFound
         ));
+    }
+
+    #[test]
+    fn rejects_pane_resize_when_not_attached() {
+        let port = fake_host();
+        let url = format!("ws://127.0.0.1:{port}/?token=dev");
+        let (mut socket, _) = connect(&url).expect("connect");
+
+        // Resizing before attach is rejected.
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":1,"method":"pane.resize","params":{"pane":1,"cols":50,"rows":30}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("send resize");
+        let reply: Value = match socket.read().expect("reply") {
+            Message::Text(text) => serde_json::from_str(text.as_str()).expect("json"),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(reply["error"]["data"]["kind"], "notAttached");
+
+        // Attach then detach, then a late resize is rejected too.
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":2,"method":"pane.attach","params":{"pane":1,"cols":52,"rows":25}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("attach");
+        let _ = socket.read().expect("attach reply");
+        let _ = socket.read().expect("snapshot");
+        let _ = socket.read().expect("live");
+
+        // Named target must not bypass the per-pane attachment check.
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":25,"method":"pane.resize","params":{"pane":"other","cols":44,"rows":28}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("named resize");
+        let named: Value = match socket.read().expect("named reply") {
+            Message::Text(text) => serde_json::from_str(text.as_str()).expect("json"),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(named["error"]["data"]["kind"], "notAttached");
+
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":3,"method":"pane.detach","params":{"pane":1}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("detach");
+        let _ = socket.read().expect("detach reply");
+
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":4,"method":"pane.resize","params":{"pane":1,"cols":44,"rows":28}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("late resize");
+        let late: Value = match socket.read().expect("late reply") {
+            Message::Text(text) => serde_json::from_str(text.as_str()).expect("json"),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(late["error"]["data"]["kind"], "notAttached");
+    }
+
+    fn live_term_bridge(policy: KeepalivePolicy) -> (RemoteHandle, kumu_core::term::Term) {
+        let (term, _wake) = kumu_core::term::Term::launch(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "i=0; while [ $i -lt 250 ]; do printf 'tick\\n'; sleep 0.04; i=$((i+1)); done"
+                    .into(),
+            ],
+            std::env::temp_dir(),
+            kumu_core::term::TermColors::default(),
+        );
+        term.resize_desktop(120, 35, 8, 16);
+        let start = Instant::now();
+        while term.snapshot().rows != 35 && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let host_term = term.clone();
+        std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                while let Some(command) = rx.next().await {
+                    if let Command::Attach { size, reply, .. } = command {
+                        let sub = host_term.subscribe_pty(size);
+                        let _ = reply.send(Ok(AttachedPane {
+                            pane: summary(1),
+                            cols: sub.cols,
+                            rows: sub.rows,
+                            orig_cols: sub.orig_cols,
+                            orig_rows: sub.orig_rows,
+                            initial_ansi: sub.initial_ansi,
+                            rx: sub.rx,
+                            lease: sub.lease,
+                        }));
+                    }
+                }
+            });
+        });
+
+        let handle = start_with_store_and_policy(
+            tx,
+            false,
+            0,
+            "dev".into(),
+            "pub-dev".into(),
+            false,
+            std::env::temp_dir(),
+            policy,
+        )
+        .expect("start");
+        (handle, term)
+    }
+
+    #[test]
+    fn lan_dead_client_with_attached_pane_is_reaped_by_ping_timeout() {
+        let policy = KeepalivePolicy {
+            idle_timeout: Duration::from_secs(60),
+            lan_ping_interval: Duration::from_millis(100),
+            lan_dead_timeout: Duration::from_millis(350),
+            proxied_attached_idle_timeout: Duration::from_secs(60),
+        };
+        let (handle, term) = live_term_bridge(policy);
+        let url = format!("ws://127.0.0.1:{}/?token=dev", handle.port());
+        let (mut socket, _) = connect(&url).expect("connect");
+
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":1,"method":"pane.attach","params":{"pane":1,"cols":44,"rows":24}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("attach");
+        let reply = socket.read().expect("attach reply");
+        assert!(matches!(reply, Message::Text(_)));
+        assert!(term.has_remote_subscribers());
+        assert_eq!(term.snapshot().rows, 24);
+
+        // Stop reading/responding on the client socket (simulates half-open
+        // socket after phone lock). Outbound PTY ticks must not keep it alive.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (term.has_remote_subscribers() || term.snapshot().rows != 35)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !term.has_remote_subscribers(),
+            "dead LAN client should have been reaped"
+        );
+        assert_eq!(
+            term.snapshot().rows,
+            35,
+            "desktop rows should restore automatically after dead client is reaped"
+        );
+        drop(socket);
+        handle.stop();
+    }
+
+    #[test]
+    fn proxied_attached_client_closes_and_releases_lease_after_inbound_silence() {
+        use tungstenite::client::IntoClientRequest;
+        use tungstenite::http::header::AUTHORIZATION;
+
+        let policy = KeepalivePolicy {
+            idle_timeout: Duration::from_secs(60),
+            lan_ping_interval: Duration::from_secs(60),
+            lan_dead_timeout: Duration::from_secs(60),
+            proxied_attached_idle_timeout: Duration::from_millis(350),
+        };
+        let (handle, term) = live_term_bridge(policy);
+        let base_url = format!("ws://127.0.0.1:{}/", handle.port());
+        let mut req = base_url.into_client_request().unwrap();
+        req.headers_mut()
+            .insert(AUTHORIZATION, "Bearer pub-dev".parse().unwrap());
+        req.headers_mut()
+            .insert("cf-connecting-ip", "203.0.113.10".parse().unwrap());
+        let (mut socket, _) = connect(req).expect("connect proxied");
+
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":1,"method":"pane.attach","params":{"pane":1,"cols":44,"rows":24}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("attach");
+        let reply = socket.read().expect("attach reply");
+        assert!(matches!(reply, Message::Text(_)));
+        assert!(term.has_remote_subscribers());
+
+        // Client stays silent past proxied_attached_idle_timeout: server must
+        // close the session, release the lease, and restore desktop rows so
+        // the client detects the close and re-attaches when returning.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (term.has_remote_subscribers() || term.snapshot().rows != 35)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!term.has_remote_subscribers());
+        assert_eq!(term.snapshot().rows, 35);
+
+        let closed = loop {
+            match socket.read() {
+                Ok(Message::Binary(_)) => continue,
+                Ok(Message::Close(_)) | Err(_) => break true,
+                Ok(other) => panic!("unexpected frame after proxied silence timeout: {other:?}"),
+            }
+        };
+        assert!(closed);
+        handle.stop();
     }
 }

@@ -396,6 +396,18 @@ impl Workspace {
             .terminal_resize(pane, cols, rows, cell_w, cell_h)
     }
 
+    pub fn reclaim_terminal_viewport(
+        &mut self,
+        pane: u64,
+        cols: u16,
+        rows: u16,
+        cell_w: u32,
+        cell_h: u32,
+    ) -> bool {
+        self.lock()
+            .reclaim_terminal_viewport(pane, cols, rows, cell_w, cell_h)
+    }
+
     /// A pane's terminal, whether the project is showing or the process is
     /// parked behind another project.
     pub fn terminal_for_pane(&self, pane: u64) -> Option<Term> {

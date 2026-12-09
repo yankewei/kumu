@@ -1046,7 +1046,8 @@ impl WorkspaceCore {
     }
 
     /// Resize the visible terminal unless a remote client currently owns its
-    /// viewport. Returns `true` when the desktop resize was applied.
+    /// viewport. Always records the latest desktop dimensions so detach
+    /// restores the up-to-date desktop grid. Returns `true` when applied.
     pub fn terminal_resize(
         &mut self,
         pane: u64,
@@ -1058,11 +1059,29 @@ impl WorkspaceCore {
         let Some(live) = self.shown_term(pane) else {
             return false;
         };
-        if live.term.has_remote_subscribers() {
+        live.term.set_desktop_size(cols, rows, cell_w, cell_h);
+        if live.term.has_remote_viewport() {
             return false;
         }
-        live.term.resize(cols, rows, cell_w, cell_h);
+        live.term.resize_desktop(cols, rows, cell_w, cell_h);
         true
+    }
+
+    /// Reclaim viewport ownership for the desktop after direct user interaction
+    /// on a pane that may still have an attached remote client.
+    pub fn reclaim_terminal_viewport(
+        &mut self,
+        pane: u64,
+        cols: u16,
+        rows: u16,
+        cell_w: u32,
+        cell_h: u32,
+    ) -> bool {
+        let Some(live) = self.shown_term(pane) else {
+            return false;
+        };
+        live.term
+            .reclaim_desktop_viewport(cols, rows, cell_w, cell_h)
     }
 
     /// A pane's terminal, whether the project is showing or the process is

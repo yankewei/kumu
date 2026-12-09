@@ -55,6 +55,9 @@ const PAD_Y: f32 = 10.;
 /// sliding open or closed (~35Hz live adaptive reflow without flooding agent
 /// TUIs with 120Hz `SIGWINCH` bursts).
 const PANEL_RESIZE_PACE: Duration = Duration::from_millis(28);
+/// Minimum interval between desktop self-heal resize checks when the published
+/// snapshot dimensions disagree with the canvas bounds.
+const SELF_HEAL_RESIZE_PACE: Duration = Duration::from_millis(80);
 
 /// Grace window after an exited agent pane falls back to a fresh login shell,
 /// dropping trailing `Ctrl+C` taps meant for the exiting agent so they do not
@@ -154,6 +157,9 @@ pub struct TerminalView {
     /// The last size sent to the process on screen, so a repaint does not
     /// resize again. Cleared when the attached project changes.
     sent: Rc<Cell<(u16, u16, u32, u32)>>,
+    /// Latest desktop canvas dimensions `(cols, rows, cell_w, cell_h)` from the
+    /// most recent layout pass, used for interaction-triggered viewport reclaim.
+    layout_size: Rc<Cell<(u16, u16, u32, u32)>>,
     /// Timestamp of the last PTY resize, used to pace live reflows during
     /// left/right drawer slide animations.
     last_resize_at: Rc<Cell<Option<Instant>>>,
@@ -224,6 +230,7 @@ impl TerminalView {
             reported: Vec::new(),
             scrolled: 0.,
             sent: Rc::new(Cell::new((0, 0, 0, 0))),
+            layout_size: Rc::new(Cell::new((0, 0, 0, 0))),
             last_resize_at: Rc::new(Cell::new(None)),
             panel_animating: false,
             painted: Rc::new(RefCell::new(PaintCache {
@@ -321,6 +328,26 @@ impl TerminalView {
             .update(cx, |workspace, _| workspace.set_terminal_colors(colors));
         // Default cells change with the theme; drop shaped rows.
         self.painted.borrow_mut().rows.clear();
+    }
+
+    /// If a remote client currently holds viewport ownership, reclaim it for
+    /// the desktop immediately using the latest laid-out canvas dimensions.
+    pub(super) fn reclaim_viewport_if_needed(&self, cx: &mut Context<Self>) {
+        if self.project.is_none() {
+            return;
+        }
+        let next @ (cols, rows, cell_w, cell_h) = self.layout_size.get();
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let pane = self.pane.0;
+        let reclaimed = self.workspace.update(cx, |workspace, _| {
+            workspace.reclaim_terminal_viewport(pane, cols, rows, cell_w, cell_h)
+        });
+        if reclaimed {
+            self.sent.set(next);
+            self.last_resize_at.set(Some(Instant::now()));
+        }
     }
 
     /// Focus this pane's terminal.
@@ -499,6 +526,7 @@ impl Render for TerminalView {
         let pane_term = self.pane.0;
         let has_project = project.is_some();
         let sent = self.sent.clone();
+        let layout_size = self.layout_size.clone();
         let last_resize_at = self.last_resize_at.clone();
         let panel_animating = self.panel_animating;
         let painted = self.painted.clone();
@@ -518,6 +546,7 @@ impl Render for TerminalView {
             .as_ref()
             .map(|link| link.spans.clone())
             .unwrap_or_default();
+        let snapshot_cols = snapshot.cells.first().map_or(0, |row| row.len() as u16);
         let snapshot_rows = snapshot.rows;
         let link_hitboxes: Rc<Cell<Vec<Hitbox>>> = Rc::new(Cell::new(Vec::new()));
         let link_spans_layout = link_spans.clone();
@@ -548,6 +577,7 @@ impl Render for TerminalView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.reclaim_viewport_if_needed(cx);
                     this.focus(window, cx);
                     cx.emit(TerminalEvent::Activated);
                     // ⌘-click opens the link under the pointer,
@@ -573,6 +603,7 @@ impl Render for TerminalView {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.reclaim_viewport_if_needed(cx);
                     this.focus(window, cx);
                     cx.emit(TerminalEvent::Activated);
                     if !this.press_mouse(ev.button, ev.position, &ev.modifiers, cx) {
@@ -583,6 +614,7 @@ impl Render for TerminalView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.reclaim_viewport_if_needed(cx);
                     this.focus(window, cx);
                     cx.emit(TerminalEvent::Activated);
                     if ev.modifiers.shift {
@@ -595,10 +627,12 @@ impl Render for TerminalView {
                 }),
             )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                this.reclaim_viewport_if_needed(cx);
                 this.on_scroll(ev, cx);
                 cx.emit(TerminalEvent::Interacted);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.reclaim_viewport_if_needed(cx);
                 this.on_key(event, window, cx);
                 cx.emit(TerminalEvent::Interacted);
             }))
@@ -619,14 +653,28 @@ impl Render for TerminalView {
                             (f32::from(cell_h) * scale).round().max(1.) as u32,
                         );
                         let next = (cols, rows, cell_px.0, cell_px.1);
+                        layout_size.set(next);
                         let prev = sent.get();
-                        if prev != next {
+                        let layout_changed = prev != next;
+                        let snapshot_mismatched = has_project
+                            && !layout_changed
+                            && prev.0 != 0
+                            && snapshot_cols > 0
+                            && (snapshot_cols != cols || snapshot_rows != rows);
+                        if layout_changed || snapshot_mismatched {
                             let now = Instant::now();
-                            let ready = !panel_animating
-                                || prev.0 == 0
-                                || last_resize_at
-                                    .get()
-                                    .is_none_or(|at| now.duration_since(at) >= PANEL_RESIZE_PACE);
+                            let ready = if layout_changed {
+                                !panel_animating
+                                    || prev.0 == 0
+                                    || last_resize_at.get().is_none_or(|at| {
+                                        now.duration_since(at) >= PANEL_RESIZE_PACE
+                                    })
+                            } else {
+                                !panel_animating
+                                    && last_resize_at.get().is_none_or(|at| {
+                                        now.duration_since(at) >= SELF_HEAL_RESIZE_PACE
+                                    })
+                            };
                             if ready {
                                 if has_project {
                                     let applied = workspace.update(cx, |workspace, _| {
@@ -636,6 +684,8 @@ impl Render for TerminalView {
                                     });
                                     if applied {
                                         sent.set(next);
+                                        last_resize_at.set(Some(now));
+                                    } else if snapshot_mismatched {
                                         last_resize_at.set(Some(now));
                                     }
                                 } else {
