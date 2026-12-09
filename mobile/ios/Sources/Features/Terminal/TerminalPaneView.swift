@@ -21,7 +21,13 @@ struct TerminalPaneView: View {
     @State private var controller = TerminalController()
     @State private var keyboardState = TerminalKeyboardState()
     @State private var isAttaching = true
+    @State private var showAttachingSpinner = false
     @State private var isAttached = false
+    @State private var attachAttempt: UInt64 = 0
+    @State private var attachRpcCompleted = false
+    @State private var attachSnapshotCommitted = false
+    @State private var attachSpinnerTask: Task<Void, Never>?
+    @State private var snapshotRevealFallbackTask: Task<Void, Never>?
     @State private var errorMessage: String?
     @State private var sizeLabel = ""
     @State private var lastSentSize: (cols: Int, rows: Int)?
@@ -103,15 +109,25 @@ struct TerminalPaneView: View {
                         .gesture(pinchToZoomGesture)
 
                         if isAttaching {
-                            VStack(spacing: 8) {
-                                ProgressView()
-                                Text("正在同步终端…")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 14)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            // Opaque cover matching the terminal canvas hides
+                            // reset, initial scrollback ingestion, and first
+                            // Metal frame setup until the snapshot is committed.
+                            terminalBgColor
+                                .overlay {
+                                    if showAttachingSpinner {
+                                        VStack(spacing: 8) {
+                                            ProgressView()
+                                            Text("正在同步终端…")
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .padding(.horizontal, 18)
+                                        .padding(.vertical, 14)
+                                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                        .transition(.opacity)
+                                    }
+                                }
+                                .transition(.opacity)
                         }
 
                         if showFontSizeToast {
@@ -123,6 +139,8 @@ struct TerminalPaneView: View {
                                 .transition(.opacity.combined(with: .scale(scale: 0.92)))
                         }
                     }
+                    .animation(.easeOut(duration: 0.12), value: isAttaching)
+                    .animation(.easeOut(duration: 0.12), value: showAttachingSpinner)
 
                     if !livePane.exited {
                         VStack(spacing: 0) {
@@ -193,6 +211,7 @@ struct TerminalPaneView: View {
                 }
             }
         }
+        .navigationTitle(livePane.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -308,7 +327,7 @@ struct TerminalPaneView: View {
             }
             .foregroundStyle(isSelected ? .primary : .secondary)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
+            .frame(height: 28)
             .background(
                 isSelected ? KumuTheme.surface : Color.clear,
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -419,7 +438,7 @@ struct TerminalPaneView: View {
 
             Button {
                 Haptics.lightTap()
-                Task { await attach(paneId: activePaneId) }
+                Task { await attach(paneId: activePaneId, waitForLayoutSettle: false) }
             } label: {
                 Label("重新同步画面", systemImage: "arrow.clockwise")
             }
@@ -915,8 +934,21 @@ struct TerminalPaneView: View {
         isComposeFocused = true
     }
 
-    private func attach(paneId: UInt64) async {
+    private func attach(paneId: UInt64, waitForLayoutSettle: Bool = true) async {
+        attachAttempt &+= 1
+        let attempt = attachAttempt
         isAttaching = true
+        showAttachingSpinner = false
+        attachRpcCompleted = false
+        attachSnapshotCommitted = false
+        attachSpinnerTask?.cancel()
+        snapshotRevealFallbackTask?.cancel()
+        attachSpinnerTask = Task {
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, attachAttempt == attempt, isAttaching else { return }
+            showAttachingSpinner = true
+        }
+
         guard appState.isConnected else {
             // Stay on the "syncing" overlay; a successful (re)connect bumps
             // `reconnectGeneration`, which re-runs this task.
@@ -928,33 +960,58 @@ struct TerminalPaneView: View {
         controller.resetForReattach()
 
         let terminalController = controller
+        terminalController.onSnapshotCommitted = { committedAttempt in
+            markSnapshotCommitted(for: committedAttempt)
+        }
         appState.registerTerminalHandler(paneId: paneId) { [weak terminalController] frame in
             switch frame.kind {
-            case .snapshot, .output:
+            case .snapshot:
+                terminalController?.receive(frame.payload) {
+                    Task { @MainActor [weak terminalController] in
+                        // Give SwiftTerm one display frame after parsing the
+                        // snapshot so Metal/CoreGraphics presents populated
+                        // cells before the opaque cover fades away.
+                        try? await Task.sleep(for: .milliseconds(24))
+                        terminalController?.onSnapshotCommitted?(attempt)
+                    }
+                }
+            case .output:
                 terminalController?.receive(frame.payload)
             case .input:
                 break
             }
         }
-        // Attaching with the phone grid means the desktop resizes *before* it
-        // takes the snapshot: one round trip, no clear + resize + TUI redraw.
+        // Attaching with the settled phone grid means the desktop resizes once
+        // *before* taking the snapshot, avoiding a follow-up resize redraw.
         let grid: (cols: Int, rows: Int)?
-        if let current = controller.currentGridSize() {
-            grid = current
+        if waitForLayoutSettle {
+            grid = await waitForStableGridSize()
         } else {
-            grid = await waitForGridSize()
+            grid = controller.currentGridSize()
         }
+        guard !Task.isCancelled, activePaneId == paneId, attachAttempt == attempt else { return }
         do {
             let result = try await appState.client.paneAttach(
                 paneId: paneId,
                 cols: grid?.cols,
                 rows: grid?.rows
             )
-            guard !Task.isCancelled, activePaneId == paneId else { return }
+            guard !Task.isCancelled, activePaneId == paneId, attachAttempt == attempt else { return }
             sizeLabel = "\(result.cols)×\(result.rows)"
             lastSentSize = (Int(result.cols), Int(result.rows))
-            isAttaching = false
             isAttached = true
+            attachRpcCompleted = true
+            if attachSnapshotCommitted {
+                revealTerminal(for: attempt)
+            } else {
+                // Fallback so an empty/dropped snapshot can never keep the
+                // cover up indefinitely.
+                snapshotRevealFallbackTask = Task {
+                    try? await Task.sleep(for: .milliseconds(400))
+                    guard !Task.isCancelled else { return }
+                    revealTerminal(for: attempt)
+                }
+            }
             // Reconcile immediately if SwiftTerm's layout settled or changed
             // while `paneAttach` was in flight (earlier `sizeChanged` callbacks
             // are skipped while `isAttached == false`).
@@ -963,25 +1020,64 @@ struct TerminalPaneView: View {
                 scheduleResize(cols: currentGrid.cols, rows: currentGrid.rows, immediate: true)
             }
         } catch {
-            guard !Task.isCancelled, activePaneId == paneId else { return }
+            guard !Task.isCancelled, activePaneId == paneId, attachAttempt == attempt else { return }
             errorMessage = error.localizedDescription
-            isAttaching = false
+            revealTerminal(for: attempt)
         }
     }
 
-    /// Wait (briefly) for SwiftUI to lay the terminal out so the first attach
-    /// already carries the real column/row grid.
-    private func waitForGridSize() async -> (cols: Int, rows: Int)? {
-        if let grid = controller.currentGridSize() {
-            return grid
+    private func markSnapshotCommitted(for attempt: UInt64) {
+        guard attachAttempt == attempt else { return }
+        attachSnapshotCommitted = true
+        if attachRpcCompleted {
+            revealTerminal(for: attempt)
         }
-        for _ in 0..<8 {
-            try? await Task.sleep(for: .milliseconds(16))
-            if let grid = controller.currentGridSize() {
-                return grid
+    }
+
+    private func revealTerminal(for attempt: UInt64) {
+        guard attachAttempt == attempt else { return }
+        attachSpinnerTask?.cancel()
+        attachSpinnerTask = nil
+        snapshotRevealFallbackTask?.cancel()
+        snapshotRevealFallbackTask = nil
+        showAttachingSpinner = false
+        isAttaching = false
+    }
+
+    /// Wait for SwiftUI / NavigationStack push layout to settle so the first
+    /// `pane.attach` carries the final column/row grid instead of an initial
+    /// default or mid-transition navigation bar size.
+    private func waitForStableGridSize() async -> (cols: Int, rows: Int)? {
+        let pollInterval: Duration = .milliseconds(16)
+        var lastGrid = controller.currentGridSize()
+        if lastGrid == nil {
+            for _ in 0..<12 {
+                try? await Task.sleep(for: pollInterval)
+                guard !Task.isCancelled else { return nil }
+                if let grid = controller.currentGridSize() {
+                    lastGrid = grid
+                    break
+                }
             }
         }
-        return nil
+        guard var stableGrid = lastGrid else { return nil }
+
+        var stableTicks = 0
+        for _ in 0..<15 {
+            try? await Task.sleep(for: pollInterval)
+            guard !Task.isCancelled else { return nil }
+            guard let current = controller.currentGridSize() else { continue }
+            if current == stableGrid {
+                stableTicks += 1
+                if stableTicks >= 5 {
+                    return stableGrid
+                }
+            } else {
+                stableGrid = current
+                stableTicks = 0
+            }
+        }
+        return stableGrid
     }
 
     private func scheduleResize(cols: Int, rows: Int, immediate: Bool = false) {
@@ -1015,6 +1111,11 @@ struct TerminalPaneView: View {
     private func detach(paneId: UInt64) {
         resizeTask?.cancel()
         resizeTask = nil
+        attachSpinnerTask?.cancel()
+        attachSpinnerTask = nil
+        snapshotRevealFallbackTask?.cancel()
+        snapshotRevealFallbackTask = nil
+        controller.onSnapshotCommitted = nil
         isAttached = false
         appState.unregisterTerminalHandler(paneId: paneId)
         Task {

@@ -38,9 +38,15 @@ enum TerminalModes {
 /// the calling thread, so feeding on a dedicated serial queue keeps large PTY
 /// bursts (build logs, `cat`) off the main thread while preserving byte order.
 final class TerminalFeed: @unchecked Sendable {
+    private struct Chunk {
+        let data: Data
+        let onCommitted: (@Sendable () -> Void)?
+    }
+
     private let lock = NSLock()
     private weak var view: KumuTerminalView?
-    private var pending: [Data] = []
+    private var pending: [Chunk] = []
+    private var overflowCommits: [@Sendable () -> Void] = []
     private var generation: UInt64 = 0
     private let queue = DispatchQueue(
         label: "one.kumu.mobile.terminal-feed",
@@ -52,25 +58,38 @@ final class TerminalFeed: @unchecked Sendable {
         self.view = view
         let buffered = pending
         pending.removeAll(keepingCapacity: true)
+        let trailingCommits = overflowCommits
+        overflowCommits.removeAll(keepingCapacity: true)
         lock.unlock()
         for chunk in buffered {
             enqueue(chunk)
         }
+        if !trailingCommits.isEmpty {
+            enqueue(Chunk(data: Data()) {
+                for callback in trailingCommits {
+                    callback()
+                }
+            })
+        }
     }
 
-    func feed(_ data: Data) {
-        guard !data.isEmpty else { return }
+    func feed(_ data: Data, onCommitted: (@Sendable () -> Void)? = nil) {
+        guard !data.isEmpty || onCommitted != nil else { return }
+        let chunk = Chunk(data: data, onCommitted: onCommitted)
         lock.lock()
         if view == nil {
             // Cap the backlog: if the view never attaches, do not grow forever.
+            // Keep overflow commit callbacks separate so they never overwrite buffered output.
             if pending.count < 512 {
-                pending.append(data)
+                pending.append(chunk)
+            } else if let onCommitted {
+                overflowCommits.append(onCommitted)
             }
             lock.unlock()
             return
         }
         lock.unlock()
-        enqueue(data)
+        enqueue(chunk)
     }
 
     /// Drops buffered and in-flight bytes from a previous attachment so a
@@ -78,18 +97,22 @@ final class TerminalFeed: @unchecked Sendable {
     func reset() {
         lock.lock()
         pending.removeAll(keepingCapacity: true)
+        overflowCommits.removeAll(keepingCapacity: true)
         generation &+= 1
         lock.unlock()
     }
 
-    private func enqueue(_ data: Data) {
+    private func enqueue(_ chunk: Chunk) {
         lock.lock()
         let token = generation
         lock.unlock()
         queue.async { [weak self] in
             guard let self, self.isCurrent(token), let view = self.currentView else { return }
-            let bytes = [UInt8](data)
-            view.feedFromHost(bytes[...])
+            if !chunk.data.isEmpty {
+                let bytes = [UInt8](chunk.data)
+                view.feedFromHost(bytes[...])
+            }
+            chunk.onCommitted?()
         }
     }
 
@@ -200,6 +223,7 @@ struct TerminalKeyboardState: Equatable {
 final class TerminalController {
     fileprivate weak var view: KumuTerminalView?
     fileprivate var latestGridSize: (cols: Int, rows: Int)?
+    var onSnapshotCommitted: ((UInt64) -> Void)?
     private let feed = TerminalFeed()
 
     func attach(view: KumuTerminalView) {
@@ -208,8 +232,8 @@ final class TerminalController {
     }
 
     /// Called from the WebSocket receive loop; never blocks the main thread.
-    nonisolated func receive(_ data: Data) {
-        feed.feed(data)
+    nonisolated func receive(_ data: Data, onCommitted: (@Sendable () -> Void)? = nil) {
+        feed.feed(data, onCommitted: onCommitted)
     }
 
     nonisolated func clearScreen() {
@@ -225,7 +249,9 @@ final class TerminalController {
         if let latestGridSize {
             return latestGridSize
         }
-        guard let view, view.bounds.width > 0, view.bounds.height > 0 else {
+        // Only fall back to `terminalDimensions` after UIKit has laid out a
+        // non-zero frame; before that SwiftTerm still reports its default 80x25.
+        guard let view, view.hasLaidOutGrid, view.bounds.width > 0, view.bounds.height > 0 else {
             return nil
         }
         let dims = view.terminalDimensions
@@ -282,6 +308,26 @@ final class KumuTerminalView: TerminalView {
     var onFirstResponderChanged: ((Bool) -> Void)?
 
     private var allowNextProgrammaticFocus = false
+    /// Becomes `true` once UIKit completes a non-zero `layoutSubviews()` pass
+    /// and SwiftTerm has recomputed its grid from the real view bounds.
+    private(set) var hasLaidOutGrid = false
+    private var hasAttemptedMetalEnable = false
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil, !hasAttemptedMetalEnable else { return }
+        hasAttemptedMetalEnable = true
+        // SwiftTerm requires enabling the GPU renderer only after the view is
+        // attached to a window. Fall back silently to Core Graphics if unavailable.
+        try? setUseMetal(true)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.width > 0, bounds.height > 0 {
+            hasLaidOutGrid = true
+        }
+    }
 
     @discardableResult
     func focusProgrammatically() -> Bool {
@@ -475,13 +521,21 @@ struct SwiftTermView: UIViewRepresentable {
                 coordinator?.onTerminalFocusChanged(isFocused)
             }
         }
-        // The GPU renderer keeps scrolling and long output at display refresh
-        // speed instead of rebuilding Core Graphics text runs every frame.
-        // Fall back silently to the Core Graphics path when Metal is unavailable.
-        try? tv.setUseMetal(true)
         applyTheme(to: tv, scheme: colorScheme)
         controller.attach(view: tv)
         return tv
+    }
+
+    static func dismantleUIView(_ uiView: TerminalView, coordinator: Coordinator) {
+        closeWhenMetalIsIdle(uiView)
+    }
+
+    @MainActor
+    private static func closeWhenMetalIsIdle(_ view: TerminalView) {
+        guard !view.updateUiClosed() else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { @MainActor in
+            closeWhenMetalIsIdle(view)
+        }
     }
 
     func updateUIView(_ uiView: TerminalView, context: Context) {
@@ -592,6 +646,11 @@ struct SwiftTermView: UIViewRepresentable {
 
         func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
             guard newCols > 0, newRows > 0 else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    controller.latestGridSize = (cols: newCols, rows: newRows)
+                }
+            }
             DispatchQueue.main.async { [controller, onResize] in
                 controller.latestGridSize = (cols: newCols, rows: newRows)
                 onResize(newCols, newRows)

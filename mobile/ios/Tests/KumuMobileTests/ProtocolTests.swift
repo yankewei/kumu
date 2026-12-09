@@ -438,6 +438,54 @@ final class ProtocolTests: XCTestCase {
             "Earliest scrollback line must be visible at row 0: \(topRows)"
         )
     }
+
+    @MainActor
+    func testTerminalControllerWaitsForLayoutAndCommitsSnapshotCallback() async {
+        let controller = TerminalController()
+        let tv = KumuTerminalView(
+            frame: .zero,
+            font: UIFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+            options: TerminalOptions(scrollback: SwiftTermView.scrollbackLines)
+        )
+        controller.attach(view: tv)
+
+        // Setting a non-zero frame before `layoutSubviews()` must not leak SwiftTerm's
+        // default 80x25 dimensions into the first `pane.attach`.
+        tv.frame = CGRect(x: 0, y: 0, width: 393, height: 500)
+        XCTAssertNil(controller.currentGridSize())
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        let vc = UIViewController()
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        vc.view.addSubview(tv)
+        window.layoutIfNeeded()
+
+        let laidOut = controller.currentGridSize()
+        XCTAssertNotNil(laidOut)
+        XCTAssertNotEqual(laidOut?.cols, 80, "Expected mobile viewport cols after layout, not default 80")
+
+        // Snapshot commit callback must fire after bytes are parsed, and also for empty snapshots.
+        var committed = false
+        controller.receive(Data("\u{1B}[2J\u{1B}[HSNAP_READY".utf8)) {
+            Task { @MainActor in
+                committed = true
+            }
+        }
+        let didCommit = await waitUntil { committed }
+        XCTAssertTrue(didCommit)
+        let rows = tv.visibleRowsText(0..<3)
+        XCTAssertTrue(rows.contains(where: { $0.contains("SNAP_READY") }), "Expected snapshot text before reveal: \(rows)")
+
+        var emptyCommitted = false
+        controller.receive(Data()) {
+            Task { @MainActor in
+                emptyCommitted = true
+            }
+        }
+        let didEmptyCommit = await waitUntil { emptyCommitted }
+        XCTAssertTrue(didEmptyCommit, "Empty snapshot must still fire commit callback so the cover cannot stick")
+    }
 }
 
 /// Captures everything the terminal view forwards to its delegate — exactly the

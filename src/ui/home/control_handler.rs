@@ -316,7 +316,7 @@ impl KumuApp {
                 size,
                 reply,
             } => {
-                let answer = self.control_resolve(&target, None, cx).and_then(|pane| {
+                let resolved = self.control_resolve(&target, None, cx).and_then(|pane| {
                     let term = self.workspace.read(cx).terminal_for_pane(pane.0);
                     let (Some(term), Some(summary)) = (term, self.control_summary(pane, cx)) else {
                         return Err(ControlError::new(
@@ -324,9 +324,23 @@ impl KumuApp {
                             format!("pane {} is not running", pane.0),
                         ));
                     };
-                    let size = size.map(|(cols, rows)| (cols.clamp(20, 300), rows.clamp(5, 120)));
-                    let sub = term.subscribe_pty(size);
-                    Ok(crate::control::AttachedPane {
+                    Ok((term, summary))
+                });
+                let (term, summary) = match resolved {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
+                };
+                let size = size.map(|(cols, rows)| (cols.clamp(20, 300), rows.clamp(5, 120)));
+                // Attach may wait briefly for a resized TUI to settle its
+                // `SIGWINCH` redraw, so run it off the UI thread.
+                cx.spawn(async move |_, cx| {
+                    let sub = cx
+                        .background_spawn(async move { term.subscribe_pty(size) })
+                        .await;
+                    let _ = reply.send(Ok(crate::control::AttachedPane {
                         pane: summary,
                         cols: sub.cols,
                         rows: sub.rows,
@@ -335,9 +349,9 @@ impl KumuApp {
                         initial_ansi: sub.initial_ansi,
                         rx: sub.rx,
                         lease: sub.lease,
-                    })
-                });
-                let _ = reply.send(answer);
+                    }));
+                })
+                .detach();
             }
             Command::Input {
                 target,

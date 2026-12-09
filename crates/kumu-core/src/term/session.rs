@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -90,6 +90,45 @@ pub struct ScrollOutcome {
 /// local desktop terminal.
 const PTY_SUBSCRIBER_QUEUE: usize = 256;
 
+/// Wait briefly for an agent TUI to start redrawing after an attach-time
+/// `SIGWINCH`. Quiet shells that emit nothing on resize return after this
+/// shorter window instead of consuming the full redraw budget.
+const ATTACH_RESIZE_FIRST_OUTPUT_WAIT: Duration = Duration::from_millis(160);
+/// Quiet period after the latest redraw frame before capturing the initial
+/// remote snapshot.
+const ATTACH_RESIZE_QUIET_WAIT: Duration = Duration::from_millis(55);
+/// Hard upper bound for waiting on an attach-time resize redraw.
+const ATTACH_RESIZE_MAX_WAIT: Duration = Duration::from_millis(280);
+/// Polling step while watching `frame_rev` settle.
+const ATTACH_RESIZE_POLL: Duration = Duration::from_millis(10);
+/// End-to-end budget for `subscribe_pty` (kept strictly under the remote
+/// bridge's 5s `COMMAND_TIMEOUT` so two-phase attach never exceeds caller timeout).
+const ATTACH_TOTAL_TIMEOUT: Duration = Duration::from_millis(4_500);
+/// Upper bound for the first resize-prepare round trip inside `subscribe_pty`.
+const ATTACH_PREPARE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// RAII guard keeping [`Term::has_remote_subscribers`] active while an
+/// attach-time resize runs and waits for the TUI to finish redrawing before the
+/// live subscriber lease takes over.
+struct PendingRemoteGuard(Arc<Live>);
+
+impl Drop for PendingRemoteGuard {
+    fn drop(&mut self) {
+        self.0.pending_remote_leases.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum AttachPrepare {
+    /// No resize was needed (or the process already exited); subscription is ready immediately.
+    Ready(PtySubscription),
+    /// The PTY was resized to the remote viewport; wait for redraw to settle, then snapshot.
+    Resized {
+        orig_cols: u16,
+        orig_rows: u16,
+        after_rev: u64,
+    },
+}
+
 /// RAII guard that unregisters one remote PTY subscriber when dropped, so
 /// [`Term::has_remote_subscribers`] clears immediately on detach even if the
 /// PTY produces no further output.
@@ -131,6 +170,7 @@ struct Live {
     program_statuses: Mutex<VecDeque<TermProgramStatus>>,
     clipboard: Mutex<Option<String>>,
     pty_subscribers: Mutex<Vec<(u64, SyncSender<Vec<u8>>)>>,
+    pending_remote_leases: AtomicUsize,
     next_subscriber_id: AtomicU64,
     queued: AtomicBool,
     /// Monotonic counter bumped on every published snapshot, used by control
@@ -190,12 +230,18 @@ impl Live {
             .retain(|(sub_id, _)| *sub_id != id);
     }
 
+    fn acquire_pending_remote_lease(self: &Arc<Self>) -> PendingRemoteGuard {
+        self.pending_remote_leases.fetch_add(1, Ordering::AcqRel);
+        PendingRemoteGuard(Arc::clone(self))
+    }
+
     fn has_pty_subscribers(&self) -> bool {
-        !self
-            .pty_subscribers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+        self.pending_remote_leases.load(Ordering::Acquire) > 0
+            || !self
+                .pty_subscribers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
     }
 }
 
@@ -417,10 +463,15 @@ enum Msg {
         history: usize,
         reply: Sender<Option<String>>,
     },
+    PrepareRemoteAttachResize {
+        cols: u16,
+        rows: u16,
+        reply: Sender<AttachPrepare>,
+    },
     SubscribePty {
-        /// Resize the PTY before snapshotting, so the initial ANSI frame already
-        /// matches a remote viewport (and no follow-up resize/redraw is needed).
-        size: Option<(u16, u16)>,
+        /// Optional pre-resize desktop viewport preserved across a two-phase
+        /// attach resize so detach restores the desktop grid.
+        orig_override: Option<(u16, u16)>,
         reply: Sender<PtySubscription>,
     },
     /// Scroll the viewport (primary screen) or send arrows / mouse wheel.
@@ -510,6 +561,7 @@ impl Term {
             program_statuses: Mutex::new(VecDeque::new()),
             clipboard: Mutex::new(None),
             pty_subscribers: Mutex::new(Vec::new()),
+            pending_remote_leases: AtomicUsize::new(0),
             next_subscriber_id: AtomicU64::new(1),
             queued: AtomicBool::new(false),
             frame_rev: AtomicU64::new(0),
@@ -566,16 +618,87 @@ impl Term {
     /// Subscribe to raw PTY output bytes for remote terminal rendering.
     /// Executed atomically on the terminal thread (snapshot then register) so
     /// no PTY chunk is ever duplicated in both `initial_ansi` and `rx` or lost
-    /// between them. `size` resizes before the snapshot is taken.
+    /// between them.
+    ///
+    /// When `size` changes the viewport of a live pane, the PTY is resized
+    /// under an immediate remote lease and we wait briefly for the running TUI
+    /// to finish its `SIGWINCH` redraw before capturing `initial_ansi`. That
+    /// prevents the mobile client from flashing a stale reflowed frame and
+    /// immediately redrawing.
     pub fn subscribe_pty(&self, size: Option<(u16, u16)>) -> PtySubscription {
+        let deadline = Instant::now() + ATTACH_TOTAL_TIMEOUT;
+        let mut orig_override: Option<(u16, u16)> = None;
+        // Acquire the pending remote lease before enqueueing `Prepare` so
+        // desktop layout resizes yield immediately instead of racing into the
+        // control queue behind the attach resize.
+        let _pending_hold = size.map(|_| self.live.acquire_pending_remote_lease());
+
+        if let Some((cols, rows)) = size {
+            let (prep_tx, prep_rx) = mpsc::channel();
+            self.inbox.send_control(Msg::PrepareRemoteAttachResize {
+                cols,
+                rows,
+                reply: prep_tx,
+            });
+            let prep_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(ATTACH_PREPARE_TIMEOUT);
+            match prep_rx.recv_timeout(prep_timeout) {
+                Ok(AttachPrepare::Ready(sub)) => return sub,
+                Ok(AttachPrepare::Resized {
+                    orig_cols,
+                    orig_rows,
+                    after_rev,
+                }) => {
+                    orig_override = Some((orig_cols, orig_rows));
+                    self.wait_for_resize_redraw(after_rev, deadline);
+                }
+                Err(_) => return self.fallback_closed_subscription(None),
+            }
+        }
+
         let (reply_tx, reply_rx) = mpsc::channel();
         self.inbox.send_control(Msg::SubscribePty {
-            size,
+            orig_override,
             reply: reply_tx,
         });
-        if let Ok(sub) = reply_rx.recv_timeout(CONTENT_TIMEOUT) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Ok(sub) = reply_rx.recv_timeout(remaining) {
             return sub;
         }
+        self.fallback_closed_subscription(orig_override)
+    }
+
+    fn wait_for_resize_redraw(&self, after_rev: u64, deadline: Instant) {
+        let started = Instant::now();
+        let max_deadline = deadline.min(started + ATTACH_RESIZE_MAX_WAIT);
+        let mut last_rev = after_rev;
+        let mut changed_at: Option<Instant> = None;
+        loop {
+            let now = Instant::now();
+            if now >= max_deadline {
+                break;
+            }
+            let rev = self.frame_rev();
+            if rev != last_rev {
+                last_rev = rev;
+                changed_at = Some(now);
+            } else if let Some(at) = changed_at {
+                if now.saturating_duration_since(at) >= ATTACH_RESIZE_QUIET_WAIT {
+                    break;
+                }
+            } else if now.saturating_duration_since(started) >= ATTACH_RESIZE_FIRST_OUTPUT_WAIT {
+                break;
+            }
+            let sleep = ATTACH_RESIZE_POLL.min(max_deadline.saturating_duration_since(now));
+            if sleep.is_zero() {
+                break;
+            }
+            std::thread::sleep(sleep);
+        }
+    }
+
+    fn fallback_closed_subscription(&self, orig_override: Option<(u16, u16)>) -> PtySubscription {
         // Fallback when the terminal thread has already exited: return the
         // last published screen with a closed stream.
         let snapshot = self.snapshot();
@@ -585,13 +708,14 @@ impl Term {
             .map(|row| row.len() as u16)
             .unwrap_or(80);
         let rows = snapshot.rows;
+        let (orig_cols, orig_rows) = orig_override.unwrap_or((cols, rows));
         let initial_ansi = snapshot.to_ansi();
         let (_, rx) = mpsc::sync_channel(1);
         PtySubscription {
             cols,
             rows,
-            orig_cols: cols,
-            orig_rows: rows,
+            orig_cols,
+            orig_rows,
             initial_ansi,
             rx,
             lease: PtyLease::detached(),
@@ -1044,6 +1168,37 @@ struct Running {
 }
 
 impl Running {
+    fn build_pty_subscription(&mut self, orig_override: Option<(u16, u16)>) -> PtySubscription {
+        let snapshot = self.vt.snapshot(&self.command, &self.cwd, self.exited);
+        let cols = snapshot
+            .cells
+            .first()
+            .map(|row| row.len() as u16)
+            .unwrap_or(80);
+        let rows = snapshot.rows;
+        let (orig_cols, orig_rows) = orig_override.unwrap_or((self.vt.cols(), self.vt.rows()));
+        // On primary screens, prepend recent scrollback so mobile users can
+        // scroll back to the start of long agent output; alt-screen TUIs
+        // stay on the exact viewport snapshot.
+        const REMOTE_ATTACH_SCROLLBACK_ROWS: usize = 1_500;
+        const MAX_REMOTE_SNAPSHOT_BYTES: usize = 512 * 1024;
+        let initial_ansi = self
+            .vt
+            .remote_attach_ansi(REMOTE_ATTACH_SCROLLBACK_ROWS, MAX_REMOTE_SNAPSHOT_BYTES)
+            .unwrap_or_else(|| snapshot.to_ansi());
+        let (tx, rx) = mpsc::sync_channel(PTY_SUBSCRIBER_QUEUE);
+        let lease = self.live.add_pty_subscriber(tx);
+        PtySubscription {
+            cols,
+            rows,
+            orig_cols,
+            orig_rows,
+            initial_ansi,
+            rx,
+            lease,
+        }
+    }
+
     fn write_pty(&self, bytes: Vec<u8>) {
         if !bytes.is_empty() {
             // Never block `kumu-term` on a wedged child's stdin.
@@ -1263,61 +1418,45 @@ impl Running {
                 NextWork::Control(Msg::Content { history, reply }) => {
                     let _ = reply.send(Some(self.vt.content_text(history)));
                 }
-                NextWork::Control(Msg::SubscribePty { size, reply }) => {
+                NextWork::Control(Msg::PrepareRemoteAttachResize { cols, rows, reply }) => {
                     let orig_cols = self.vt.cols();
                     let orig_rows = self.vt.rows();
-                    if let Some((cols, rows)) = size {
-                        let cols = cols.max(1);
-                        let rows = rows.max(1);
-                        if cols != orig_cols || rows != orig_rows {
-                            self.autoscroll = None;
-                            let (cell_w, cell_h) = self.vt.cell_pixel_size();
-                            let (cell_w, cell_h) = (cell_w.max(1.0) as u32, cell_h.max(1.0) as u32);
-                            let _ = self.pty.master.resize(PtySize {
-                                rows,
-                                cols,
-                                pixel_width: u16::try_from(cell_w)
-                                    .unwrap_or(u16::MAX)
-                                    .saturating_mul(cols),
-                                pixel_height: u16::try_from(cell_h)
-                                    .unwrap_or(u16::MAX)
-                                    .saturating_mul(rows),
-                            });
-                            self.vt.resize(cols, rows, cell_w, cell_h);
-                            self.flush_replies();
-                            self.publish(false);
-                        }
+                    let cols = cols.max(1);
+                    let rows = rows.max(1);
+                    if self.exited || (cols == orig_cols && rows == orig_rows) {
+                        let sub = self.build_pty_subscription(None);
+                        let _ = reply.send(AttachPrepare::Ready(sub));
+                    } else {
+                        self.autoscroll = None;
+                        let (cell_w, cell_h) = self.vt.cell_pixel_size();
+                        let (cell_w, cell_h) = (cell_w.max(1.0) as u32, cell_h.max(1.0) as u32);
+                        let _ = self.pty.master.resize(PtySize {
+                            rows,
+                            cols,
+                            pixel_width: u16::try_from(cell_w)
+                                .unwrap_or(u16::MAX)
+                                .saturating_mul(cols),
+                            pixel_height: u16::try_from(cell_h)
+                                .unwrap_or(u16::MAX)
+                                .saturating_mul(rows),
+                        });
+                        self.vt.resize(cols, rows, cell_w, cell_h);
+                        self.flush_replies();
+                        self.publish(false);
+                        let after_rev = self.live.frame_rev.load(Ordering::Acquire);
+                        let _ = reply.send(AttachPrepare::Resized {
+                            orig_cols,
+                            orig_rows,
+                            after_rev,
+                        });
                     }
-                    let snapshot = self.vt.snapshot(&self.command, &self.cwd, self.exited);
-                    let cols = snapshot
-                        .cells
-                        .first()
-                        .map(|row| row.len() as u16)
-                        .unwrap_or(80);
-                    let rows = snapshot.rows;
-                    // On primary screens, prepend recent scrollback so mobile users can
-                    // scroll back to the start of long agent output; alt-screen TUIs
-                    // stay on the exact viewport snapshot.
-                    const REMOTE_ATTACH_SCROLLBACK_ROWS: usize = 1_500;
-                    const MAX_REMOTE_SNAPSHOT_BYTES: usize = 512 * 1024;
-                    let initial_ansi = self
-                        .vt
-                        .remote_attach_ansi(
-                            REMOTE_ATTACH_SCROLLBACK_ROWS,
-                            MAX_REMOTE_SNAPSHOT_BYTES,
-                        )
-                        .unwrap_or_else(|| snapshot.to_ansi());
-                    let (tx, rx) = mpsc::sync_channel(PTY_SUBSCRIBER_QUEUE);
-                    let lease = self.live.add_pty_subscriber(tx);
-                    let _ = reply.send(PtySubscription {
-                        cols,
-                        rows,
-                        orig_cols,
-                        orig_rows,
-                        initial_ansi,
-                        rx,
-                        lease,
-                    });
+                }
+                NextWork::Control(Msg::SubscribePty {
+                    orig_override,
+                    reply,
+                }) => {
+                    let sub = self.build_pty_subscription(orig_override);
+                    let _ = reply.send(sub);
                 }
                 NextWork::Control(Msg::Scroll {
                     lines,
@@ -1833,6 +1972,35 @@ mod tests {
         assert!(
             !ansi.contains("\r\n"),
             "snapshot should use CUP, not CRLF: {ansi:?}"
+        );
+
+        drop(sub.lease);
+        assert!(!term.has_remote_subscribers());
+    }
+
+    #[test]
+    fn subscribe_pty_waits_for_sigwinch_redraw_and_preserves_original_dimensions() {
+        let (term, _wake) = Term::launch(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "trap 'printf \"\\033[2J\\033[HRESIZED_OK\"' WINCH; printf 'BEFORE_RESIZE'; sleep 3 & wait; sleep 1".into(),
+            ],
+            std::env::temp_dir(),
+            TermColors::default(),
+        );
+        let text = wait_text(&term, "BEFORE_RESIZE");
+        assert!(text.contains("BEFORE_RESIZE"), "grid was:\n{text}");
+
+        let sub = term.subscribe_pty(Some((52, 24)));
+        assert_eq!((sub.orig_cols, sub.orig_rows), (80, 24));
+        assert_eq!((sub.cols, sub.rows), (52, 24));
+        assert!(term.has_remote_subscribers());
+
+        let ansi = String::from_utf8_lossy(&sub.initial_ansi);
+        assert!(
+            ansi.contains("RESIZED_OK"),
+            "initial snapshot should include post-SIGWINCH redraw, got: {ansi:?}"
         );
 
         drop(sub.lease);
