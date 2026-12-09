@@ -10,8 +10,8 @@ __pycache__/
 DerivedData/
 mobile/ios/build/
 *.xcuserstate
-*.xcodeproj/xcuserdata/
-*.xcworkspace/xcuserdata/
+**/*.xcodeproj/xcuserdata/
+**/*.xcworkspace/xcuserdata/
 .swiftpm/
 
 # Cloudflare Worker relay

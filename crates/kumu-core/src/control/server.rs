@@ -229,7 +229,6 @@ fn accept_loop(listener: UnixListener, commands: UnboundedSender<Command>, stop:
                     let _ = active.fetch_sub(1, Ordering::AcqRel);
                 }
             }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => std::thread::sleep(POLL),
             Err(_) => std::thread::sleep(POLL),
         }
     }

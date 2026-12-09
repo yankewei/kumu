@@ -122,11 +122,7 @@ enum AttachPrepare {
     /// No resize was needed (or the process already exited); subscription is ready immediately.
     Ready(PtySubscription),
     /// The PTY was resized to the remote viewport; wait for redraw to settle, then snapshot.
-    Resized {
-        orig_cols: u16,
-        orig_rows: u16,
-        after_rev: u64,
-    },
+    Resized { after_rev: u64 },
 }
 
 /// RAII guard that unregisters one remote PTY subscriber when dropped, so
@@ -173,9 +169,6 @@ impl Drop for PtyLease {
 pub struct PtySubscription {
     pub cols: u16,
     pub rows: u16,
-    /// Viewport before an optional attach-time resize.
-    pub orig_cols: u16,
-    pub orig_rows: u16,
     pub initial_ansi: Vec<u8>,
     pub rx: mpsc::Receiver<Vec<u8>>,
     pub lease: PtyLease,
@@ -596,9 +589,6 @@ enum Msg {
         reply: Sender<AttachPrepare>,
     },
     SubscribePty {
-        /// Optional pre-resize desktop viewport preserved across a two-phase
-        /// attach resize so detach restores the desktop grid.
-        orig_override: Option<(u16, u16)>,
         reply: Sender<PtySubscription>,
     },
     /// Scroll the viewport (primary screen) or send arrows / mouse wheel.
@@ -765,7 +755,6 @@ impl Term {
     /// immediately redrawing.
     pub fn subscribe_pty(&self, size: Option<(u16, u16)>) -> PtySubscription {
         let deadline = Instant::now() + ATTACH_TOTAL_TIMEOUT;
-        let mut orig_override: Option<(u16, u16)> = None;
         // Acquire the pending remote lease before enqueueing `Prepare` so
         // desktop layout resizes yield immediately instead of racing into the
         // control queue behind the attach resize.
@@ -783,28 +772,21 @@ impl Term {
                 .min(ATTACH_PREPARE_TIMEOUT);
             match prep_rx.recv_timeout(prep_timeout) {
                 Ok(AttachPrepare::Ready(sub)) => return sub,
-                Ok(AttachPrepare::Resized {
-                    orig_cols,
-                    orig_rows,
-                    after_rev,
-                }) => {
-                    orig_override = Some((orig_cols, orig_rows));
+                Ok(AttachPrepare::Resized { after_rev }) => {
                     self.wait_for_resize_redraw(after_rev, deadline);
                 }
-                Err(_) => return self.fallback_closed_subscription(None),
+                Err(_) => return self.fallback_closed_subscription(),
             }
         }
 
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.inbox.send_control(Msg::SubscribePty {
-            orig_override,
-            reply: reply_tx,
-        });
+        self.inbox
+            .send_control(Msg::SubscribePty { reply: reply_tx });
         let remaining = deadline.saturating_duration_since(Instant::now());
         if let Ok(sub) = reply_rx.recv_timeout(remaining) {
             return sub;
         }
-        self.fallback_closed_subscription(orig_override)
+        self.fallback_closed_subscription()
     }
 
     fn wait_for_resize_redraw(&self, after_rev: u64, deadline: Instant) {
@@ -836,7 +818,7 @@ impl Term {
         }
     }
 
-    fn fallback_closed_subscription(&self, orig_override: Option<(u16, u16)>) -> PtySubscription {
+    fn fallback_closed_subscription(&self) -> PtySubscription {
         // Fallback when the terminal thread has already exited: return the
         // last published screen with a closed stream.
         let snapshot = self.snapshot();
@@ -846,14 +828,11 @@ impl Term {
             .map(|row| row.len() as u16)
             .unwrap_or(80);
         let rows = snapshot.rows;
-        let (orig_cols, orig_rows) = orig_override.unwrap_or((cols, rows));
         let initial_ansi = snapshot.to_ansi();
         let (_, rx) = mpsc::sync_channel(1);
         PtySubscription {
             cols,
             rows,
-            orig_cols,
-            orig_rows,
             initial_ansi,
             rx,
             lease: PtyLease::detached(),
@@ -1358,7 +1337,7 @@ struct Running {
 }
 
 impl Running {
-    fn build_pty_subscription(&mut self, orig_override: Option<(u16, u16)>) -> PtySubscription {
+    fn build_pty_subscription(&mut self) -> PtySubscription {
         let snapshot = self.vt.snapshot(&self.command, &self.cwd, self.exited);
         let cols = snapshot
             .cells
@@ -1366,12 +1345,6 @@ impl Running {
             .map(|row| row.len() as u16)
             .unwrap_or(80);
         let rows = snapshot.rows;
-        let (orig_cols, orig_rows) = orig_override.unwrap_or_else(|| {
-            self.live
-                .desktop_size()
-                .map(|(c, r, _, _)| (c, r))
-                .unwrap_or((self.vt.cols(), self.vt.rows()))
-        });
         // On primary screens, prepend recent scrollback so mobile users can
         // scroll back to the start of long agent output; alt-screen TUIs
         // stay on the exact viewport snapshot.
@@ -1386,8 +1359,6 @@ impl Running {
         PtySubscription {
             cols,
             rows,
-            orig_cols,
-            orig_rows,
             initial_ansi,
             rx,
             lease,
@@ -1622,31 +1593,19 @@ impl Running {
                         self.live
                             .init_desktop_size_if_unset(cur_cols, cur_rows, cell_w, cell_h);
                     }
-                    let (orig_cols, orig_rows) = self
-                        .live
-                        .desktop_size()
-                        .map(|(c, r, _, _)| (c, r))
-                        .unwrap_or((cur_cols, cur_rows));
                     let cols = cols.max(1);
                     let rows = rows.max(1);
                     if self.exited || (cols == cur_cols && rows == cur_rows) {
-                        let sub = self.build_pty_subscription(Some((orig_cols, orig_rows)));
+                        let sub = self.build_pty_subscription();
                         let _ = reply.send(AttachPrepare::Ready(sub));
                     } else {
                         self.apply_resize(cols, rows, cell_w, cell_h);
                         let after_rev = self.live.frame_rev.load(Ordering::Acquire);
-                        let _ = reply.send(AttachPrepare::Resized {
-                            orig_cols,
-                            orig_rows,
-                            after_rev,
-                        });
+                        let _ = reply.send(AttachPrepare::Resized { after_rev });
                     }
                 }
-                NextWork::Control(Msg::SubscribePty {
-                    orig_override,
-                    reply,
-                }) => {
-                    let sub = self.build_pty_subscription(orig_override);
+                NextWork::Control(Msg::SubscribePty { reply }) => {
+                    let sub = self.build_pty_subscription();
                     let _ = reply.send(sub);
                 }
                 NextWork::Control(Msg::Scroll {
@@ -1940,28 +1899,7 @@ mod tests {
     }
 
     #[test]
-    fn pty_notifications_are_consumed_once_and_survive_screen_reads() {
-        let (term, _wake) = Term::launch(
-            "/bin/sh".into(),
-            vec![
-                "-c".into(),
-                r"printf '\033]9;Task ready\007'; echo notification-sent; sleep 1".into(),
-            ],
-            std::env::temp_dir(),
-            TermColors::default(),
-        );
-        assert!(wait_text(&term, "notification-sent").contains("notification-sent"));
-        assert_eq!(
-            term.take_notification().expect("PTY notification").body,
-            "Task ready"
-        );
-        term.snapshot();
-        term.resize(90, 30, 8, 16);
-        assert_eq!(term.take_notification(), None);
-    }
-
-    #[test]
-    fn notifications_from_one_read_are_consumed_in_order() {
+    fn pty_notifications_are_consumed_once_in_order_and_survive_screen_reads() {
         let (term, _wake) = Term::launch(
             "/bin/sh".into(),
             vec![
@@ -1973,6 +1911,8 @@ mod tests {
             TermColors::default(),
         );
         assert!(wait_text(&term, "notifications-sent").contains("notifications-sent"));
+        term.snapshot();
+        term.resize(90, 30, 8, 16);
         assert_eq!(term.take_notification().expect("first").body, "first");
         assert_eq!(term.take_notification().expect("second").body, "second");
         assert_eq!(term.take_notification(), None);
@@ -2005,18 +1945,6 @@ mod tests {
         drop(term.clone());
         let text = wait_text(&term, "still-alive");
         assert!(text.contains("still-alive"), "grid was:\n{text}");
-    }
-
-    #[test]
-    fn echo_shows_up_on_the_grid() {
-        let (term, _wake) = Term::launch(
-            "/bin/echo".into(),
-            vec!["hello-from-pty".into()],
-            std::env::temp_dir(),
-            TermColors::default(),
-        );
-        let text = wait_text(&term, "hello-from-pty");
-        assert!(text.contains("hello-from-pty"), "grid was:\n{text}");
     }
 
     /// The address a pane talks to comes from the app that spawned it, not
@@ -2214,7 +2142,6 @@ mod tests {
         assert!(text.contains("BEFORE_RESIZE"), "grid was:\n{text}");
 
         let sub = term.subscribe_pty(Some((52, 24)));
-        assert_eq!((sub.orig_cols, sub.orig_rows), (80, 24));
         assert_eq!((sub.cols, sub.rows), (52, 24));
         assert!(term.has_remote_subscribers());
 
@@ -2247,16 +2174,15 @@ mod tests {
 
         // First remote client attaches and later sends a remote resize.
         let sub1 = term.subscribe_pty(Some((44, 30)));
-        assert_eq!((sub1.orig_cols, sub1.orig_rows), (120, 35));
         assert!(wait_text(&term, "SIZE=30 44").contains("SIZE=30 44"));
 
         term.resize_remote(50, 28);
         assert!(wait_text(&term, "SIZE=28 50").contains("SIZE=28 50"));
 
         // Second remote client reconnects while the first lease is still held:
-        // original desktop dimensions must not be overwritten with 50x28.
+        // desktop dimensions must not be overwritten with 50x28.
         let sub2 = term.subscribe_pty(Some((50, 28)));
-        assert_eq!((sub2.orig_cols, sub2.orig_rows), (120, 35));
+        assert_eq!((sub2.cols, sub2.rows), (50, 28));
 
         // Desktop window resizes while mobile is attached; remembered for restore.
         term.set_desktop_size(132, 38, 8, 16);

@@ -284,18 +284,14 @@ pub(super) fn last_lines(text: &str, count: usize) -> String {
     lines[lines.len().saturating_sub(count)..].join("\n")
 }
 
+const _: () = assert!(crate::control::protocol::DEFAULT_WAIT_TIMEOUT_SECS < 120);
+
 #[cfg(test)]
 mod tests {
     use super::dispatch_cli;
-    use crate::control::protocol::DEFAULT_WAIT_TIMEOUT_SECS;
 
     #[test]
     fn retired_mcp_subcommand_exits_with_usage_code_instead_of_launching_gui() {
         assert_eq!(dispatch_cli("mcp", &["serve".into()]), Some(2));
-    }
-
-    #[test]
-    fn default_wait_timeout_stays_below_agent_bash_timeout() {
-        const { assert!(DEFAULT_WAIT_TIMEOUT_SECS < 120) };
     }
 }

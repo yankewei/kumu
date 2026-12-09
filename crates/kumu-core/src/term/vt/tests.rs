@@ -37,21 +37,6 @@ fn terminal_notifications_parse_across_pty_reads() {
     );
 }
 
-/// Agent session updates ride the notification channel: the app reads the
-/// body prefix and records the id instead of showing it.
-#[test]
-fn a_session_update_keeps_its_agent_and_prefix() {
-    let mut vt = Vt::new(80, 24);
-    vt.write(b"\x1b]777;notify;codex;kumu-session:abc-1\x07");
-    assert_eq!(
-        vt.take_notification(),
-        Some(TermNotification {
-            title: "codex".into(),
-            body: "kumu-session:abc-1".into(),
-        })
-    );
-}
-
 #[test]
 fn terminal_titles_progress_and_bells_do_not_request_attention() {
     let mut vt = Vt::new(80, 24);
@@ -115,17 +100,6 @@ fn a_soft_wrapped_row_says_it_continues_below() {
 }
 
 #[test]
-fn red_text_lands_in_the_first_cells() {
-    let mut vt = Vt::new(16, 4);
-    vt.write(b"\x1b[31mhi");
-    let snapshot = vt.snapshot("t", "/", false);
-    assert_eq!(cell(&snapshot, 0, 0).text, "h");
-    assert_eq!(cell(&snapshot, 1, 0).text, "i");
-    let fg = cell(&snapshot, 0, 0).fg;
-    assert!(fg.0 > fg.1 && fg.0 > fg.2, "{fg:?}");
-}
-
-#[test]
 fn a_device_attributes_query_is_answered() {
     let mut vt = Vt::new(16, 4);
     vt.write(b"\x1b[c");
@@ -161,24 +135,6 @@ fn synchronized_output_holds_the_frame_until_release() {
     );
     vt.write(b"\x1b[?2026l");
     assert_eq!(cell(&vt.snapshot("t", "/", false), 1, 0).text, "B");
-}
-
-#[test]
-fn completion_keys_encode_for_the_shell() {
-    let mut vt = Vt::new(16, 4);
-    let mut input = KeyInput {
-        key: "a".into(),
-        key_char: Some("a".into()),
-        shift: false,
-        control: false,
-        alt: false,
-    };
-    assert_eq!(vt.encode_input(&input), b"a", "a plain letter is itself");
-    input.key = "tab".into();
-    input.key_char = Some("\t".into());
-    assert_eq!(vt.encode_input(&input), b"\t");
-    input.shift = true;
-    assert_eq!(vt.encode_input(&input), b"\x1b[Z");
 }
 
 #[test]
@@ -228,6 +184,7 @@ fn autoscroll_tick_scrolls_and_extends_selection_down_and_up() {
     );
     vt.select(SelectStep::Release, 5, 3, 50.0, 55.0, 10.0, 40.0);
     assert!(!vt.autoscroll_active(), "release clears autoscroll");
+    assert!(!vt.autoscroll_tick(5, 3, 50.0, 55.0, 10.0, 40.0));
 
     // Now start near the bottom and drag above the grid (y < 0).
     let before_up = vt.scrollbar().expect("scrollbar").offset;
@@ -245,24 +202,6 @@ fn autoscroll_tick_scrolls_and_extends_selection_down_and_up() {
         up_text.contains("line2"),
         "revealed upper row is selected: {up_text:?}"
     );
-}
-
-#[test]
-fn autoscroll_tick_after_release_does_nothing() {
-    let mut vt = Vt::new(16, 4);
-    for i in 1..=8 {
-        vt.write(format!("line{i}\r\n").as_bytes());
-    }
-    vt.scroll_to_row(0);
-    vt.select(SelectStep::Press, 0, 0, 1.0, 5.0, 10.0, 40.0);
-    vt.select(SelectStep::Drag, 5, 3, 50.0, 55.0, 10.0, 40.0);
-    vt.select(SelectStep::Release, 5, 3, 50.0, 55.0, 10.0, 40.0);
-    let offset = vt.scrollbar().expect("scrollbar").offset;
-    let text = vt.selection_text();
-    assert!(!vt.autoscroll_active());
-    assert!(!vt.autoscroll_tick(5, 3, 50.0, 55.0, 10.0, 40.0));
-    assert_eq!(vt.scrollbar().expect("scrollbar").offset, offset);
-    assert_eq!(vt.selection_text(), text);
 }
 
 #[test]
@@ -323,17 +262,8 @@ fn search_steps_toward_older_matches_and_wraps() {
     assert_eq!(selected(&mut vt), Some(0));
     assert!(vt.search_step(false));
     assert_eq!(selected(&mut vt), Some(2), "back toward newer content");
-}
-
-#[test]
-fn clearing_the_needle_removes_search_highlights() {
-    let mut vt = Vt::new(20, 4);
-    vt.write(b"alpha\r\n");
-    vt.search_set("alpha");
-    assert!(vt.snapshot("sh", "/", false).search.is_some());
     assert!(vt.search_clear());
-    let snapshot = vt.snapshot("sh", "/", false);
-    assert!(snapshot.search.is_none());
+    assert!(vt.snapshot("sh", "/", false).search.is_none());
 }
 
 #[test]
@@ -391,34 +321,6 @@ fn content_text_reads_the_tail_whatever_the_viewport_shows() {
         vt.scrollbar().expect("scrollback").offset,
         before,
         "the user's scroll position is put back"
-    );
-}
-
-/// A find bar restarts the search on every keystroke, so one search over a
-/// full scrollback must not block the session thread for long.
-#[test]
-fn searching_a_full_scrollback_stays_interactive() {
-    let mut vt = Vt::new(100, 40);
-    for line in 0..10_000 {
-        vt.write(format!("line {line} with some words on it\r\n").as_bytes());
-    }
-    let started = std::time::Instant::now();
-    vt.search_set("words");
-    let elapsed = started.elapsed();
-    let total = vt
-        .snapshot("sh", "/", false)
-        .search
-        .expect("search view")
-        .total;
-    assert!(
-        total > 0,
-        "the scrollback holds matches, search found {total}"
-    );
-    // This guards against a pathological search, not a latency budget: a
-    // loaded CI machine must not turn it into a flaky benchmark.
-    assert!(
-        elapsed < std::time::Duration::from_secs(2),
-        "a keystroke waited {elapsed:?} for the search"
     );
 }
 

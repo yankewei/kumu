@@ -125,11 +125,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use serde_json::{Value, json};
-
-    use super::schema::{SCHEMA_VERSION, rekey_workspace_json};
+    use super::schema::SCHEMA_VERSION;
     use super::*;
 
     fn store() -> Store {
@@ -317,256 +313,6 @@ mod tests {
         assert_eq!(rows, 1);
     }
 
-    /// A database from the chat era keeps its project and drops that era's
-    /// tables; the old session rows go with the removed session list.
-    #[test]
-    fn an_older_database_drops_sessions_and_keeps_its_project() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE projects (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                path TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-            CREATE TABLE sessions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                agent TEXT NOT NULL,
-                title TEXT NOT NULL,
-                cwd TEXT NOT NULL,
-                resume_id TEXT,
-                model TEXT,
-                mode TEXT,
-                sandbox TEXT,
-                reasoning TEXT,
-                usage TEXT,
-                created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-            CREATE TABLE messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id INTEGER NOT NULL,
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                duration_ms INTEGER,
-                attachments TEXT,
-                created_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-            INSERT INTO projects (name, path) VALUES ('kumu', '/tmp');
-            INSERT INTO sessions (project_id, agent, title, cwd, model)
-                VALUES (1, 'shell', '终端 1', '/tmp', 'old-model');
-            INSERT INTO messages (session_id, role, content) VALUES (1, 'user', 'hi');",
-        )
-        .unwrap();
-        let mut store = Store { conn };
-        store.init().unwrap();
-
-        assert_eq!(store.projects().unwrap().len(), 1, "the project survives");
-        assert_eq!(store.projects().unwrap()[0].name, "kumu");
-        let sessions_table: i64 = store
-            .conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'sessions'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(sessions_table, 0, "sessions are no longer a table");
-        let chat_table: i64 = store
-            .conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'messages'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(chat_table, 0, "the chat table is gone");
-        let version: i64 = store
-            .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION, "the upgrade is recorded once");
-        let workspace_table: i64 = store
-            .conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'workspace_state'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(workspace_table, 1, "the workspace table is added");
-
-        // Opening it again must be a no-op rather than re-running the upgrade.
-        store.init().unwrap();
-    }
-
-    /// Two sessions under one project become one pane tree. A session in
-    /// another project stays on that project.
-    #[test]
-    fn opening_an_old_layout_gives_each_project_its_panes() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE projects (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                path TEXT NOT NULL
-            );
-            CREATE TABLE sessions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER NOT NULL,
-                agent TEXT NOT NULL,
-                title TEXT NOT NULL,
-                cwd TEXT NOT NULL
-            );
-            CREATE TABLE workspace_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                layout_json TEXT NOT NULL,
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-            INSERT INTO projects (name, path) VALUES ('kumu', '/kumu'), ('other', '/other');
-            INSERT INTO sessions (project_id, agent, title, cwd) VALUES
-                (1, 'shell', '终端 1', '/kumu'),
-                (1, 'shell', '终端 2', '/kumu'),
-                (2, 'shell', '终端 3', '/other');
-            PRAGMA user_version = 3;",
-        )
-        .unwrap();
-        let layout = r#"{
-            "version": 2,
-            "layout": {
-                "SessionLayouts": {
-                    "selected": 2,
-                    "sessions": [
-                        {"session": 1, "layout": {"Leaf": {"pane": 1}}, "focused": 1},
-                        {"session": 2, "layout": {"Leaf": {"pane": 2}}, "focused": 2},
-                        {"session": 3, "layout": {"Leaf": {"pane": 3}}, "focused": 3}
-                    ]
-                }
-            },
-            "focused": 2
-        }"#;
-        conn.execute(
-            "INSERT INTO workspace_state (id, layout_json) VALUES (1, ?1)",
-            [layout],
-        )
-        .unwrap();
-        let mut store = Store { conn };
-        store.init().unwrap();
-
-        let saved: serde_json::Value =
-            serde_json::from_str(&store.workspace_state().unwrap().unwrap()).unwrap();
-        assert_eq!(saved["version"], 3);
-        let projects = saved["layout"]["ProjectLayouts"]["projects"]
-            .as_array()
-            .unwrap();
-        assert_eq!(projects.len(), 2);
-        assert_eq!(saved["layout"]["ProjectLayouts"]["selected"], 1);
-        assert_eq!(saved["focused"], 2);
-        assert_eq!(projects[0]["focused"], 2);
-        let merged = &projects[0]["layout"]["Group"]["children"];
-        assert_eq!(merged[0]["Leaf"]["pane"], 1);
-        assert_eq!(merged[1]["Leaf"]["pane"], 2);
-        assert_eq!(projects[1]["layout"]["Leaf"]["pane"], 3);
-    }
-
-    #[test]
-    fn legacy_layout_migration_preserves_surviving_split_sizes() {
-        let layout = json!({
-            "version": 1,
-            "focused": 2,
-            "layout": {"Group": {
-                "horizontal": true,
-                "sizes": [0.7, 0.3],
-                "children": [
-                    {"Group": {
-                        "horizontal": false,
-                        "sizes": [0.4, 0.6],
-                        "children": [{"Leaf": {"pane": 1}}, {"Leaf": {"pane": 2}}]
-                    }},
-                    {"Leaf": {"pane": 3}}
-                ]
-            }},
-            "panes": [
-                {"pane": 1, "session": 10},
-                {"pane": 2, "session": 10},
-                {"pane": 3, "session": 20}
-            ]
-        });
-        let migrated =
-            rekey_workspace_json(&layout.to_string(), &HashMap::from([(10, 1), (20, 2)])).unwrap();
-        let migrated: Value = serde_json::from_str(&migrated).unwrap();
-        let projects = &migrated["layout"]["ProjectLayouts"]["projects"];
-        assert_eq!(projects[0]["layout"]["Group"]["sizes"], json!([0.4, 0.6]));
-        assert_eq!(projects[0]["focused"], 2);
-        assert_eq!(projects[1]["layout"]["Leaf"]["pane"], 3);
-    }
-
-    #[test]
-    fn a_failed_upgrade_rolls_back_layout_and_session_removal() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE projects (
-                 id INTEGER PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL
-             );
-             CREATE TABLE sessions (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL);
-             INSERT INTO sessions VALUES (1, 10);
-             CREATE TABLE workspace_state (
-                 id INTEGER PRIMARY KEY, layout_json TEXT NOT NULL, updated_at TEXT
-             );
-             PRAGMA user_version = 3;",
-        )
-        .unwrap();
-        let layout = json!({
-            "version": 2,
-            "layout": {"SessionLayouts": {
-                "selected": 1,
-                "sessions": [{"session": 1, "layout": {"Leaf": {"pane": 1}}, "focused": 1}]
-            }},
-            "focused": 1
-        })
-        .to_string();
-        conn.execute(
-            "INSERT INTO workspace_state VALUES (1, ?1, NULL)",
-            [&layout],
-        )
-        .unwrap();
-        // Fail after the layout write, at the table-removal step.
-        conn.execute_batch(
-            "CREATE TABLE session_guard (session_id INTEGER REFERENCES sessions(id));
-             INSERT INTO session_guard VALUES (1);
-             PRAGMA foreign_keys = ON;",
-        )
-        .unwrap();
-        let mut store = Store { conn };
-        assert!(store.init().is_err());
-        assert_eq!(store.workspace_state().unwrap(), Some(layout));
-        assert_eq!(
-            store
-                .conn
-                .query_row("SELECT count(*) FROM sessions", [], |row| row
-                    .get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            store
-                .conn
-                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            3
-        );
-        store.conn.execute("DROP TABLE session_guard", []).unwrap();
-        store.init().unwrap();
-        assert_eq!(
-            store
-                .conn
-                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
-                .unwrap(),
-            SCHEMA_VERSION
-        );
-    }
-
     #[test]
     fn agent_sessions_preserve_manual_titles_order_pinned_first_and_cascade_on_project_delete() {
         let store = store();
@@ -606,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn dismissing_hides_a_session_until_it_runs_again() {
+    fn dismissing_hides_a_session_across_scans_until_it_runs_again() {
         let store = store();
         let proj = store.insert_project("kumu", "/repo/kumu").unwrap();
         store
@@ -620,6 +366,17 @@ mod tests {
         assert!(store.project_agent_sessions(proj).unwrap().is_empty());
         assert!(store.recent_agent_sessions(10).unwrap().is_empty());
 
+        // A live pane can still read the dismissed record, and rescanning keeps it hidden.
+        let hidden = store
+            .agent_session_including_dismissed(proj, "claude", "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hidden.title, "会话");
+        store
+            .import_agent_session(proj, "claude", "s1", "/repo/kumu", "扫描会话", "")
+            .unwrap();
+        assert!(store.project_agent_sessions(proj).unwrap().is_empty());
+
         // Running the conversation again brings it back, unpinned.
         store
             .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "")
@@ -627,36 +384,6 @@ mod tests {
         let rows = store.project_agent_sessions(proj).unwrap();
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].pinned);
-    }
-
-    #[test]
-    fn a_live_pane_can_read_a_dismissed_session_by_id() {
-        let store = store();
-        let proj = store.insert_project("kumu", "/repo/kumu").unwrap();
-        assert!(
-            store
-                .agent_session_including_dismissed(proj, "claude", "s1")
-                .unwrap()
-                .is_none()
-        );
-
-        store
-            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "会话")
-            .unwrap();
-        let row = store
-            .agent_session_including_dismissed(proj, "claude", "s1")
-            .unwrap()
-            .unwrap();
-        assert_eq!(row.title, "会话");
-        assert!(!row.title_manual);
-
-        store.dismiss_agent_session(proj, "claude", "s1").unwrap();
-        assert!(store.project_agent_sessions(proj).unwrap().is_empty());
-        let row = store
-            .agent_session_including_dismissed(proj, "claude", "s1")
-            .unwrap()
-            .unwrap();
-        assert_eq!(row.title, "会话");
     }
 
     #[test]
@@ -708,19 +435,5 @@ mod tests {
             .unwrap();
         assert_eq!(imported.title, "扫描找到的会话");
         assert_eq!(imported.last_active_at, "2026-11-28 09:00:00");
-    }
-
-    #[test]
-    fn a_dismissed_session_stays_hidden_when_a_scan_runs_again() {
-        let store = store();
-        let proj = store.insert_project("kumu", "/repo/kumu").unwrap();
-        store
-            .import_agent_session(proj, "claude", "s1", "/repo/kumu", "扫描会话", "")
-            .unwrap();
-        store.dismiss_agent_session(proj, "claude", "s1").unwrap();
-        store
-            .import_agent_session(proj, "claude", "s1", "/repo/kumu", "扫描会话", "")
-            .unwrap();
-        assert!(store.project_agent_sessions(proj).unwrap().is_empty());
     }
 }

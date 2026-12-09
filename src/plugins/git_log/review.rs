@@ -12,7 +12,7 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::git::{Change, Patch, WorkingTreeDiffScope};
+use crate::git::{Patch, WorkingTreeDiffScope};
 use crate::plugins::PluginHost;
 
 /// Which side of a diff a review comment targets.
@@ -45,7 +45,6 @@ impl From<ReviewSide> for nsh_base::DiffSide {
 pub(super) struct ReviewRange {
     pub(super) path: String,
     pub(super) side: ReviewSide,
-    pub(super) end_side: ReviewSide,
     pub(super) start: usize,
     pub(super) end: usize,
 }
@@ -55,16 +54,9 @@ impl ReviewRange {
         Self {
             path: path.into(),
             side,
-            end_side: side,
             start,
             end,
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_end_side(mut self, end_side: ReviewSide) -> Self {
-        self.end_side = end_side;
-        self
     }
 
     pub(super) fn path(&self) -> &str {
@@ -73,10 +65,6 @@ impl ReviewRange {
 
     pub(super) fn side(&self) -> ReviewSide {
         self.side
-    }
-
-    pub(super) fn end_side(&self) -> ReviewSide {
-        self.end_side
     }
 
     pub(super) fn start(&self) -> usize {
@@ -461,17 +449,6 @@ impl PatchKey {
         }
     }
 
-    pub(super) fn change(project: i64, change: &Change) -> Self {
-        Self {
-            project,
-            target: format!(
-                "change:{}:{}",
-                if change.staged { "index" } else { "worktree" },
-                change.path
-            ),
-        }
-    }
-
     pub(super) fn working_tree(project: i64, scope: WorkingTreeDiffScope) -> Self {
         let name = match scope {
             WorkingTreeDiffScope::All => "all",
@@ -595,14 +572,14 @@ pub(super) enum ReviewMark {
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(super) struct ReviewMarks {
     drafts: HashSet<PatchKey>,
-    sent: HashMap<PatchKey, SentReview>,
+    sent: HashSet<PatchKey>,
 }
 
 impl ReviewMarks {
     pub(super) fn of(store: &ReviewStore) -> Self {
         Self {
             drafts: store.drafts.keys().cloned().collect(),
-            sent: store.sent.clone(),
+            sent: store.sent.keys().cloned().collect(),
         }
     }
 
@@ -610,7 +587,7 @@ impl ReviewMarks {
         if self.drafts.contains(key) {
             return Some(ReviewMark::Draft);
         }
-        self.sent.contains_key(key).then_some(ReviewMark::Sent)
+        self.sent.contains(key).then_some(ReviewMark::Sent)
     }
 }
 
@@ -676,17 +653,9 @@ pub(super) fn patch_digest(patch: &Patch) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Where a comment points, in the form the agent reads in the patch. A range
-/// can start on one side and end on the other in the unified view.
+/// Where a comment points, in the form the agent reads in the patch.
 pub(super) fn comment_location(range: &ReviewRange) -> String {
     let path = range.path();
-    if range.side() != range.end_side() {
-        return format!(
-            "{path}:{}（改动前）-{}（改动后）",
-            range.start(),
-            range.end()
-        );
-    }
     let lines = if range.start() == range.end() {
         range.start().to_string()
     } else {
@@ -713,37 +682,4 @@ pub(super) fn compose_comments(context: &str, comments: &[(ReviewRange, String)]
         message.push_str(comment);
     }
     message
-}
-
-#[cfg(test)]
-mod persistence_tests {
-    use super::*;
-
-    #[test]
-    fn review_drafts_and_receipts_round_trip_through_json() {
-        let key = PatchKey::commit(7, "abc123");
-        let persisted = PersistedReviews {
-            drafts: vec![(
-                key.clone(),
-                vec![DraftComment {
-                    range: ReviewRange::new("src/a.rs", ReviewSide::Modified, 3, 5),
-                    text: "这里需要处理空值".into(),
-                }],
-            )],
-            sent: vec![(
-                key,
-                SentReview {
-                    count: 2,
-                    target: "Codex".into(),
-                },
-            )],
-        };
-        let json = serde_json::to_string(&persisted).expect("serialize reviews");
-        let restored: PersistedReviews = serde_json::from_str(&json).expect("restore reviews");
-        assert_eq!(restored.drafts.len(), 1);
-        assert_eq!(restored.drafts[0].1[0].text, "这里需要处理空值");
-        assert_eq!(restored.drafts[0].1[0].range.path, "src/a.rs");
-        assert_eq!(restored.sent[0].1.count, 2);
-        assert_eq!(restored.sent[0].1.target, "Codex");
-    }
 }

@@ -18,13 +18,13 @@
 //!   - `ui/`      GPUI window shell, macOS titlebar, GPU Ghostty VT `TerminalView`, and unified `NshHomeShell`;
 //!   - `theme.rs` standalone `themes/*.json` loader driving both NSH and Ghostty `TermColors`;
 //!   - `app/`     framework-agnostic `WorkspaceCore` + `layout` tree and thin GPUI adapter;
-//!   - `plugins/` Pure Rust NSH right-hand plugin panels (Git Log & Diff Review sheet);
-//!   - `git.rs`   worktree creation and commit history;
-//!   - `db/`    local SQLite persistence (projects and the workspace layout);
-//!   - `term/`    PTY + VT for shells and the agent TUIs they launch;
-//!   - `agent/`   registry and executable lookup;
+//!   - `plugins/` Pure Rust NSH right-hand plugin panels (Git Log, Artifacts & Sessions);
+//!   - `remote/`  WebSocket remote bridge & Kumu Relay uplink for the iOS client;
 //!   - `logging.rs` stderr redirection to `~/Library/Logs/Kumu` for `.app` runs;
 //!   - `window_state.rs` the main window's saved geometry.
+//!
+//! Framework-agnostic runtime modules (`agent`, `artifacts`, `control`, `db`,
+//! `git`, `term`) live in `crates/kumu-core` and are re-exported below.
 
 mod app;
 mod app_instance;

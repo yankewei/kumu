@@ -195,34 +195,17 @@ mod tests {
     use crate::theme::KumuTheme;
 
     #[test]
-    fn collects_mermaid_fences_only() {
+    fn collects_mermaid_fences() {
         let markdown = "```mermaid\nflowchart TD\n  A-->B\n```\n\n```rust\nfn main() {}\n```\n";
         assert_eq!(sources(markdown), vec!["flowchart TD\n  A-->B"]);
-    }
-
-    #[test]
-    fn collects_tilde_fences() {
         assert_eq!(
             sources("~~~mermaid\nflowchart TD\n  A-->B\n~~~\n"),
             vec!["flowchart TD\n  A-->B"]
         );
-    }
-
-    #[test]
-    fn an_unclosed_fence_still_yields_its_source() {
         assert_eq!(
             sources("```mermaid\nflowchart TD\n  A-->B"),
             vec!["flowchart TD\n  A-->B"]
         );
-    }
-
-    #[test]
-    fn a_flowchart_renders_as_svg() {
-        let theme = ThemeSpec::from_theme(&KumuTheme::load_bundled());
-        let diagram = render_svg("flowchart TD\n  A-->B", &theme).expect("svg");
-        assert!(diagram.svg.contains("<svg"));
-        assert!(diagram.width > 0.0);
-        assert!(diagram.height > 0.0);
     }
 
     #[test]

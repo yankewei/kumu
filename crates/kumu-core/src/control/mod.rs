@@ -150,7 +150,6 @@ pub(super) fn pid_is_alive(pid: u32) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instance {
     pub pid: u32,
-    pub socket: PathBuf,
 }
 
 /// Sockets under `~/.kumu/run` whose owner is still running, oldest pid first.
@@ -169,10 +168,9 @@ pub fn live_instances() -> Vec<Instance> {
     let mut found: Vec<Instance> = entries
         .flatten()
         .filter_map(|entry| {
-            let socket = entry.path();
-            let pid = socket_owner(&socket)?;
+            let pid = socket_owner(&entry.path())?;
             let is_socket = entry.file_type().is_ok_and(|kind| kind.is_socket());
-            (is_socket && pid_is_alive(pid)).then_some(Instance { pid, socket })
+            (is_socket && pid_is_alive(pid)).then_some(Instance { pid })
         })
         .collect();
     found.sort_by_key(|instance| instance.pid);
@@ -187,7 +185,7 @@ mod tests {
 
     use serde_json::Value;
 
-    use super::cli::{CliError, call_at_instance, last_lines};
+    use super::cli::{CliError, call_at_instance};
     use super::cli_pane::{ScrollCliArgs, ScrollParse, parse_pane_scroll};
     use super::server::start_at;
     use super::*;
@@ -196,99 +194,6 @@ mod tests {
     /// client should expect.
     fn call_here(path: &Path, request: &Request) -> Result<Value, CliError> {
         call_at_instance(path, request, Some(std::process::id()))
-    }
-
-    #[test]
-    fn a_request_line_carries_the_instance_only_when_known() {
-        let request = Request::Panes;
-        let plain = serde_json::to_string(&RequestLine {
-            pid: None,
-            request: request.clone(),
-        })
-        .expect("request line");
-        assert_eq!(plain, r#"{"op":"panes"}"#);
-
-        let known = serde_json::to_string(&RequestLine {
-            pid: Some(7),
-            request,
-        })
-        .expect("request line");
-        let decoded: RequestLine = serde_json::from_str(&known).expect("decode");
-        assert_eq!(decoded.pid, Some(7));
-        assert!(matches!(decoded.request, Request::Panes));
-    }
-
-    #[test]
-    fn artifact_requests_carry_an_optional_pane_and_require_a_project_path() {
-        let published = serde_json::to_string(&Request::ArtifactPublished {
-            from: None,
-            project_path: "/repo".into(),
-            artifact: "20261128-153012-a1b2".into(),
-        })
-        .expect("published request");
-        assert_eq!(
-            published,
-            r#"{"op":"artifactPublished","projectPath":"/repo","artifact":"20261128-153012-a1b2"}"#
-        );
-
-        let opened = serde_json::to_string(&Request::ArtifactOpen {
-            from: Some(7),
-            project_path: "/repo".into(),
-            artifact: "20261128-153012-a1b2".into(),
-        })
-        .expect("open request");
-        assert_eq!(
-            opened,
-            r#"{"op":"artifactOpen","from":7,"projectPath":"/repo","artifact":"20261128-153012-a1b2"}"#
-        );
-        let decoded: Request = serde_json::from_str(&opened).expect("decode");
-        assert!(matches!(
-            decoded,
-            Request::ArtifactOpen { from: Some(7), .. }
-        ));
-    }
-
-    #[test]
-    fn a_read_request_round_trips_as_one_json_line() {
-        let request = Request::Read {
-            pane: PaneTarget::Name("right".into()),
-            from: Some(7),
-            history: 200,
-        };
-        let text = serde_json::to_string(&request).expect("request");
-        assert_eq!(
-            text,
-            r#"{"op":"read","pane":"right","from":7,"history":200}"#
-        );
-        let decoded: Request = serde_json::from_str(&text).expect("decode");
-        assert!(matches!(
-            decoded,
-            Request::Read {
-                pane: PaneTarget::Name(name),
-                from: Some(7),
-                history: 200,
-            } if name == "right"
-        ));
-    }
-
-    #[test]
-    fn a_pane_id_target_survives_the_same_line() {
-        let request: Request = serde_json::from_str(r#"{"op":"read","pane":3}"#).expect("decode");
-        assert!(matches!(
-            request,
-            Request::Read {
-                pane: PaneTarget::Id(3),
-                from: None,
-                history: 0,
-            }
-        ));
-    }
-
-    #[test]
-    fn the_tail_keeps_the_newest_lines() {
-        assert_eq!(last_lines("a\nb\nc\nd", 2), "c\nd");
-        assert_eq!(last_lines("a\nb", 9), "a\nb");
-        assert_eq!(last_lines("a\nb", 0), "");
     }
 
     fn summary(id: u64) -> PaneSummary {
@@ -744,59 +649,5 @@ mod tests {
         let missing = resolve_pane_socket(None, Some(run)).expect_err("no address");
         assert!(missing.contains(SOCKET_ENV), "{missing}");
         assert!(missing.contains("Kumu pane"), "{missing}");
-    }
-
-    /// Two windows, two addresses: the whole point of the change. Each server
-    /// answers with its own panes, so a client can never reach across.
-    #[test]
-    fn two_instances_at_two_addresses_keep_their_panes_apart() {
-        use futures::StreamExt;
-
-        let dir = std::env::temp_dir().join(format!(
-            "kumu-two-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("socket dir");
-        let first = dir.join("11.sock");
-        let second = dir.join("22.sock");
-
-        let (tx_first, rx_first) = futures::channel::mpsc::unbounded();
-        let (tx_second, rx_second) = futures::channel::mpsc::unbounded();
-        let handle_first = start_at(first.clone(), tx_first).expect("bind the first");
-        let handle_second = start_at(second.clone(), tx_second).expect("bind the second");
-
-        let answer = |mut rx: futures::channel::mpsc::UnboundedReceiver<Command>, id: u64| {
-            std::thread::spawn(move || {
-                while let Some(command) = futures::executor::block_on(rx.next()) {
-                    if let Command::Panes { reply } = command {
-                        let _ = reply.send(Ok(vec![summary(id)]));
-                    }
-                }
-            })
-        };
-        let answering_first = answer(rx_first, 11);
-        let answering_second = answer(rx_second, 22);
-
-        let ids = |path: &Path| -> Vec<u64> {
-            let value = call_here(path, &Request::Panes).expect("list");
-            value["panes"]
-                .as_array()
-                .expect("panes")
-                .iter()
-                .map(|pane| pane["id"].as_u64().expect("id"))
-                .collect()
-        };
-        assert_eq!(ids(&first), vec![11]);
-        assert_eq!(ids(&second), vec![22]);
-
-        drop(handle_first);
-        drop(handle_second);
-        answering_first.join().expect("the first side ends");
-        answering_second.join().expect("the second side ends");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

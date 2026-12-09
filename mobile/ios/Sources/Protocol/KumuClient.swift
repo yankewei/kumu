@@ -55,11 +55,6 @@ public actor KumuClient {
         self.disconnectHandler = handler
     }
 
-    public func connect(host: String, port: Int, token: String, timeoutSeconds: Double = 8) async throws -> HostInfo {
-        let endpoint = KumuEndpoint(scheme: "ws", host: host, port: port)
-        return try await connect(endpoint: endpoint, token: token, timeoutSeconds: timeoutSeconds)
-    }
-
     public func connect(endpoint: KumuEndpoint, token: String, timeoutSeconds: Double = 8) async throws -> HostInfo {
         disconnect()
 

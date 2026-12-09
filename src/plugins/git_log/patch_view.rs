@@ -99,7 +99,7 @@ mod nsh_view {
         ButtonVariant, kumu_button, kumu_tooltip, meta_text, section_title,
     };
     use crate::nsh_ui::theme::{
-        TOKEN_LINK, TOKEN_SUCCESS, TOKEN_WARNING, kumu_color, text_sm_size, text_xs_size,
+        link_color, success_color, text_sm_size, text_xs_size, warning_color,
     };
     use crate::plugins::PaneTarget;
     use crate::plugins::git_log::review::{
@@ -124,18 +124,6 @@ mod nsh_view {
         if let Some(tx) = tx {
             let _ = tx.unbounded_send(action);
         }
-    }
-
-    fn warning_color() -> AdaptiveColor {
-        kumu_color(TOKEN_WARNING, |t| t.destructive)
-    }
-
-    fn link_color() -> AdaptiveColor {
-        kumu_color(TOKEN_LINK, |t| t.primary)
-    }
-
-    fn success_color() -> AdaptiveColor {
-        kumu_color(TOKEN_SUCCESS, |t| t.primary)
     }
 
     fn status_badge_color(status: char) -> AdaptiveColor {

@@ -261,33 +261,14 @@ impl KumuApp {
         let visible = visible_projects(projects, &own_terminals);
 
         // Order root repositories with their worktrees directly below them.
-        let mut ordered_projects: Vec<(&crate::db::Project, bool)> =
-            Vec::with_capacity(projects.len());
+        let mut ordered_projects: Vec<&crate::db::Project> = Vec::with_capacity(projects.len());
         let mut seen = HashSet::with_capacity(projects.len());
-        let roots = projects.iter().filter(|project| {
+        let is_root = |project: &&crate::db::Project| {
             visible.contains(&project.id)
                 && project.parent_id.is_none_or(|parent| {
                     parent == project.id || !projects.iter().any(|candidate| candidate.id == parent)
                 })
-        });
-        for project in roots {
-            if seen.insert(project.id) {
-                ordered_projects.push((project, false));
-            }
-            for worktree in projects
-                .iter()
-                .filter(|worktree| worktree.parent_id == Some(project.id))
-            {
-                if seen.insert(worktree.id) {
-                    ordered_projects.push((worktree, true));
-                }
-            }
-        }
-        for project in projects {
-            if seen.insert(project.id) {
-                ordered_projects.push((project, false));
-            }
-        }
+        };
 
         // A status change the user has not looked at yet keeps its project
         // marked, so a change in a background project is not silent.
@@ -312,29 +293,29 @@ impl KumuApp {
         };
 
         let mut project_rows: Vec<ProjectRowSnapshot> = Vec::with_capacity(projects.len() * 2);
-        let mut root_seen = HashSet::with_capacity(projects.len());
-        let roots = projects.iter().filter(|project| {
-            visible.contains(&project.id)
-                && project.parent_id.is_none_or(|parent| {
-                    parent == project.id || !projects.iter().any(|candidate| candidate.id == parent)
-                })
-        });
-        for project in roots {
-            if !root_seen.insert(project.id) {
+        for project in projects.iter().filter(is_root) {
+            if !seen.insert(project.id) {
                 continue;
             }
-            let children: Vec<&crate::db::Project> = projects
+            ordered_projects.push(project);
+            let mut visible_children: Vec<&crate::db::Project> = Vec::new();
+            for wt in projects
                 .iter()
-                .filter(|wt| {
-                    wt.parent_id == Some(project.id)
-                        && visible.contains(&wt.id)
-                        && root_seen.insert(wt.id)
-                })
-                .collect();
+                .filter(|wt| wt.parent_id == Some(project.id))
+            {
+                if seen.insert(wt.id) {
+                    ordered_projects.push(wt);
+                    if visible.contains(&wt.id) {
+                        visible_children.push(wt);
+                    }
+                }
+            }
 
             if let Some(branch) = self.project_branches.get(&project.id) {
                 let has_active_child = self.selected == Some(project.id)
-                    || children.iter().any(|wt| self.selected == Some(wt.id));
+                    || visible_children
+                        .iter()
+                        .any(|wt| self.selected == Some(wt.id));
                 project_rows.push(ProjectRowSnapshot {
                     id: project.id,
                     name: project.name.clone(),
@@ -373,7 +354,7 @@ impl KumuApp {
                 });
             }
 
-            for worktree in children {
+            for worktree in visible_children {
                 project_rows.push(ProjectRowSnapshot {
                     id: worktree.id,
                     name: worktree.name.clone(),
@@ -387,22 +368,25 @@ impl KumuApp {
             }
         }
         for project in projects {
-            if visible.contains(&project.id) && root_seen.insert(project.id) {
-                project_rows.push(ProjectRowSnapshot {
-                    id: project.id,
-                    name: project.name.clone(),
-                    path: project.path.clone(),
-                    kind: ProjectRowKind::PlainProject,
-                    repo_name: None,
-                    active: self.selected == Some(project.id),
-                    has_active_child: false,
-                    unread: is_unread(project.id),
-                });
+            if seen.insert(project.id) {
+                ordered_projects.push(project);
+                if visible.contains(&project.id) {
+                    project_rows.push(ProjectRowSnapshot {
+                        id: project.id,
+                        name: project.name.clone(),
+                        path: project.path.clone(),
+                        kind: ProjectRowKind::PlainProject,
+                        repo_name: None,
+                        active: self.selected == Some(project.id),
+                        has_active_child: false,
+                        unread: is_unread(project.id),
+                    });
+                }
             }
         }
 
         let mut agent_rows = Vec::new();
-        for (project, _) in &ordered_projects {
+        for project in &ordered_projects {
             let Some(tabs) = self.tabs_by_project.get(&project.id) else {
                 continue;
             };

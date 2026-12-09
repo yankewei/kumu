@@ -235,7 +235,7 @@ fn render_pane_leaf(
 
         if can_close {
             row = row.child(header_icon_button(
-                "icons/close.svg",
+                "icons/x.svg",
                 "关闭窗格 ⌘⇧W",
                 move || send(&tx_close, HomeShellAction::ClosePane(pane_id)),
             ));

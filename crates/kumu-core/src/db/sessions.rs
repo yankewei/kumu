@@ -9,7 +9,6 @@ use super::Store;
 /// conversations across pane closes and app restarts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentSessionRecord {
-    pub id: i64,
     pub project_id: i64,
     pub agent: String,
     pub agent_session_id: String,
@@ -17,22 +16,19 @@ pub struct AgentSessionRecord {
     pub title: String,
     pub title_manual: bool,
     pub pinned: bool,
-    pub created_at: String,
     pub last_active_at: String,
 }
 
 fn map_row(row: &rusqlite::Row<'_>) -> Result<AgentSessionRecord> {
     Ok(AgentSessionRecord {
-        id: row.get(0)?,
-        project_id: row.get(1)?,
-        agent: row.get(2)?,
-        agent_session_id: row.get(3)?,
-        cwd: row.get(4)?,
-        title: row.get(5)?,
-        title_manual: row.get::<_, i64>(6)? != 0,
-        pinned: row.get::<_, i64>(7)? != 0,
-        created_at: row.get(8)?,
-        last_active_at: row.get(9)?,
+        project_id: row.get(0)?,
+        agent: row.get(1)?,
+        agent_session_id: row.get(2)?,
+        cwd: row.get(3)?,
+        title: row.get(4)?,
+        title_manual: row.get::<_, i64>(5)? != 0,
+        pinned: row.get::<_, i64>(6)? != 0,
+        last_active_at: row.get(7)?,
     })
 }
 
@@ -246,8 +242,8 @@ impl Store {
         session_id: &str,
     ) -> Result<Option<AgentSessionRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, agent, agent_session_id, cwd, title,
-                    title_manual, pinned, created_at, last_active_at
+            "SELECT project_id, agent, agent_session_id, cwd, title,
+                    title_manual, pinned, last_active_at
              FROM agent_sessions
              WHERE project_id = ?1
                AND agent = ?2
@@ -261,8 +257,8 @@ impl Store {
     /// most recently active first.
     pub fn project_agent_sessions(&self, project_id: i64) -> Result<Vec<AgentSessionRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, agent, agent_session_id, cwd, title,
-                    title_manual, pinned, created_at, last_active_at
+            "SELECT project_id, agent, agent_session_id, cwd, title,
+                    title_manual, pinned, last_active_at
              FROM agent_sessions
              WHERE project_id = ?1
                AND dismissed = 0
@@ -275,8 +271,8 @@ impl Store {
     /// Recent sessions across all projects (for the `⌘K` Command Palette).
     pub fn recent_agent_sessions(&self, limit: usize) -> Result<Vec<AgentSessionRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, agent, agent_session_id, cwd, title,
-                    title_manual, pinned, created_at, last_active_at
+            "SELECT project_id, agent, agent_session_id, cwd, title,
+                    title_manual, pinned, last_active_at
              FROM agent_sessions
              WHERE dismissed = 0
              ORDER BY pinned DESC, last_active_at DESC, id DESC

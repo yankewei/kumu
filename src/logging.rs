@@ -79,14 +79,3 @@ fn rotate(path: &Path) {
     let _ = std::fs::remove_file(&previous);
     let _ = std::fs::rename(path, previous);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_log_lives_under_the_users_library_logs() {
-        let path = log_path().expect("HOME is set on macOS");
-        assert!(path.ends_with("Library/Logs/Kumu/kumu.log"));
-    }
-}

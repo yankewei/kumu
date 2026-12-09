@@ -140,7 +140,6 @@ pub(super) fn notification_status(
         "exited" => Some(StatusSignal::Exited),
         "permission" => Some(StatusSignal::Waiting(AttentionKind::Permission)),
         "input" | "ask" => Some(StatusSignal::Waiting(AttentionKind::Input)),
-        "failed" => Some(StatusSignal::Active(AgentState::Failed)),
         "complete" if agent == "agy" => match agy_termination(payload) {
             Some("USER_CANCELED") => Some(StatusSignal::Idle),
             Some("ERROR") => Some(StatusSignal::Active(AgentState::Failed)),

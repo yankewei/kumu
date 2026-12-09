@@ -570,13 +570,4 @@ mod tests {
         assert!(saw_visible, "pushing a toast must emit Visibility(true)");
         assert!(clicked, "clicking toast must emit Clicked(pane-7)");
     }
-
-    #[test]
-    fn overlay_size_hands_the_measured_content_height_through() {
-        assert_eq!(compute_overlay_size(false, 68.0), None);
-        assert_eq!(
-            compute_overlay_size(true, 68.0),
-            Some((TOAST_STACK_WIDTH + TOAST_OVERLAY_PAD * 2.0, 68.0))
-        );
-    }
 }

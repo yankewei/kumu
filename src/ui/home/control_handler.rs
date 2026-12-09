@@ -344,8 +344,6 @@ impl KumuApp {
                         pane: summary,
                         cols: sub.cols,
                         rows: sub.rows,
-                        orig_cols: sub.orig_cols,
-                        orig_rows: sub.orig_rows,
                         initial_ansi: sub.initial_ansi,
                         rx: sub.rx,
                         lease: sub.lease,
@@ -373,7 +371,6 @@ impl KumuApp {
                 target,
                 cols,
                 rows,
-                clamp,
                 reply,
             } => {
                 let answer = self.control_resolve(&target, None, cx).and_then(|pane| {
@@ -384,11 +381,7 @@ impl KumuApp {
                         .ok_or_else(|| {
                             ControlError::new("paneGone", format!("pane {} is not running", pane.0))
                         })?;
-                    let (cols, rows) = if clamp {
-                        (cols.clamp(20, 300), rows.clamp(5, 120))
-                    } else {
-                        (cols.max(1), rows.max(1))
-                    };
+                    let (cols, rows) = (cols.clamp(20, 300), rows.clamp(5, 120));
                     term.resize_remote(cols, rows);
                     let summary = self.control_summary(pane, cx).ok_or_else(|| {
                         ControlError::new("paneGone", format!("pane {} is not running", pane.0))
@@ -793,13 +786,7 @@ impl KumuApp {
             )
         };
         let state_label = |state: Option<AgentState>| -> String {
-            match state {
-                Some(AgentState::Running) => "running".into(),
-                Some(AgentState::Waiting) => "waiting".into(),
-                Some(AgentState::Completed) => "completed".into(),
-                Some(AgentState::Failed) => "failed".into(),
-                None => "idle".into(),
-            }
+            state.map_or("idle", AgentState::as_str).into()
         };
 
         let initial_state = self.agent_status.get(&pane).and_then(|e| e.state);

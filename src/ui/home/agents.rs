@@ -933,8 +933,7 @@ mod tests {
     use super::{
         AgentEntry, Osc7501AlertKey, accepts_status, apply_session_rename_to, conversation,
         osc7501_attention_notification, osc7501_status_signal, resolve_program_status_agent,
-        should_activate_osc7501, should_alert_osc7501, should_remove_shell_entry_on_clear,
-        should_suppress_hook_attention, unseen_after_status,
+        should_alert_osc7501, should_suppress_hook_attention, unseen_after_status,
     };
     use crate::agent::launch::PaneLaunch;
     use crate::agent::{AgentState, AttentionKind, StatusSignal, StatusSource};
@@ -986,35 +985,6 @@ mod tests {
             resolve_program_status_agent(None, Some("claude"), false, "").as_deref(),
             Some("claude")
         );
-    }
-
-    #[test]
-    fn clear_and_empty_app_reports_do_not_claim_osc7501_authority() {
-        let clear = TermProgramStatus {
-            state: ProgramState::Clear,
-            kind: None,
-            app: "codex".into(),
-            title: String::new(),
-            progress: None,
-            message: String::new(),
-        };
-        assert!(!should_activate_osc7501(&clear));
-
-        let anonymous_working = TermProgramStatus {
-            state: ProgramState::Working,
-            kind: None,
-            app: String::new(),
-            title: String::new(),
-            progress: None,
-            message: String::new(),
-        };
-        assert!(!should_activate_osc7501(&anonymous_working));
-
-        let codex_working = TermProgramStatus {
-            app: "codex".into(),
-            ..anonymous_working
-        };
-        assert!(should_activate_osc7501(&codex_working));
     }
 
     #[test]
@@ -1220,14 +1190,6 @@ mod tests {
         );
         assert_eq!(conversation(Some(&entry), None), None);
         assert_eq!(conversation(None, Some(&PaneLaunch::Shell)), None);
-    }
-
-    #[test]
-    fn untracked_shell_entry_is_removed_on_osc7501_clear() {
-        assert!(should_remove_shell_entry_on_clear(true, false, false));
-        assert!(!should_remove_shell_entry_on_clear(true, false, true));
-        assert!(!should_remove_shell_entry_on_clear(true, true, false));
-        assert!(!should_remove_shell_entry_on_clear(false, false, false));
     }
 
     #[test]

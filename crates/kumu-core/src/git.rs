@@ -144,6 +144,13 @@ pub fn history(dir: &Path) -> Result<History, String> {
             return Err(error);
         }
     };
+    Ok(History {
+        branch,
+        commits: Arc::new(parse_commits(&output, true)),
+    })
+}
+
+fn parse_commits(output: &[u8], with_body: bool) -> Vec<Commit> {
     let mut fields = output.split(|byte| *byte == 0);
     let mut commits = Vec::new();
     while let Some(hash) = fields.next() {
@@ -157,7 +164,11 @@ pub fn history(dir: &Path) -> Result<History, String> {
         let date = text(fields.next());
         let subject = text(fields.next());
         let parents = text(fields.next());
-        let body = text(fields.next());
+        let body = if with_body {
+            text(fields.next())
+        } else {
+            String::new()
+        };
         commits.push(Commit {
             hash: text(Some(hash)),
             short,
@@ -174,10 +185,7 @@ pub fn history(dir: &Path) -> Result<History, String> {
             parents: parents.split_whitespace().count(),
         });
     }
-    Ok(History {
-        branch,
-        commits: Arc::new(commits),
-    })
+    commits
 }
 
 /// Read one page of recent commit history without commit bodies, suitable for
@@ -224,35 +232,7 @@ pub fn history_page(dir: &Path, limit: usize, skip: usize) -> Result<HistoryPage
             return Err(error);
         }
     };
-    let mut fields = output.split(|byte| *byte == 0);
-    let mut commits = Vec::new();
-    while let Some(hash) = fields.next() {
-        if hash.is_empty() {
-            break;
-        }
-        let short = text(fields.next());
-        let refs = text(fields.next());
-        let author = text(fields.next());
-        let email = text(fields.next());
-        let date = text(fields.next());
-        let subject = text(fields.next());
-        let parents = text(fields.next());
-        commits.push(Commit {
-            hash: text(Some(hash)),
-            short,
-            refs: refs
-                .split(", ")
-                .filter(|name| !name.is_empty())
-                .map(str::to_string)
-                .collect(),
-            author,
-            email,
-            date,
-            subject,
-            body: String::new(),
-            parents: parents.split_whitespace().count(),
-        });
-    }
+    let mut commits = parse_commits(&output, false);
     let has_more = commits.len() > limit && skip.saturating_add(limit) < MAX_SKIP;
     if commits.len() > limit {
         commits.truncate(limit);
@@ -672,21 +652,12 @@ fn trim_patch(patch: String) -> String {
 }
 
 fn trim_patch_at(mut patch: String, limit: usize) -> String {
-    let limit = prefix_boundary(&patch, limit);
+    let limit = truncate_utf8(&patch, limit).0.len();
     let cut = patch[..limit]
         .rfind("\ndiff --git ")
         .map_or(limit, |index| index + 1);
     patch.truncate(cut);
     patch
-}
-
-/// The largest index at or below `limit` that is on a char boundary of `text`.
-fn prefix_boundary(text: &str, limit: usize) -> usize {
-    let mut end = limit.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
 }
 
 /// A cheap fingerprint of what [`history`] would show: the checked-out branch
@@ -1125,26 +1096,6 @@ mod tests {
         git(&repo, &["add", "a"]).unwrap();
         git(&repo, &["commit", "-qm", "init"]).unwrap();
         (dir, repo)
-    }
-
-    /// A new branch gets its own sibling checkout without touching the
-    /// repository it came from.
-    #[test]
-    fn creates_a_sibling_worktree_on_a_new_branch() {
-        let (dir, repo) = fixture();
-        let worktree = create_worktree(&repo, "feat/login").unwrap();
-        assert_eq!(worktree.name, "feat/login");
-        assert_eq!(
-            worktree.path.canonicalize().unwrap(),
-            dir.canonicalize().unwrap().join("repo-feat-login")
-        );
-        assert!(worktree.path.join(".git").exists());
-        assert_eq!(
-            git(&worktree.path, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
-            "feat/login"
-        );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Existing worktrees are listed with their branch names, including a

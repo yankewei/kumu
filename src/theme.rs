@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use gpui::{App, Global, Hsla, SharedString, Window, hsla, rgba};
+use gpui::{App, Global, Hsla, SharedString, hsla, rgba};
 use serde::Deserialize;
 
 use crate::term::{Rgb, TermColors};
@@ -727,7 +727,7 @@ pub fn load_kumu_themes(cx: &mut App) {
     cx.set_global(ActiveTerminalTheme(saved_terminal));
     let mode =
         theme_mode_from_setting(crate::db::get_setting(crate::db::SETTING_THEME_MODE).as_deref());
-    apply_mode(mode, None, cx);
+    apply_mode(mode, cx);
 }
 
 /// Read the currently active [`TerminalTheme`].
@@ -746,13 +746,13 @@ fn theme_mode_from_setting(value: Option<&str>) -> ThemeMode {
 }
 
 /// Switch light/dark, remember the choice, then restore persisted font choices.
-pub fn change_mode(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
-    crate::db::set_setting(
+pub fn change_mode(mode: ThemeMode, cx: &mut App) -> Result<(), rusqlite::Error> {
+    let saved = crate::db::set_setting(
         crate::db::SETTING_THEME_MODE,
         if mode.is_dark() { "dark" } else { "light" },
-    )
-    .ok();
-    apply_mode(mode, window, cx);
+    );
+    apply_mode(mode, cx);
+    saved
 }
 
 /// Switch the terminal color preset without touching [`KumuTheme`], persist it,
@@ -770,7 +770,7 @@ pub fn change_terminal_theme(
     crate::db::set_setting(crate::db::SETTING_TERMINAL_THEME, terminal_theme.id())
 }
 
-fn apply_mode(mode: ThemeMode, _window: Option<&mut Window>, cx: &mut App) {
+fn apply_mode(mode: ThemeMode, cx: &mut App) {
     if !cx.has_global::<KumuTheme>() {
         cx.set_global(KumuTheme::load_bundled());
     }
@@ -829,7 +829,7 @@ fn blend_rgb(base: Rgb, overlay: Rgb, alpha: f32) -> Rgb {
     )
 }
 
-fn relative_luminance(rgb: Rgb) -> f32 {
+pub(crate) fn relative_luminance(rgb: Rgb) -> f32 {
     let ch = |v: u8| {
         let v = v as f32 / 255.0;
         if v <= 0.03928 {

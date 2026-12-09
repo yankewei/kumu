@@ -193,7 +193,6 @@ impl Drop for RemoteHandle {
 /// One reachable IPv4 address offered in the desktop QR pairing dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkAddress {
-    pub label: String,
     pub host: String,
     pub is_loopback: bool,
 }
@@ -336,7 +335,6 @@ pub fn detect_addresses() -> Vec<NetworkAddress> {
                     continue;
                 }
                 let entry = NetworkAddress {
-                    label: "局域网".into(),
                     host: ip_str,
                     is_loopback: false,
                 };
@@ -357,7 +355,6 @@ pub fn detect_addresses() -> Vec<NetworkAddress> {
     result.extend(other_en);
     result.extend(fallback_lan);
     result.push(NetworkAddress {
-        label: "本机 (模拟器)".into(),
         host: "127.0.0.1".into(),
         is_loopback: true,
     });
@@ -373,17 +370,6 @@ fn is_virtual_interface(name: &str) -> bool {
     IGNORED_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
-}
-
-/// Bind the bridge on loopback (`127.0.0.1`) and start accepting connections.
-/// Returns the actual port (useful when `port` is 0 in tests).
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn start(commands: UnboundedSender<Command>, port: u16, token: String) -> std::io::Result<u16> {
-    let handle = start_with_bind(commands, false, port, token)?;
-    let port = handle.port();
-    // Preserve legacy fire-and-forget semantics for env-var & unit test callers.
-    std::mem::forget(handle);
-    Ok(port)
 }
 
 /// Bind the bridge on `0.0.0.0` (when `bind_all`) or `127.0.0.1` and return a
@@ -1034,20 +1020,15 @@ fn handle_binary(
 
 fn is_proxied_request(request: &Request) -> bool {
     let headers = request.headers();
-    headers.contains_key("cf-connecting-ip")
-        || headers.contains_key("cf-ray")
-        || headers.contains_key("x-forwarded-for")
-        || headers.contains_key("x-forwarded-proto")
+    headers.contains_key("x-forwarded-for") || headers.contains_key("x-forwarded-proto")
 }
 
 fn is_https_request(request: &Request) -> bool {
-    let headers = request.headers();
-    headers.contains_key("cf-connecting-ip")
-        || headers.contains_key("cf-ray")
-        || headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+    request
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
 }
 
 fn authorized(request: &Request, auth: &SharedAuth, proxied: bool) -> bool {
@@ -1293,7 +1274,6 @@ fn handle_resize(
             target,
             cols,
             rows,
-            clamp: true,
             reply: reply_tx,
         })
         .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;
@@ -1449,7 +1429,7 @@ mod tests {
         }
     }
 
-    fn fake_host() -> u16 {
+    fn fake_host() -> RemoteHandle {
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         std::thread::spawn(move || {
             futures::executor::block_on(async move {
@@ -1482,8 +1462,6 @@ mod tests {
                                 pane: summary(1),
                                 cols,
                                 rows,
-                                orig_cols: 120,
-                                orig_rows: 38,
                                 initial_ansi: b"\x1b[2Jinit".to_vec(),
                                 rx: pty_rx,
                                 lease: kumu_core::term::PtyLease::detached(),
@@ -1494,21 +1472,12 @@ mod tests {
                             let _ = reply.send(Ok(summary(1)));
                         }
                         Command::Resize {
-                            cols,
-                            rows,
-                            clamp,
-                            reply,
-                            ..
+                            cols, rows, reply, ..
                         } => {
-                            let (cols, rows) = if clamp {
-                                (cols.clamp(20, 300), rows.clamp(5, 120))
-                            } else {
-                                (cols.max(1), rows.max(1))
-                            };
                             let _ = reply.send(Ok(crate::control::ResizeResult {
                                 pane: summary(1),
-                                cols,
-                                rows,
+                                cols: cols.clamp(20, 300),
+                                rows: rows.clamp(5, 120),
                             }));
                         }
                         Command::Projects { reply } => {
@@ -1527,7 +1496,7 @@ mod tests {
                 }
             });
         });
-        start(tx, 0, "dev".into()).expect("bridge starts")
+        start_with_bind(tx, false, 0, "dev".into()).expect("bridge starts")
     }
 
     fn call(url: &str, body: Value) -> Value {
@@ -1548,7 +1517,8 @@ mod tests {
 
     #[test]
     fn serves_rpc_over_a_tokened_websocket() {
-        let port = fake_host();
+        let host = fake_host();
+        let port = host.port();
         let url = format!("ws://127.0.0.1:{port}/?token=dev");
 
         let info = call(
@@ -1588,21 +1558,19 @@ mod tests {
             json!({"jsonrpc":"2.0","id":6,"method":"pane.new","params":{"project":1}}),
         );
         assert_eq!(created["result"]["id"], 2);
+        host.stop();
     }
 
     #[test]
-    fn rejects_a_connection_without_or_with_a_wrong_token() {
-        let port = fake_host();
-        assert!(connect(format!("ws://127.0.0.1:{port}/").as_str()).is_err());
-        assert!(connect(format!("ws://127.0.0.1:{port}/?token=wrong").as_str()).is_err());
-    }
-
-    #[test]
-    fn accepts_a_bearer_header_without_a_query_token() {
+    fn authenticates_via_bearer_and_rejects_bad_tokens() {
         use tungstenite::client::IntoClientRequest;
         use tungstenite::http::header::AUTHORIZATION;
 
-        let port = fake_host();
+        let host = fake_host();
+        let port = host.port();
+        assert!(connect(format!("ws://127.0.0.1:{port}/").as_str()).is_err());
+        assert!(connect(format!("ws://127.0.0.1:{port}/?token=wrong").as_str()).is_err());
+
         let url = format!("ws://127.0.0.1:{port}/");
         let mut request = url.into_client_request().expect("request");
         request
@@ -1623,6 +1591,7 @@ mod tests {
             }
             other => panic!("unexpected message: {other:?}"),
         }
+        host.stop();
     }
 
     #[test]
@@ -1635,7 +1604,8 @@ mod tests {
 
     #[test]
     fn streams_pty_snapshot_live_output_and_input_frames() {
-        let port = fake_host();
+        let host = fake_host();
+        let port = host.port();
         let url = format!("ws://127.0.0.1:{port}/?token=dev");
         let (mut socket, _) = connect(&url).expect("connect");
 
@@ -1706,17 +1676,7 @@ mod tests {
             other => panic!("expected detach reply, got {other:?}"),
         };
         assert_eq!(detach["result"]["detached"], true);
-    }
-
-    #[test]
-    fn generates_pairing_url_and_qr_svg() {
-        let token = generate_token();
-        assert_eq!(token.len(), 32);
-        let url = connect_url("100.64.1.2", 9876, &token);
-        assert_eq!(url, format!("kumu://connect?h=100.64.1.2&p=9876&t={token}"));
-        let svg = qr_svg(&url).expect("qr svg");
-        assert!(svg.contains("<svg"));
-        assert!(svg.contains("</svg>"));
+        host.stop();
     }
 
     #[test]
@@ -1973,7 +1933,7 @@ mod tests {
             .insert(AUTHORIZATION, "Bearer lan-secret".parse().unwrap());
         req_lan_on_pub
             .headers_mut()
-            .insert("cf-connecting-ip", "203.0.113.10".parse().unwrap());
+            .insert("x-forwarded-for", "relay".parse().unwrap());
         assert!(connect(req_lan_on_pub).is_err());
 
         // Proxied request with query token is rejected even with the public token.
@@ -1982,7 +1942,7 @@ mod tests {
             .unwrap();
         req_query_on_pub
             .headers_mut()
-            .insert("cf-connecting-ip", "203.0.113.10".parse().unwrap());
+            .insert("x-forwarded-for", "relay".parse().unwrap());
         assert!(connect(req_query_on_pub).is_err());
 
         // Proxied request with public Bearer token succeeds.
@@ -1992,7 +1952,7 @@ mod tests {
             .insert(AUTHORIZATION, "Bearer pub-secret".parse().unwrap());
         req_pub
             .headers_mut()
-            .insert("cf-connecting-ip", "203.0.113.10".parse().unwrap());
+            .insert("x-forwarded-for", "relay".parse().unwrap());
         let (mut socket, _) = connect(req_pub).expect("public bearer auth");
 
         // In-place token rotation disconnects existing session and accepts the new token on the same port.
@@ -2005,7 +1965,7 @@ mod tests {
             .insert(AUTHORIZATION, "Bearer pub-new".parse().unwrap());
         req_new
             .headers_mut()
-            .insert("cf-connecting-ip", "203.0.113.10".parse().unwrap());
+            .insert("x-forwarded-for", "relay".parse().unwrap());
         assert!(connect(req_new).is_ok());
 
         let combined = connect_url_with_remote(
@@ -2040,7 +2000,8 @@ mod tests {
 
     #[test]
     fn rejects_pane_resize_when_not_attached() {
-        let port = fake_host();
+        let host = fake_host();
+        let port = host.port();
         let url = format!("ws://127.0.0.1:{port}/?token=dev");
         let (mut socket, _) = connect(&url).expect("connect");
 
@@ -2105,6 +2066,7 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         };
         assert_eq!(late["error"]["data"]["kind"], "notAttached");
+        host.stop();
     }
 
     fn live_term_bridge(policy: KeepalivePolicy) -> (RemoteHandle, kumu_core::term::Term) {
@@ -2135,8 +2097,6 @@ mod tests {
                             pane: summary(1),
                             cols: sub.cols,
                             rows: sub.rows,
-                            orig_cols: sub.orig_cols,
-                            orig_rows: sub.orig_rows,
                             initial_ansi: sub.initial_ansi,
                             rx: sub.rx,
                             lease: sub.lease,
@@ -2222,7 +2182,7 @@ mod tests {
         req.headers_mut()
             .insert(AUTHORIZATION, "Bearer pub-dev".parse().unwrap());
         req.headers_mut()
-            .insert("cf-connecting-ip", "203.0.113.10".parse().unwrap());
+            .insert("x-forwarded-for", "relay".parse().unwrap());
         let (mut socket, _) = connect(req).expect("connect proxied");
 
         socket

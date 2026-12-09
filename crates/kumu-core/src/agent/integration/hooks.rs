@@ -65,40 +65,59 @@ fn notify_command(agent: &str, kind: &str) -> String {
 
 /// Preserve JSONC comments, user hooks, and unchanged hook hashes during repair.
 pub(super) fn edit_hooks(text: &str, agent: &str, remove: bool) -> io::Result<String> {
-    if agent == "cursor" {
-        return edit_cursor_hooks(text, remove);
-    }
-    if agent == "agy" {
-        return edit_agy_hooks(text, remove);
-    }
     let root = CstRootNode::parse(text, &ParseOptions::default()).map_err(io::Error::other)?;
     let object = root
         .object_value()
         .ok_or_else(|| io::Error::other("配置必须是 JSON 对象，未覆盖原文件"))?;
+    let (container_key, flat, also_prune_groups) = match agent {
+        "cursor" => ("hooks", true, false),
+        "agy" => (AGY_HOOK_NAME, true, true),
+        _ => ("hooks", false, false),
+    };
     if remove {
-        let Some(hooks) = object.object_value("hooks") else {
+        let Some(hooks) = object.object_value(container_key) else {
             return Ok(text.into());
         };
-        if !remove_managed_hooks(&hooks) {
+        if !remove_managed_in(&hooks, flat, also_prune_groups) {
             return Ok(text.into());
         }
         if hooks.properties().is_empty()
-            && let Some(property) = object.get("hooks")
+            && let Some(property) = object.get(container_key)
         {
             property.remove();
         }
         return Ok(root.to_string());
     }
+    // Cursor requires a schema version; add it only when the file is new.
+    if agent == "cursor" && object.get("version").is_none() {
+        object.append("version", CstInputValue::Number("1".into()));
+    }
     let hooks = object
-        .object_value_or_create("hooks")
-        .ok_or_else(|| io::Error::other("hooks 必须是对象，未覆盖原文件"))?;
-    let install = hook_groups(agent);
+        .object_value_or_create(container_key)
+        .ok_or_else(|| io::Error::other(format!("{container_key} 必须是对象，未覆盖原文件")))?;
+    if agent == "agy"
+        && let Some(enabled) = hooks.get("enabled")
+        && enabled.value().and_then(|value| value.to_serde_value()) == Some(Value::Bool(false))
+    {
+        enabled.remove();
+    }
+    let install: Vec<(&'static str, Value)> = match agent {
+        "cursor" => cursor_events()
+            .into_iter()
+            .map(|(event, kind)| (event, cursor_hook(kind)))
+            .collect(),
+        "agy" => agy_events()
+            .into_iter()
+            .map(|(event, kind)| (event, agy_hook(kind)))
+            .collect(),
+        _ => hook_groups(agent),
+    };
     let known: Vec<&str> = install.iter().map(|(event, _)| *event).collect();
     for (event, expected) in install {
-        let groups = hooks
-            .array_value_or_create(event)
-            .ok_or_else(|| io::Error::other(format!("hooks.{event} 必须是数组，未覆盖原文件")))?;
-        let existing = groups.elements();
+        let entries = hooks.array_value_or_create(event).ok_or_else(|| {
+            io::Error::other(format!("{container_key}.{event} 必须是数组，未覆盖原文件"))
+        })?;
+        let existing = entries.elements();
         let correct = existing
             .iter()
             .filter(|node| node.to_serde_value().as_ref() == Some(&expected))
@@ -106,34 +125,51 @@ pub(super) fn edit_hooks(text: &str, agent: &str, remove: bool) -> io::Result<St
         let managed = existing
             .iter()
             .filter(|node| {
-                node.to_serde_value()
-                    .and_then(|group| group.get("hooks").cloned())
-                    .and_then(|hooks| hooks.as_array().cloned())
-                    .is_some_and(|handlers| handlers.iter().any(is_managed_hook))
+                let Some(val) = node.to_serde_value() else {
+                    return false;
+                };
+                if flat {
+                    is_managed_hook(&val)
+                } else {
+                    val.get("hooks")
+                        .and_then(Value::as_array)
+                        .is_some_and(|handlers| handlers.iter().any(is_managed_hook))
+                }
             })
             .count();
         if correct == 1 && managed == 1 {
             continue;
         }
-        remove_managed_from_groups(&groups);
-        groups.append(cst_input(expected));
+        clear_managed(&entries, flat, also_prune_groups);
+        entries.append(cst_input(expected));
     }
-    prune_unknown_managed(&hooks, &known);
+    prune_unknown_in(&hooks, &known, flat, also_prune_groups);
     Ok(root.to_string())
 }
 
+fn clear_managed(entries: &CstArray, flat: bool, also_prune_groups: bool) -> bool {
+    if flat {
+        let mut removed = remove_managed_from_event(entries);
+        if also_prune_groups {
+            removed |= remove_managed_from_groups(entries);
+        }
+        removed
+    } else {
+        remove_managed_from_groups(entries)
+    }
+}
+
 /// Removal is not limited to the current event set: older Kumu versions may
-/// have registered events this one no longer knows about. Returns whether any
-/// managed handler was removed.
-fn remove_managed_hooks(hooks: &CstObject) -> bool {
+/// have registered events this one no longer knows about.
+fn remove_managed_in(hooks: &CstObject, flat: bool, also_prune_groups: bool) -> bool {
     let mut removed = false;
     for property in hooks.properties() {
-        let Some(groups) = property.value().and_then(|value| value.as_array()) else {
+        let Some(entries) = property.value().and_then(|value| value.as_array()) else {
             continue;
         };
-        let event_removed = remove_managed_from_groups(&groups);
+        let event_removed = clear_managed(&entries, flat, also_prune_groups);
         removed |= event_removed;
-        if event_removed && groups.elements().is_empty() {
+        if (event_removed || also_prune_groups) && entries.elements().is_empty() {
             property.remove();
         }
     }
@@ -141,7 +177,7 @@ fn remove_managed_hooks(hooks: &CstObject) -> bool {
 }
 
 /// Repair also drops hooks for events this version no longer registers.
-fn prune_unknown_managed(hooks: &CstObject, known: &[&str]) {
+fn prune_unknown_in(hooks: &CstObject, known: &[&str], flat: bool, also_prune_groups: bool) {
     for property in hooks.properties() {
         let Some(name) = property.decoded_name() else {
             continue;
@@ -149,68 +185,13 @@ fn prune_unknown_managed(hooks: &CstObject, known: &[&str]) {
         if known.contains(&name.as_str()) {
             continue;
         }
-        let Some(groups) = property.value().and_then(|value| value.as_array()) else {
+        let Some(entries) = property.value().and_then(|value| value.as_array()) else {
             continue;
         };
-        if remove_managed_from_groups(&groups) && groups.elements().is_empty() {
+        if clear_managed(&entries, flat, also_prune_groups) && entries.elements().is_empty() {
             property.remove();
         }
     }
-}
-
-/// Cursor's user hooks are flat: an event maps straight to an array of
-/// handlers, and a handler is the command itself — one level shallower than
-/// Claude/Codex. It therefore gets its own read-modify-write.
-pub(super) fn edit_cursor_hooks(text: &str, remove: bool) -> io::Result<String> {
-    let root = CstRootNode::parse(text, &ParseOptions::default()).map_err(io::Error::other)?;
-    let object = root
-        .object_value()
-        .ok_or_else(|| io::Error::other("配置必须是 JSON 对象，未覆盖原文件"))?;
-    if remove {
-        let Some(hooks) = object.object_value("hooks") else {
-            return Ok(text.into());
-        };
-        if !remove_cursor_handlers(&hooks) {
-            return Ok(text.into());
-        }
-        if hooks.properties().is_empty()
-            && let Some(property) = object.get("hooks")
-        {
-            property.remove();
-        }
-        return Ok(root.to_string());
-    }
-    // Cursor requires a schema version; add it only when the file is new.
-    if object.get("version").is_none() {
-        object.append("version", CstInputValue::Number("1".into()));
-    }
-    let hooks = object
-        .object_value_or_create("hooks")
-        .ok_or_else(|| io::Error::other("hooks 必须是对象，未覆盖原文件"))?;
-    let events = cursor_events();
-    let known: Vec<&str> = events.iter().map(|(event, _)| *event).collect();
-    for (event, kind) in events {
-        let expected = cursor_hook(kind);
-        let handlers = hooks
-            .array_value_or_create(event)
-            .ok_or_else(|| io::Error::other(format!("hooks.{event} 必须是数组，未覆盖原文件")))?;
-        let existing = handlers.elements();
-        let correct = existing
-            .iter()
-            .filter(|node| node.to_serde_value().as_ref() == Some(&expected))
-            .count();
-        let managed = existing
-            .iter()
-            .filter(|node| node.to_serde_value().as_ref().is_some_and(is_managed_hook))
-            .count();
-        if correct == 1 && managed == 1 {
-            continue;
-        }
-        remove_managed_from_event(&handlers);
-        handlers.append(cst_input(expected));
-    }
-    prune_unknown_cursor(&hooks, &known);
-    Ok(root.to_string())
 }
 
 /// `stop` is the only Cursor event that reports the end of a turn. Cursor has
@@ -222,62 +203,6 @@ pub(super) fn cursor_events() -> Vec<(&'static str, &'static str)> {
 
 pub(super) fn cursor_hook(kind: &str) -> Value {
     json!({ "command": notify_command("cursor", kind), "timeout": 3 })
-}
-
-/// Antigravity's global `hooks.json` maps top-level hook names directly to
-/// event objects (no outer `hooks` wrapper). Kumu owns only its own named
-/// entry so user hooks in the same file stay untouched.
-fn edit_agy_hooks(text: &str, remove: bool) -> io::Result<String> {
-    let root = CstRootNode::parse(text, &ParseOptions::default()).map_err(io::Error::other)?;
-    let object = root
-        .object_value()
-        .ok_or_else(|| io::Error::other("配置必须是 JSON 对象，未覆盖原文件"))?;
-    if remove {
-        let Some(hooks) = object.object_value(AGY_HOOK_NAME) else {
-            return Ok(text.into());
-        };
-        if !remove_agy_handlers(&hooks) {
-            return Ok(text.into());
-        }
-        if hooks.properties().is_empty()
-            && let Some(property) = object.get(AGY_HOOK_NAME)
-        {
-            property.remove();
-        }
-        return Ok(root.to_string());
-    }
-    let hooks = object
-        .object_value_or_create(AGY_HOOK_NAME)
-        .ok_or_else(|| io::Error::other(format!("{AGY_HOOK_NAME} 必须是对象，未覆盖原文件")))?;
-    if let Some(enabled) = hooks.get("enabled")
-        && enabled.value().and_then(|value| value.to_serde_value()) == Some(Value::Bool(false))
-    {
-        enabled.remove();
-    }
-    let events = agy_events();
-    let known: Vec<&str> = events.iter().map(|(event, _)| *event).collect();
-    for (event, kind) in events {
-        let expected = agy_hook(kind);
-        let handlers = hooks.array_value_or_create(event).ok_or_else(|| {
-            io::Error::other(format!("{AGY_HOOK_NAME}.{event} 必须是数组，未覆盖原文件"))
-        })?;
-        let existing = handlers.elements();
-        let correct = existing
-            .iter()
-            .filter(|node| node.to_serde_value().as_ref() == Some(&expected))
-            .count();
-        let managed = existing
-            .iter()
-            .filter(|node| node.to_serde_value().as_ref().is_some_and(is_managed_hook))
-            .count();
-        if correct == 1 && managed == 1 {
-            continue;
-        }
-        remove_managed_from_event(&handlers);
-        handlers.append(cst_input(expected));
-    }
-    prune_unknown_agy(&hooks, &known);
-    Ok(root.to_string())
 }
 
 /// Antigravity's `PreToolUse` is a permission gate whose stdout requires a
@@ -303,56 +228,6 @@ pub(super) fn agy_hook(kind: &str) -> Value {
     json!({ "type": "command", "command": command, "timeout": 3 })
 }
 
-fn remove_agy_handlers(hooks: &CstObject) -> bool {
-    let mut removed = false;
-    for property in hooks.properties() {
-        let Some(entries) = property.value().and_then(|value| value.as_array()) else {
-            continue;
-        };
-        let event_removed =
-            remove_managed_from_event(&entries) | remove_managed_from_groups(&entries);
-        removed |= event_removed;
-        if entries.elements().is_empty() {
-            property.remove();
-        }
-    }
-    removed
-}
-
-fn prune_unknown_agy(hooks: &CstObject, known: &[&str]) {
-    for property in hooks.properties() {
-        let Some(name) = property.decoded_name() else {
-            continue;
-        };
-        if known.contains(&name.as_str()) {
-            continue;
-        }
-        let Some(entries) = property.value().and_then(|value| value.as_array()) else {
-            continue;
-        };
-        if (remove_managed_from_event(&entries) | remove_managed_from_groups(&entries))
-            && entries.elements().is_empty()
-        {
-            property.remove();
-        }
-    }
-}
-
-fn remove_cursor_handlers(hooks: &CstObject) -> bool {
-    let mut removed = false;
-    for property in hooks.properties() {
-        let Some(handlers) = property.value().and_then(|value| value.as_array()) else {
-            continue;
-        };
-        let event_removed = remove_managed_from_event(&handlers);
-        removed |= event_removed;
-        if event_removed && handlers.elements().is_empty() {
-            property.remove();
-        }
-    }
-    removed
-}
-
 fn remove_managed_from_event(handlers: &CstArray) -> bool {
     let managed: Vec<_> = handlers
         .elements()
@@ -366,23 +241,6 @@ fn remove_managed_from_event(handlers: &CstArray) -> bool {
         handler.remove();
     }
     true
-}
-
-fn prune_unknown_cursor(hooks: &CstObject, known: &[&str]) {
-    for property in hooks.properties() {
-        let Some(name) = property.decoded_name() else {
-            continue;
-        };
-        if known.contains(&name.as_str()) {
-            continue;
-        }
-        let Some(handlers) = property.value().and_then(|value| value.as_array()) else {
-            continue;
-        };
-        if remove_managed_from_event(&handlers) && handlers.elements().is_empty() {
-            property.remove();
-        }
-    }
 }
 
 fn remove_managed_from_groups(groups: &CstArray) -> bool {

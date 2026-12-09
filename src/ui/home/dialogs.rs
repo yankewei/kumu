@@ -109,7 +109,7 @@ impl KumuApp {
             Some(relay) => {
                 let host = short_relay_host(&relay.config().relay_url);
                 match relay.state() {
-                    crate::remote::relay::RelayState::Connected { .. } => (
+                    crate::remote::relay::RelayState::Connected => (
                         RelayStatusTone::Connected,
                         format!("外网中继已就绪 · {host}"),
                         None,
@@ -137,9 +137,8 @@ impl KumuApp {
             .filter(|addr| bind_all || addr.is_loopback)
             .collect();
 
-        let mut endpoints: Vec<MobileConnectEndpoint> = Vec::new();
         let primary_lan = filtered_addrs.iter().find(|a| !a.is_loopback);
-        if let Some(pub_url) = active_public_url.as_deref() {
+        let endpoint = if let Some(pub_url) = active_public_url.as_deref() {
             let (url, lan_address) = if let Some(lan) = primary_lan {
                 (
                     crate::remote::connect_url_with_remote(
@@ -163,27 +162,25 @@ impl KumuApp {
                     None,
                 )
             };
-            if let Some(qr_svg) = crate::remote::qr_svg(&url) {
-                endpoints.push(MobileConnectEndpoint {
-                    lan_address,
-                    relay_host: active_relay_host
-                        .clone()
-                        .or_else(|| Some(short_relay_host(pub_url))),
-                    url,
-                    qr_svg,
-                });
-            }
+            crate::remote::qr_svg(&url).map(|qr_svg| MobileConnectEndpoint {
+                lan_address,
+                relay_host: active_relay_host
+                    .clone()
+                    .or_else(|| Some(short_relay_host(pub_url))),
+                url,
+                qr_svg,
+            })
         } else if let Some(addr) = primary_lan.or_else(|| filtered_addrs.first()) {
             let url = crate::remote::connect_url(&addr.host, port, &lan_token);
-            if let Some(qr_svg) = crate::remote::qr_svg(&url) {
-                endpoints.push(MobileConnectEndpoint {
-                    lan_address: Some(format!("{}:{}", addr.host, port)),
-                    relay_host: None,
-                    url,
-                    qr_svg,
-                });
-            }
-        }
+            crate::remote::qr_svg(&url).map(|qr_svg| MobileConnectEndpoint {
+                lan_address: Some(format!("{}:{}", addr.host, port)),
+                relay_host: None,
+                url,
+                qr_svg,
+            })
+        } else {
+            None
+        };
 
         let remote = MobileRemoteSettings {
             custom_relay_url,
@@ -200,7 +197,7 @@ impl KumuApp {
             DialogSpec::MobileConnect {
                 port,
                 active_connections,
-                endpoints,
+                endpoint,
                 remote,
             },
             window,
@@ -1011,7 +1008,7 @@ impl KumuApp {
     pub(super) fn open_settings(&mut self, show_updates: bool, cx: &mut Context<Self>) {
         let activate = |view: AnyView, window: &mut Window, cx: &mut App| {
             if show_updates && let Ok(settings) = view.downcast::<SettingsWindow>() {
-                settings.update(cx, |settings, cx| settings.show_updates(window, cx));
+                settings.update(cx, |settings, cx| settings.show_updates(cx));
             }
             window.activate_window();
         };

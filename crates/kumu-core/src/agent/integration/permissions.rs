@@ -235,17 +235,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn install_adds_only_the_safe_commands_and_stays_idempotent() {
-        let once = edit_permissions("{\"theme\":\"dark\"}\n", false).expect("install");
+    fn install_adds_only_safe_commands_preserves_user_entries_and_stays_idempotent() {
+        let once = edit_permissions(
+            "{\"theme\":\"dark\",\"permissions\":{\"allow\":[\"Bash(npm run test:*)\"]}}\n",
+            false,
+        )
+        .expect("install");
         assert!(once.contains("\"Bash(kumu panes)\""), "{once}");
         assert!(once.contains("\"Bash(kumu pane read:*)\""), "{once}");
         assert!(once.contains("\"Bash(kumu pane wait:*)\""), "{once}");
+        assert!(once.contains("Bash(npm run test:*)"), "{once}");
+        assert!(once.contains("\"theme\""), "{once}");
         // Never silently allow typing into a pane, closing one, or deleting.
         assert!(!once.contains("pane send"), "{once}");
         assert!(!once.contains("pane close"), "{once}");
         assert!(!once.contains("artifact remove"), "{once}");
-        // The user's own settings survive.
-        assert!(once.contains("\"theme\""), "{once}");
 
         let twice = edit_permissions(&once, false).expect("repair");
         assert_eq!(twice, once);
@@ -265,41 +269,31 @@ mod tests {
     }
 
     #[test]
-    fn install_keeps_entries_the_user_already_had() {
-        let text = "{\"permissions\":{\"allow\":[\"Bash(npm run test:*)\"]}}\n";
-        let updated = edit_permissions(text, false).expect("install");
-        assert!(updated.contains("Bash(npm run test:*)"), "{updated}");
-        assert!(updated.contains("Bash(kumu panes)"), "{updated}");
-    }
-
-    #[test]
-    fn uninstall_removes_kumu_rules_and_keeps_everything_else() {
-        let text = "{\"permissions\":{\"deny\":[\"Bash(rm -rf:*)\"],\"allow\":[\"Bash(kumu panes)\",\"Bash(npm run test:*)\",\"Bash(kumu pane read:*)\"]}}\n";
-        let updated = edit_permissions(text, true).expect("uninstall");
+    fn uninstall_removes_only_kumu_rules_and_prunes_empty_containers() {
+        // Preserves user allow/deny rules.
+        let mixed = "{\"permissions\":{\"deny\":[\"Bash(rm -rf:*)\"],\"allow\":[\"Bash(kumu panes)\",\"Bash(npm run test:*)\",\"Bash(kumu pane read:*)\"]}}\n";
+        let updated = edit_permissions(mixed, true).expect("uninstall");
         assert!(!updated.contains("kumu"), "{updated}");
         assert!(updated.contains("Bash(npm run test:*)"), "{updated}");
         assert!(updated.contains("Bash(rm -rf:*)"), "{updated}");
-    }
 
-    #[test]
-    fn uninstall_drops_an_allow_list_kumu_emptied() {
-        let text = "{\"permissions\":{\"allow\":[\"Bash(kumu panes)\"]}}\n";
-        let updated = edit_permissions(text, true).expect("uninstall");
-        assert!(!updated.contains("permissions"), "{updated}");
-    }
+        // Drops empty permissions object completely.
+        let kumu_only = "{\"permissions\":{\"allow\":[\"Bash(kumu panes)\"]}}\n";
+        assert!(
+            !edit_permissions(kumu_only, true)
+                .unwrap()
+                .contains("permissions")
+        );
 
-    #[test]
-    fn uninstall_keeps_a_permissions_object_with_other_keys() {
-        let text =
+        // Keeps permissions object when other keys remain, dropping only emptied allow list.
+        let with_deny =
             "{\"permissions\":{\"deny\":[\"Bash(rm -rf:*)\"],\"allow\":[\"Bash(kumu panes)\"]}}\n";
-        let updated = edit_permissions(text, true).expect("uninstall");
-        assert!(updated.contains("\"deny\""), "{updated}");
-        assert!(!updated.contains("allow"), "{updated}");
-    }
+        let kept_deny = edit_permissions(with_deny, true).unwrap();
+        assert!(kept_deny.contains("\"deny\""), "{kept_deny}");
+        assert!(!kept_deny.contains("allow"), "{kept_deny}");
 
-    #[test]
-    fn uninstall_on_a_file_without_kumu_rules_changes_nothing() {
-        let text = "{\"permissions\":{\"allow\":[\"Bash(npm ci)\"]}}\n";
-        assert_eq!(edit_permissions(text, true).expect("uninstall"), text);
+        // Untouched when no kumu rules are present.
+        let foreign = "{\"permissions\":{\"allow\":[\"Bash(npm ci)\"]}}\n";
+        assert_eq!(edit_permissions(foreign, true).unwrap(), foreign);
     }
 }

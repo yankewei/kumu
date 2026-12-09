@@ -177,7 +177,7 @@ impl KumuApp {
     pub(super) fn on_window_key_down_bubble(
         &mut self,
         event: &KeyDownEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.active_palette.is_some()
@@ -196,7 +196,7 @@ impl KumuApp {
             && event.keystroke.key == "f"
             && let Some(terminal) = self.focused_visible_terminal()
         {
-            terminal.update(cx, |terminal, cx| terminal.open_find(window, cx));
+            terminal.update(cx, |terminal, cx| terminal.open_find(cx));
             cx.stop_propagation();
         }
     }
@@ -380,18 +380,18 @@ impl KumuApp {
         cx.notify();
     }
 
-    fn toggle_theme_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_theme_mode(&mut self, cx: &mut Context<Self>) {
         let next = if KumuTheme::global(cx).mode.is_dark() {
             ThemeMode::Light
         } else {
             ThemeMode::Dark
         };
-        self.save_shortcut_setting(
-            crate::db::SETTING_THEME_MODE,
-            if next.is_dark() { "dark" } else { "light" },
-            "外观模式",
-        );
-        theme::change_mode(next, Some(window), cx);
+        if let Err(error) = theme::change_mode(next, cx) {
+            self.toast_overlay.push(ToastItem::error(
+                "settings",
+                format!("保存外观模式失败：{error}"),
+            ));
+        }
         cx.notify();
     }
 
@@ -782,7 +782,7 @@ impl KumuApp {
                 title: "关闭当前窗格".into(),
                 subtitle: None,
                 keywords: "close pane kill terminal".into(),
-                icon: PaletteIcon::Svg("icons/close.svg"),
+                icon: PaletteIcon::Svg("icons/x.svg"),
                 agent_state: None,
                 badge: None,
                 shortcut: Some("⌘⇧W"),
@@ -979,7 +979,7 @@ impl KumuApp {
                 self.focus_terminal(window, cx);
             }
             PaletteTarget::ToggleTheme => {
-                self.toggle_theme_mode(window, cx);
+                self.toggle_theme_mode(cx);
                 self.focus_terminal(window, cx);
             }
             PaletteTarget::InstallCli => {

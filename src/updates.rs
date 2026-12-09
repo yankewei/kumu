@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{App, AppContext, Context, Entity, Global, Task};
-pub use gpui_updater_core::{
-    CancelToken, CodeSigning, EngineConfig, Error, ErrorKind, GitHubSource, Release, UpdateEngine,
-    UpdateSource, UpdateStatus, Verification, Version,
+use gpui_updater_core::{
+    CancelToken, CodeSigning, EngineConfig, Error, GitHubSource, Release, UpdateEngine,
+    UpdateSource, Verification,
 };
+pub use gpui_updater_core::{ErrorKind, UpdateStatus, Version};
 
 struct GlobalUpdater(Entity<Updater>);
 impl Global for GlobalUpdater {}
@@ -204,7 +205,7 @@ impl Updater {
         }));
     }
 
-    pub fn cancel(&mut self, _cx: &mut Context<Self>) {
+    pub fn cancel(&mut self) {
         if let Some(cancel) = &self.cancel {
             cancel.cancel();
         }

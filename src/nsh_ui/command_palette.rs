@@ -203,25 +203,11 @@ mod view {
     use crate::agent::AgentState;
     use crate::nsh_ui::assets::{agent_logo, icon_svg};
     use crate::nsh_ui::components::meta_text;
-    use crate::nsh_ui::theme::{
-        TOKEN_LINK, TOKEN_SUCCESS, TOKEN_WARNING, kumu_color, text_xs_size,
-    };
+    use crate::nsh_ui::theme::{link_color, success_color, text_xs_size, warning_color};
 
     #[derive(Clone, Debug, PartialEq, Props)]
     pub(super) struct PaletteRootProps {
         pub(super) mount_id: Prop<u64>,
-    }
-
-    fn link_color() -> AdaptiveColor {
-        kumu_color(TOKEN_LINK, |t| t.primary)
-    }
-
-    fn warning_color() -> AdaptiveColor {
-        kumu_color(TOKEN_WARNING, |t| t.destructive)
-    }
-
-    fn success_color() -> AdaptiveColor {
-        kumu_color(TOKEN_SUCCESS, |t| t.primary)
     }
 
     fn render_state_pill(state: AgentState) -> AnyElement {
@@ -670,9 +656,11 @@ mod tests {
         assert!(filter_items(&items, "不存在的关键词").is_empty());
     }
 
-    #[test]
-    fn command_palette_renders_filters_and_emits_selection_headlessly() {
-        let (tx, mut rx) = unbounded::<PaletteOutcome>();
+    fn start_palette() -> (
+        nsh_testing::Headless,
+        futures::channel::mpsc::UnboundedReceiver<PaletteOutcome>,
+    ) {
+        let (tx, rx) = unbounded::<PaletteOutcome>();
         let mount_id = MOUNTS.register(PaletteMount {
             items: sample_items(),
             outcome_tx: tx,
@@ -688,43 +676,27 @@ mod tests {
             nsh_core::Points(800.0),
         ))
         .expect("set viewport");
-
-        app.wait_for("活动 Agent").expect("section header renders");
-        app.wait_for("修复测试").expect("agent row renders");
-        app.wait_for("打开设置").expect("action row renders");
-
-        app.press("打开设置").expect("click action item");
-        assert_eq!(
-            rx.try_recv().ok(),
-            Some(PaletteOutcome::Selected(PaletteTarget::OpenSettings))
-        );
+        (app, rx)
     }
 
     #[test]
-    fn command_palette_keyboard_moves_and_chooses_without_native_filtering() {
-        let (tx, mut rx) = unbounded::<PaletteOutcome>();
-        let mount_id = MOUNTS.register(PaletteMount {
-            items: sample_items(),
-            outcome_tx: tx,
-        });
-        let root =
-            nsh_core::element::Root::new::<view::PaletteRoot>(move || view::PaletteRootProps {
-                mount_id: mount_id.into(),
-            });
-        let mut app =
-            nsh_testing::Headless::start(EngineConfig::new(root)).expect("start palette NSH");
-        app.set_viewport(nsh_core::Size::new(
-            nsh_core::Points(1200.0),
-            nsh_core::Points(800.0),
-        ))
-        .expect("set viewport");
+    fn command_palette_renders_and_handles_keyboard_and_click_selection() {
+        let (mut app, mut rx) = start_palette();
+        app.wait_for("活动 Agent").expect("section header renders");
         app.wait_for("修复测试").expect("agent row renders");
-
         app.press_key("down").expect("move the highlight down");
         app.press_key("enter").expect("choose the highlighted row");
         assert_eq!(
             rx.try_recv().ok(),
             Some(PaletteOutcome::Selected(PaletteTarget::SelectProject(1)))
+        );
+
+        let (mut app, mut rx) = start_palette();
+        app.wait_for("打开设置").expect("action row renders");
+        app.press("打开设置").expect("click action item");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(PaletteOutcome::Selected(PaletteTarget::OpenSettings))
         );
     }
 }

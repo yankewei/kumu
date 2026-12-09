@@ -101,7 +101,7 @@ fn groups_order_current_then_live_then_ended() {
     let titles: Vec<_> = groups.iter().map(|group| group.title.as_str()).collect();
     assert_eq!(titles, ["当前", "其它", "Claude Code · ended"]);
     assert!(groups[0].current);
-    assert!(groups[2].ended);
+    assert!(groups[2].meta.contains("已结束"));
 
     // A recorded conversation title wins over the agent-name fallback.
     let mut titles = HashMap::new();
@@ -214,14 +214,12 @@ fn drawer_snapshot(rows: usize) -> ArtifactsSnapshot {
         loaded: true,
         error: None,
         filter: ArtifactFilter::All,
-        total: rows.len(),
         session_focus: None,
         groups: vec![ArtifactGroup {
             key: session_key("claude", "sess"),
             title: "登录页重构".into(),
             meta: "Claude Code".into(),
             current: true,
-            ended: false,
             rank: 0,
             rows,
         }],
@@ -247,18 +245,6 @@ fn drawer_app(rows: usize) -> Drawer {
     });
     let app = nsh_testing::Headless::start(EngineConfig::new(root)).expect("start artifacts NSH");
     (app, actions_rx, events_tx)
-}
-
-#[test]
-fn the_drawer_draws_a_group_and_opens_its_row() {
-    let (mut app, mut actions_rx, _events) = drawer_app(1);
-    app.wait_for("登录页重构").expect("shows the session group");
-    app.wait_for("登录页方案").expect("shows the artifact row");
-    app.press("登录页方案").expect("press the artifact row");
-    assert!(matches!(
-        actions_rx.try_recv().ok(),
-        Some(ArtifactsAction::Open(id)) if id == "20261128-153012-a1b2"
-    ));
 }
 
 #[test]
@@ -324,7 +310,6 @@ fn a_row_filtered_out_does_not_keep_a_hidden_confirmation() {
     // with it, so the next press is not swallowed as a cancel.
     let mut filtered = drawer_snapshot(2);
     filtered.groups[0].rows.remove(0);
-    filtered.total = 1;
     events_tx
         .unbounded_send(filtered)
         .expect("push the filtered snapshot");

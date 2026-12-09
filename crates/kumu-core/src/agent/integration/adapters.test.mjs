@@ -6,7 +6,6 @@ import { syncBuiltinESMExports } from "node:module";
 import { notify, notifySession, notifyTitle } from "./notify.js";
 import piExtension from "./pi.js";
 import openCode from "./opencode/tui.js";
-import { KumuNotifications } from "./opencode-v1.js";
 
 // Capture only the external PTY side effect; run the real event adapters.
 const originals = {
@@ -297,42 +296,14 @@ test("OpenCode 2 stays silent for a session it cannot place in a directory", () 
   cleanup();
 });
 
-test("OpenCode 1 distinguishes completion, questions, permissions and failures", async () => {
-  messages = [];
-  const adapter = await KumuNotifications({ client: { session: {
-    get: async () => ({ data: {} }),
-  } } });
-  const emit = (type, properties = {}) => adapter.event({ event: { type, properties: { sessionID: "root", ...properties } } });
-  await emit("session.idle");
-  assert.equal(messages.length, 0, "startup idle is not a completed task");
-  await emit("session.status", { status: { type: "busy" } });
-  await emit("session.idle");
-  await emit("permission.asked");
-  await emit("question.asked");
-  await emit("session.status", { status: { type: "busy" } });
-  await emit("session.error");
-  await emit("session.idle");
-  assert.equal(visible().length, 4);
-  assert.match(visible()[0], /已完成/);
-  assert.match(visible()[3], /失败/);
-  assert.ok(statuses().some((message) => message.includes("kumu-status:waiting:permission")));
-  assert.ok(statuses().some((message) => message.includes("kumu-status:waiting:input")));
-  assert.equal(
-    messages.filter((message) => message.includes("kumu-session:root")).length,
-    6,
-    "root starts, completions, prompts and failures all report the conversation",
-  );
-});
-
-test("globally installed integrations leave other terminals untouched", async () => {
+test("globally installed integrations leave other terminals untouched", () => {
   delete process.env.KUMU_TERMINAL;
   try {
     piExtension({ on: () => assert.fail("registered outside Kumu") });
     openCode.setup({ data: { on: () => assert.fail("registered outside Kumu") } });
-    assert.deepEqual(await KumuNotifications({}), {});
   } finally {
     process.env.KUMU_TERMINAL = "1";
-delete process.env.KUMU_SESSION_TOKEN;
+    delete process.env.KUMU_SESSION_TOKEN;
   }
 });
 

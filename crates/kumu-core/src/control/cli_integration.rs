@@ -167,12 +167,12 @@ fn run_status(json_out: bool) -> i32 {
                 json!({
                     "agent": id,
                     "installed": is_installed,
-                    "notify": format_status_json(&detail.notify),
+                    "notify": format_status_text(&detail.notify),
                     "permissions": detail
                         .permissions
                         .as_ref()
-                        .map_or(Value::Null, |result| Value::String(format_status_json(result))),
-                    "skills": format_status_json(&detail.skills),
+                        .map_or(Value::Null, |result| Value::String(format_status_text(result))),
+                    "skills": format_status_text(&detail.skills),
                 })
             })
             .collect();
@@ -231,14 +231,9 @@ fn format_status_text(result: &Result<Status, String>) -> String {
     }
 }
 
-fn format_status_json(result: &Result<Status, String>) -> String {
-    format_status_text(result)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::integration::IntegrationDetail;
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|v| (*v).to_string()).collect()
@@ -282,29 +277,5 @@ mod tests {
             format_outcome(&outcome),
             "notify ok, skills failed: conflict"
         );
-    }
-
-    #[test]
-    fn detail_detects_any_active_or_broken_component() {
-        let empty = IntegrationDetail {
-            notify: Ok(Status::Missing),
-            permissions: None,
-            skills: Ok(Status::Missing),
-        };
-        assert!(!empty.has_any_registration());
-
-        let skills_only = IntegrationDetail {
-            notify: Ok(Status::Missing),
-            permissions: None,
-            skills: Ok(Status::Registered),
-        };
-        assert!(skills_only.has_any_registration());
-
-        let broken_notify = IntegrationDetail {
-            notify: Err("invalid json".into()),
-            permissions: None,
-            skills: Ok(Status::Missing),
-        };
-        assert!(broken_notify.has_any_registration());
     }
 }

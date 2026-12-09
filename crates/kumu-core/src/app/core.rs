@@ -941,14 +941,6 @@ impl WorkspaceCore {
         self.terms.get(self.pane_term.get(&pane)?)
     }
 
-    fn live_term_for_pane(&self, pane: u64) -> Option<&LiveTerm> {
-        self.shown_term(pane).or_else(|| {
-            self.terms
-                .values()
-                .find(|live| live.pane.is_none() && live.parked_for == Some(pane))
-        })
-    }
-
     pub fn terminal_snapshot(&self, pane: u64) -> Option<Snapshot> {
         self.shown_term(pane).map(|live| live.term.snapshot())
     }
@@ -1087,12 +1079,12 @@ impl WorkspaceCore {
     /// A pane's terminal, whether the project is showing or the process is
     /// parked behind another project.
     pub fn terminal_for_pane(&self, pane: u64) -> Option<Term> {
-        self.live_term_for_pane(pane).map(|live| live.term.clone())
+        self.live_for_pane(pane).map(|live| live.term.clone())
     }
 
     /// Clear retained OSC 7501 status records for `pane`'s live terminal.
     pub fn reset_terminal_program_status(&self, pane: u64) {
-        if let Some(live) = self.live_term_for_pane(pane) {
+        if let Some(live) = self.live_for_pane(pane) {
             live.term.reset_program_status();
         }
     }
@@ -1723,8 +1715,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        LiveTerm, ProjectPick, WorkspaceCore, first_run_dir_from, project_name,
-        resolve_project_pick, terminal_evictions,
+        LiveTerm, ProjectPick, WorkspaceCore, first_run_dir_from, resolve_project_pick,
+        terminal_evictions,
     };
     use crate::agent::launch::PaneLaunch;
     use crate::db::Project;
@@ -1786,27 +1778,6 @@ mod tests {
             .expect("same project");
         assert_eq!(again, id);
         assert_eq!(core.projects().len(), 1, "no duplicate row");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_subdirectory_of_a_known_project_adds_nothing() {
-        let dir = test_dir("known-project");
-        let repo = dir.join("repo");
-        let sub = repo.join("crates/app");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(&sub).unwrap();
-        let mut core = WorkspaceCore::in_memory();
-        let mut events = Vec::new();
-        let existing = core
-            .add_project(repo.to_str().unwrap(), &mut events)
-            .expect("add project");
-
-        let found = core
-            .note_terminal_directory(sub.to_str().unwrap(), &mut events)
-            .expect("covered by project");
-        assert_eq!(found, existing);
-        assert_eq!(core.projects().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1972,21 +1943,12 @@ mod tests {
     }
 
     #[test]
-    fn a_fifth_terminal_stops_the_least_recently_shown_parked_one() {
+    fn terminal_evictions_stop_lru_parked_terminals_but_never_visible_ones() {
         assert!(terminal_evictions(&[1, 2, 3], 3, 4).is_empty());
         assert_eq!(terminal_evictions(&[1, 2, 3, 4], 4, 4), vec![1]);
         assert_eq!(terminal_evictions(&[1, 2, 3, 4, 5], 5, 4), vec![1, 2]);
-    }
-
-    /// With every process on screen there is no parked candidate; the cap has
-    /// to give way, because stopping a visible pane's terminal would leave the
-    /// pane alive but dead to input.
-    #[test]
-    fn a_visible_pane_is_never_evicted() {
         assert!(terminal_evictions(&[], 12, 12).is_empty());
         assert!(terminal_evictions(&[], 40, 12).is_empty());
-        // One parked terminal is stopped even when many visible ones put the
-        // total far over the cap.
         assert_eq!(terminal_evictions(&[7], 40, 12), vec![7]);
     }
 
@@ -2012,19 +1974,17 @@ mod tests {
     }
 
     #[test]
-    fn a_first_run_project_is_named_after_its_folder() {
-        assert_eq!(project_name(Path::new("/repo/kumu")), "kumu");
-        assert_eq!(project_name(Path::new("/")), "kumu", "no folder name");
-    }
-
-    /// Picking a folder that is already a project selects it rather than
-    /// inserting a duplicate row.
-    #[test]
-    fn resolve_project_pick_selects_an_existing_folder() {
+    fn resolve_project_pick_reuses_existing_and_names_new_folder() {
         let projects = vec![project(1, "/repo/a"), project(2, "/repo/b")];
         assert_eq!(
             resolve_project_pick(&projects, "/repo/b"),
             ProjectPick::Existing(2)
+        );
+        assert_eq!(
+            resolve_project_pick(&projects, "/repo/kumu"),
+            ProjectPick::New {
+                name: "kumu".to_string()
+            }
         );
     }
 
@@ -2051,18 +2011,6 @@ mod tests {
         assert_eq!(super::project_for_path(&projects, &dir.join("other")), None);
 
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A folder not seen before is a new project named after itself.
-    #[test]
-    fn resolve_project_pick_names_a_new_folder_after_itself() {
-        let projects = vec![project(1, "/repo/a")];
-        assert_eq!(
-            resolve_project_pick(&projects, "/repo/kumu"),
-            ProjectPick::New {
-                name: "kumu".to_string()
-            }
-        );
     }
 
     #[test]

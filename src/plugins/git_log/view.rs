@@ -17,7 +17,7 @@ use super::{
 use crate::git::{Commit, WorkingTreeDiffScope};
 use crate::nsh_ui::assets::icon_svg;
 use crate::nsh_ui::components::{kumu_segmented_tab, kumu_segmented_tabs, meta_text};
-use crate::nsh_ui::theme::{TOKEN_LINK, TOKEN_SUCCESS, TOKEN_WARNING, kumu_color, text_xs_size};
+use crate::nsh_ui::theme::{link_color, success_color, text_xs_size, warning_color};
 
 #[derive(Clone, Debug, PartialEq, Props)]
 pub(super) struct GitLogRootProps {
@@ -28,18 +28,6 @@ fn send_action(tx: &Option<UnboundedSender<GitPanelAction>>, action: GitPanelAct
     if let Some(tx) = tx {
         let _ = tx.unbounded_send(action);
     }
-}
-
-fn link_color() -> AdaptiveColor {
-    kumu_color(TOKEN_LINK, |t| t.primary)
-}
-
-fn warning_color() -> AdaptiveColor {
-    kumu_color(TOKEN_WARNING, |t| t.destructive)
-}
-
-fn success_color() -> AdaptiveColor {
-    kumu_color(TOKEN_SUCCESS, |t| t.primary)
 }
 
 fn status_color(status: char) -> AdaptiveColor {
@@ -415,7 +403,6 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
                             None => parent_dir(&change.path).to_string(),
                         };
                         let status = change.status;
-                        let mark = list_marks.mark(&PatchKey::change(project_id, change));
                         let clicked = change.clone();
                         let tx = tx.clone();
 
@@ -460,9 +447,6 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
                                     .min_w_0()
                                     .app_class("truncate"),
                             );
-                        }
-                        if let Some(mark_el) = render_mark(mark) {
-                            row_el = row_el.child(mark_el);
                         }
                         row_el.into_element()
                     }

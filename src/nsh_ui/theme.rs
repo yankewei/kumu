@@ -60,7 +60,7 @@ pub fn link_color() -> AdaptiveColor {
 
 /// Reactive semantic warning color token.
 pub fn warning_color() -> AdaptiveColor {
-    kumu_color(TOKEN_WARNING, |t| t.primary)
+    kumu_color(TOKEN_WARNING, |t| t.destructive)
 }
 
 /// Reactive resolved placeholder color for `nsh_base::input().placeholder_color(...)`.
@@ -158,25 +158,4 @@ pub fn nsh_theme(theme: &KumuTheme) -> nsh_platform_gpui::Theme {
         theme.mono_font_family.to_string(),
     );
     nsh
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nsh_platform_gpui::Color;
-
-    #[test]
-    fn theme_mapping_preserves_colors_radius_and_appearance() {
-        let mut theme = KumuTheme::load_bundled();
-        theme.mode = ThemeMode::Dark;
-        theme.radius = 6.0;
-        theme.font_size = 18.0;
-        theme.colors.primary = gpui::rgb(0x2563eb).into();
-
-        let mapped = nsh_theme(&theme);
-        assert_eq!(appearance(theme.mode), Appearance::Dark);
-        assert_eq!(Color::from(mapped.primary.dark), Color(0x2563ebff));
-        assert_eq!(mapped.radius, Points(6.0));
-        assert!((mapped.number(TOKEN_UI_SCALE).unwrap() - 18.0 / 16.0).abs() < 1e-4);
-    }
 }

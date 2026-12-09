@@ -97,26 +97,12 @@ pub(super) mod view {
     use crate::nsh_ui::components::{
         ControlTone, kumu_icon_button, kumu_list_button, kumu_tooltip, meta_text,
     };
-    use crate::nsh_ui::theme::{
-        TOKEN_LINK, TOKEN_SUCCESS, TOKEN_WARNING, kumu_color, text_xs_size,
-    };
+    use crate::nsh_ui::theme::{link_color, success_color, text_xs_size, warning_color};
 
     fn send(tx: &Option<UnboundedSender<SidebarAction>>, action: SidebarAction) {
         if let Some(tx) = tx {
             let _ = tx.unbounded_send(action);
         }
-    }
-
-    fn link_color() -> AdaptiveColor {
-        kumu_color(TOKEN_LINK, |t| t.primary)
-    }
-
-    fn warning_color() -> AdaptiveColor {
-        kumu_color(TOKEN_WARNING, |t| t.destructive)
-    }
-
-    fn success_color() -> AdaptiveColor {
-        kumu_color(TOKEN_SUCCESS, |t| t.primary)
     }
 
     fn agent_state_color(state: Option<AgentState>) -> AdaptiveColor {

@@ -70,7 +70,6 @@ pub(super) struct ArtifactGroup {
     pub(super) title: String,
     pub(super) meta: String,
     pub(super) current: bool,
-    pub(super) ended: bool,
     /// Current session, other live sessions, ended sessions.
     pub(super) rank: u8,
     pub(super) rows: Vec<ArtifactRow>,
@@ -91,7 +90,6 @@ pub(super) struct ArtifactsSnapshot {
     pub(super) error: Option<String>,
     pub(super) filter: ArtifactFilter,
     pub(super) groups: Vec<ArtifactGroup>,
-    pub(super) total: usize,
     pub(super) session_focus: Option<SessionFocus>,
 }
 
@@ -413,7 +411,6 @@ impl ArtifactsPanel {
             error: self.error.clone(),
             filter: self.filter,
             groups,
-            total: self.artifacts.len(),
             session_focus: self.session_focus.clone(),
         }
     }
@@ -572,7 +569,6 @@ pub(super) fn group_artifacts(
             title,
             meta: parts.join(" · "),
             current,
-            ended: !live,
             rank,
             rows: Vec::new(),
         });

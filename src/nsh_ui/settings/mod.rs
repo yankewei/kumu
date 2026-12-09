@@ -401,13 +401,12 @@ impl SettingsWindow {
         match action {
             SettingsAction::CloseWindow => window.remove_window(),
             SettingsAction::SetDarkMode(dark) => {
-                theme::change_mode(
+                let _ = theme::change_mode(
                     if dark {
                         ThemeMode::Dark
                     } else {
                         ThemeMode::Light
                     },
-                    Some(window),
                     cx,
                 );
             }
@@ -533,7 +532,7 @@ impl SettingsWindow {
                 }
             }
             SettingsAction::ToggleIntegration { agent, remove } => {
-                self.change_integration(agent, remove, window, cx);
+                self.change_integration(agent, remove, cx);
             }
             SettingsAction::InstallCli => {
                 self.change_cli_install(false, cx);
@@ -547,7 +546,7 @@ impl SettingsWindow {
                         .update(cx, |updater, cx| updater.download_and_install(cx));
                 }
                 UpdateStatus::Downloading { .. } => {
-                    self.updater.update(cx, |updater, cx| updater.cancel(cx));
+                    self.updater.update(cx, |updater, _| updater.cancel());
                 }
                 UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Errored(_) => {
                     self.updater.update(cx, |updater, cx| updater.check(cx));
@@ -570,13 +569,7 @@ impl SettingsWindow {
         }
     }
 
-    fn change_integration(
-        &mut self,
-        agent: &'static str,
-        remove: bool,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn change_integration(&mut self, agent: &'static str, remove: bool, cx: &mut Context<Self>) {
         if self.integration_busy.is_some() {
             return;
         }
@@ -623,7 +616,7 @@ impl SettingsWindow {
 
     /// Open the update card from the main window's persistent notice.
     /// A ready-to-restart notice also opens the confirmation dialog.
-    pub fn show_updates(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show_updates(&mut self, cx: &mut Context<Self>) {
         let prompt_restart = matches!(self.updater.read(cx).status(), UpdateStatus::Staged(_));
         let _ = self
             .events_tx
@@ -740,27 +733,33 @@ mod tests {
         }
     }
 
-    #[test]
-    fn settings_nsh_navigation_toggles_and_restart_dialog() {
+    fn start_settings() -> (
+        nsh_testing::Headless,
+        UnboundedSender<HostEvent>,
+        UnboundedReceiver<SettingsAction>,
+    ) {
         let (events_tx, events_rx) = unbounded::<HostEvent>();
-        let (actions_tx, mut actions_rx) = unbounded::<SettingsAction>();
+        let (actions_tx, actions_rx) = unbounded::<SettingsAction>();
         let mount_id = MOUNTS.register(SettingsMount {
             initial: test_initial_state(),
             events_rx,
             actions_tx,
         });
-
         let root =
             nsh_core::element::Root::new::<view::SettingsRoot>(move || view::SettingsRootProps {
                 mount_id: mount_id.into(),
             });
         let mut app =
             nsh_testing::Headless::start(EngineConfig::new(root)).expect("start settings NSH");
-
         app.wait_for("编码 Agent").expect("providers page renders");
-
-        // Switch to General page and toggle dark mode.
         app.press("通用").expect("switch to General tab");
+        (app, events_tx, actions_rx)
+    }
+
+    #[test]
+    fn settings_nsh_general_toggles_updates_and_cli_install() {
+        let (mut app, events_tx, mut actions_rx) = start_settings();
+
         app.wait_for("深色外观").expect("general card renders");
         app.press("深色外观").expect("toggle dark mode");
         assert_eq!(
@@ -768,45 +767,49 @@ mod tests {
             Some(SettingsAction::SetDarkMode(true))
         );
 
-        // Push Staged update from host and verify confirmation modal opens.
+        // Staged update opens confirmation modal.
         let staged = UpdateSnapshot::from_status(&UpdateStatus::Staged(
             crate::updates::Version::new(0, 2, 0),
         ));
         events_tx
             .unbounded_send(HostEvent::UpdaterStatus(staged))
             .expect("send staged status");
-        app.wait_for("版本 0.2.0 已安装，重启后生效。")
-            .expect("updates card reflects staged version");
+        app.wait_for("重启更新").expect("staged action renders");
         app.press("重启更新").expect("open restart confirmation");
         app.wait_for("重启以完成更新")
             .expect("restart confirmation dialog opens");
+        app.press("取消").expect("close restart confirmation");
+
+        // CLI install & uninstall transitions.
+        events_tx
+            .unbounded_send(HostEvent::CliStatus(CliInstallStatus::NotInstalled {
+                target_dir: std::path::PathBuf::from("/opt/homebrew/bin"),
+                requires_admin: false,
+            }))
+            .expect("send not installed");
+        app.wait_for("安装").expect("install button renders");
+        app.press("安装").expect("press install button");
+        assert_eq!(actions_rx.try_recv().ok(), Some(SettingsAction::InstallCli));
+
+        events_tx
+            .unbounded_send(HostEvent::CliStatus(CliInstallStatus::Installed {
+                link_path: std::path::PathBuf::from("/opt/homebrew/bin/kumu"),
+            }))
+            .expect("send installed");
+        app.wait_for("已安装").expect("installed pill renders");
+        app.press("卸载").expect("press uninstall button");
+        assert_eq!(
+            actions_rx.try_recv().ok(),
+            Some(SettingsAction::UninstallCli)
+        );
     }
 
     #[test]
-    fn settings_nsh_terminal_theme_picker_syncs_both_ways() {
-        let (events_tx, events_rx) = unbounded::<HostEvent>();
-        let (actions_tx, mut actions_rx) = unbounded::<SettingsAction>();
-        let mount_id = MOUNTS.register(SettingsMount {
-            initial: test_initial_state(),
-            events_rx,
-            actions_tx,
-        });
+    fn settings_nsh_terminal_theme_and_font_pickers_sync_both_ways() {
+        let (mut app, events_tx, mut actions_rx) = start_settings();
 
-        let root =
-            nsh_core::element::Root::new::<view::SettingsRoot>(move || view::SettingsRootProps {
-                mount_id: mount_id.into(),
-            });
-        let mut app =
-            nsh_testing::Headless::start(EngineConfig::new(root)).expect("start settings NSH");
-
-        app.wait_for("编码 Agent").expect("providers page renders");
-        app.press("通用").expect("switch to General tab");
         app.wait_for("终端外观")
             .expect("terminal theme row renders");
-        app.wait_for("跟随应用外观")
-            .expect("default terminal theme label renders");
-
-        // UI -> Host: selecting a preset updates the trigger and emits SetTerminalTheme.
         app.press("终端外观").expect("open terminal theme picker");
         app.wait_for("Tokyo Night")
             .expect("terminal theme presets render");
@@ -817,7 +820,6 @@ mod tests {
             Some(SettingsAction::SetTerminalTheme(TerminalTheme::TokyoNight))
         );
 
-        // Host -> UI: external terminal theme updates reflect back into the picker.
         events_tx
             .unbounded_send(HostEvent::TerminalThemeChanged(
                 TerminalTheme::SolarizedLight,
@@ -826,7 +828,6 @@ mod tests {
         app.wait_for("Solarized Light")
             .expect("picker reflects host terminal theme update");
 
-        // Terminal font family & size pickers emit independent settings actions.
         app.press("终端字体").expect("open terminal font picker");
         app.wait_for("Menlo").expect("terminal font options render");
         app.press("Menlo").expect("select Menlo terminal font");
@@ -842,51 +843,6 @@ mod tests {
         assert_eq!(
             actions_rx.try_recv().ok(),
             Some(SettingsAction::SetTermFontSize(15))
-        );
-    }
-
-    #[test]
-    fn settings_nsh_cli_install_card_emits_install_and_uninstall_actions() {
-        let (events_tx, events_rx) = unbounded::<HostEvent>();
-        let (actions_tx, mut actions_rx) = unbounded::<SettingsAction>();
-        let mount_id = MOUNTS.register(SettingsMount {
-            initial: test_initial_state(),
-            events_rx,
-            actions_tx,
-        });
-
-        let root =
-            nsh_core::element::Root::new::<view::SettingsRoot>(move || view::SettingsRootProps {
-                mount_id: mount_id.into(),
-            });
-        let mut app =
-            nsh_testing::Headless::start(EngineConfig::new(root)).expect("start settings NSH");
-
-        app.wait_for("编码 Agent").expect("providers page renders");
-        app.press("通用").expect("switch to General tab");
-        app.wait_for("命令行工具").expect("cli card renders");
-
-        events_tx
-            .unbounded_send(HostEvent::CliStatus(CliInstallStatus::NotInstalled {
-                target_dir: std::path::PathBuf::from("/opt/homebrew/bin"),
-                requires_admin: false,
-            }))
-            .expect("send not installed");
-        app.wait_for("将 kumu 命令链接到 /opt/homebrew/bin/kumu，方便在任意终端控制窗格。")
-            .expect("install target renders");
-        app.press("安装").expect("press install button");
-        assert_eq!(actions_rx.try_recv().ok(), Some(SettingsAction::InstallCli));
-
-        events_tx
-            .unbounded_send(HostEvent::CliStatus(CliInstallStatus::Installed {
-                link_path: std::path::PathBuf::from("/opt/homebrew/bin/kumu"),
-            }))
-            .expect("send installed");
-        app.wait_for("已安装").expect("installed pill renders");
-        app.press("卸载").expect("press uninstall button");
-        assert_eq!(
-            actions_rx.try_recv().ok(),
-            Some(SettingsAction::UninstallCli)
         );
     }
 }

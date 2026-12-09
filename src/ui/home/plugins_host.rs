@@ -184,6 +184,51 @@ impl KumuApp {
         ))
     }
 
+    fn build_pane_target(
+        &self,
+        workspace: &crate::app::Workspace,
+        pane: PaneId,
+        ordinal: usize,
+        tab_name: String,
+        focused: bool,
+    ) -> PaneTarget {
+        let agent_entry = self.agent_status.get(&pane);
+        let agent = agent_entry.map(|entry| entry.agent.clone()).or_else(|| {
+            match self.launches.get(&pane) {
+                Some(PaneLaunch::Agent { agent, .. }) => Some(agent.clone()),
+                _ => None,
+            }
+        });
+        let state = agent_entry.and_then(|entry| entry.state);
+        let unseen = agent_entry.is_some_and(|entry| entry.unseen);
+        // A reported conversation is identity, not just a resume plan
+        // (`KumuApp::pane_conversation`): a shell pane running an agent
+        // with auto-resume off still belongs to that session here.
+        let agent_session_id = self.pane_conversation(pane).map(|(_, session)| session);
+        let title = agent_entry
+            .map(AgentEntry::display_title)
+            .filter(|label| !label.is_empty())
+            .or_else(|| {
+                workspace
+                    .terminal_handle(pane.0)
+                    .map(|term| term.label())
+                    .filter(|label| !label.is_empty())
+            })
+            .or_else(|| agent.as_deref().and_then(agent_display_name))
+            .unwrap_or_else(|| "终端".to_string());
+        PaneTarget {
+            pane: pane.0,
+            ordinal,
+            tab_name,
+            title,
+            agent,
+            agent_session_id,
+            state,
+            focused,
+            unseen,
+        }
+    }
+
     /// The panes a plugin may hand text to, in layout order. For agent panes,
     /// uses `AgentEntry::display_title()` alongside the agent id and live status.
     pub(super) fn plugin_panes(&self, project: i64, cx: &App) -> Vec<PaneTarget> {
@@ -201,41 +246,13 @@ impl KumuApp {
             .into_iter()
             .enumerate()
             .map(|(index, pane)| {
-                let agent_entry = self.agent_status.get(&pane);
-                let agent = agent_entry.map(|entry| entry.agent.clone()).or_else(|| {
-                    match self.launches.get(&pane) {
-                        Some(PaneLaunch::Agent { agent, .. }) => Some(agent.clone()),
-                        _ => None,
-                    }
-                });
-                let state = agent_entry.and_then(|entry| entry.state);
-                let unseen = agent_entry.is_some_and(|entry| entry.unseen);
-                // A reported conversation is identity, not just a resume plan
-                // (`KumuApp::pane_conversation`): a shell pane running an agent
-                // with auto-resume off still belongs to that session here.
-                let agent_session_id = self.pane_conversation(pane).map(|(_, session)| session);
-                let title = agent_entry
-                    .map(AgentEntry::display_title)
-                    .filter(|label| !label.is_empty())
-                    .or_else(|| {
-                        workspace
-                            .terminal_handle(pane.0)
-                            .map(|term| term.label())
-                            .filter(|label| !label.is_empty())
-                    })
-                    .or_else(|| agent.as_deref().and_then(agent_display_name))
-                    .unwrap_or_else(|| "终端".to_string());
-                PaneTarget {
-                    pane: pane.0,
-                    ordinal: index + 1,
-                    tab_name: tab_name.clone(),
-                    title,
-                    agent,
-                    agent_session_id,
-                    state,
-                    focused: pane == focused,
-                    unseen,
-                }
+                self.build_pane_target(
+                    workspace,
+                    pane,
+                    index + 1,
+                    tab_name.clone(),
+                    pane == focused,
+                )
             })
             .collect()
     }
@@ -253,41 +270,13 @@ impl KumuApp {
             let tab_name = Self::tab_name(tabs, tab_idx);
             let is_active_tab = tab_idx == active_tab && self.selected == Some(project);
             for (index, pane) in tab.layout.panes().into_iter().enumerate() {
-                let agent_entry = self.agent_status.get(&pane);
-                let agent = agent_entry.map(|entry| entry.agent.clone()).or_else(|| {
-                    match self.launches.get(&pane) {
-                        Some(PaneLaunch::Agent { agent, .. }) => Some(agent.clone()),
-                        _ => None,
-                    }
-                });
-                let state = agent_entry.and_then(|entry| entry.state);
-                let unseen = agent_entry.is_some_and(|entry| entry.unseen);
-                // A reported conversation is identity, not just a resume plan
-                // (`KumuApp::pane_conversation`): a shell pane running an agent
-                // with auto-resume off still belongs to that session here.
-                let agent_session_id = self.pane_conversation(pane).map(|(_, session)| session);
-                let title = agent_entry
-                    .map(AgentEntry::display_title)
-                    .filter(|label| !label.is_empty())
-                    .or_else(|| {
-                        workspace
-                            .terminal_handle(pane.0)
-                            .map(|term| term.label())
-                            .filter(|label| !label.is_empty())
-                    })
-                    .or_else(|| agent.as_deref().and_then(agent_display_name))
-                    .unwrap_or_else(|| "终端".to_string());
-                out.push(PaneTarget {
-                    pane: pane.0,
-                    ordinal: index + 1,
-                    tab_name: tab_name.clone(),
-                    title,
-                    agent,
-                    agent_session_id,
-                    state,
-                    focused: is_active_tab && pane == tab.focused,
-                    unseen,
-                });
+                out.push(self.build_pane_target(
+                    workspace,
+                    pane,
+                    index + 1,
+                    tab_name.clone(),
+                    is_active_tab && pane == tab.focused,
+                ));
             }
         }
         out
@@ -428,7 +417,7 @@ impl KumuApp {
                 let target_pane = self.focused.0;
                 self.focus_terminal(window, cx);
                 if !context_prompt.trim().is_empty() {
-                    self.paste_when_agent_ready(target_pane, &context_prompt, false, cx);
+                    self.paste_when_agent_ready(target_pane, &context_prompt, cx);
                 }
             }
             SessionOpenRequest::NewAgentSplit { project_id, agent } => {
@@ -858,13 +847,7 @@ impl KumuApp {
     /// Paste `text` into an agent pane once its TUI has drawn, mirroring what
     /// the control channel does for `kumu pane split --prompt`. Used for
     /// handoff so a slow agent start does not eat the prompt.
-    pub(super) fn paste_when_agent_ready(
-        &self,
-        pane: u64,
-        text: &str,
-        submit: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn paste_when_agent_ready(&self, pane: u64, text: &str, cx: &mut Context<Self>) {
         let pane = PaneId(pane);
         let text = text.to_string();
         cx.spawn(async move |this, cx| {
@@ -902,15 +885,6 @@ impl KumuApp {
                     return;
                 };
                 term.paste(text.as_str());
-                if submit {
-                    term.key(KeyInput {
-                        key: "enter".into(),
-                        key_char: Some("\r".into()),
-                        shift: false,
-                        control: false,
-                        alt: false,
-                    });
-                }
             });
         })
         .detach();

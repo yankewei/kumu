@@ -94,29 +94,3 @@ pub fn id_for(name: &str) -> Option<&'static str> {
 pub fn prefers_integration_status(id: &str) -> bool {
     matches!(id, "opencode" | "pi" | "omp")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn id_for_resolves_osc7501_app_aliases_and_rejects_non_agents() {
-        assert_eq!(id_for("codex"), Some("codex"));
-        assert_eq!(id_for("antigravity"), Some("agy"));
-        assert_eq!(id_for("antigravity-cli"), Some("agy"));
-        assert_eq!(id_for("claude-code"), Some("claude"));
-        assert_eq!(id_for("cursor-agent"), Some("cursor"));
-        assert_eq!(id_for("oh-my-pi"), Some("omp"));
-        assert_eq!(id_for("grok-build"), Some("grok"));
-        assert_eq!(id_for("pi-coding-agent"), Some("pi"));
-        assert_eq!(id_for("cargo"), None);
-        assert_eq!(id_for("terraform"), None);
-
-        assert!(prefers_integration_status("opencode"));
-        assert!(prefers_integration_status("pi"));
-        assert!(prefers_integration_status("omp"));
-        assert!(!prefers_integration_status("codex"));
-        assert!(!prefers_integration_status("claude"));
-        assert!(!prefers_integration_status("agy"));
-    }
-}

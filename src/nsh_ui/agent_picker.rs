@@ -386,35 +386,7 @@ mod tests {
     use nsh_engine::EngineConfig;
 
     #[test]
-    fn picking_an_agent_reports_it() {
-        let (tx, mut rx) = unbounded::<AgentPickerOutcome>();
-        let mount_id = MOUNTS.register(AgentPickerMount {
-            anchor: AgentPickerAnchor::default(),
-            items: vec![AgentPickerItem {
-                id: "codex".into(),
-                name: "Codex".into(),
-                logo: Some("codex.svg"),
-            }],
-            recent_sessions: Vec::new(),
-            outcome_tx: tx,
-        });
-        let root = nsh_core::element::Root::new::<view::AgentPickerRoot>(move || {
-            view::AgentPickerRootProps {
-                mount_id: mount_id.into(),
-            }
-        });
-        let mut app =
-            nsh_testing::Headless::start(EngineConfig::new(root)).expect("start picker NSH");
-        app.wait_for("Codex").expect("agent renders");
-        app.press("Codex").expect("press agent");
-        assert_eq!(
-            rx.try_recv().ok(),
-            Some(AgentPickerOutcome::Selected("codex".into()))
-        );
-    }
-
-    #[test]
-    fn moving_the_keyboard_and_pressing_return_picks_an_agent() {
+    fn picker_reports_selection_via_keyboard_and_click() {
         let (tx, mut rx) = unbounded::<AgentPickerOutcome>();
         let mount_id = MOUNTS.register(AgentPickerMount {
             anchor: AgentPickerAnchor::default(),
@@ -449,6 +421,12 @@ mod tests {
         assert_eq!(
             rx.try_recv().ok(),
             Some(AgentPickerOutcome::Selected("claude".into()))
+        );
+
+        app.press("Codex").expect("press agent");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(AgentPickerOutcome::Selected("codex".into()))
         );
     }
 }

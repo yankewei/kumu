@@ -1,18 +1,7 @@
 //! Wire protocol shared by the desktop, the host, and the mobile client.
-//!
-//! M0 keeps the existing pane types in `kumu-core` and re-exports them here so
-//! there is one source of truth while the remote transport is being built. The
-//! JSON-RPC envelope and event types below are new; they are what the mobile
-//! app will speak.
-//!
-//! TODO(M1): move the serde DTOs out of `kumu-core` so this crate does not
-//! depend on the runtime.
 
-pub use kumu_core::agent::AttentionKind;
-pub use kumu_core::control::{
-    ArtifactNotifyResult, CloseResult, ControlError, PaneContent, PaneSummary, PaneTarget, Request,
-    RequestLine, ScrollDirection, ScrollResult, SendResult, SplitResult, WaitResult,
-};
+use kumu_core::control::ScrollDirection;
+pub use kumu_core::control::{PaneContent, PaneSummary, PaneTarget, Request, SendResult};
 
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Binary frame header: `[kind: u8][pane_id: u64 big-endian][payload...]`.
-pub const BINARY_HEADER_LEN: usize = 9;
+const BINARY_HEADER_LEN: usize = 9;
 /// Server → Client: ANSI redraw snapshot sent immediately on `pane.attach`.
 pub const FRAME_SNAPSHOT: u8 = 0x01;
 /// Server → Client: live raw PTY output bytes.
@@ -72,25 +61,6 @@ pub struct RpcResponse {
     pub result: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
-}
-
-/// Server-initiated event. `event` is the method name (`pane.updated`, …).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct RpcNotification {
-    pub jsonrpc: String,
-    pub method: String,
-    #[serde(default)]
-    pub params: serde_json::Value,
-}
-
-/// Why a pane is being surfaced to the user.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Attention {
-    pub kind: AttentionKind,
-    /// Short, already-sanitized summary (the pending command, the question, …).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -193,7 +163,7 @@ fn parse<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, 
 /// WebSocket speak the same ops; a new pane command only needs one arm.
 pub fn request_from_rpc(method: &str, params: serde_json::Value) -> Result<Request, String> {
     match method {
-        "pane.list" | "panes" => Ok(Request::Panes),
+        "pane.list" => Ok(Request::Panes),
         "pane.read" => {
             let p: ReadParams = parse(params)?;
             Ok(Request::Read {

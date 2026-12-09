@@ -36,7 +36,7 @@ const MAX_PENDING_OUTBOUND: usize = 512;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RelayState {
     Connecting,
-    Connected { public_url: String },
+    Connected,
     Error(String),
     Stopped,
 }
@@ -322,12 +322,7 @@ fn run_relay_loop(config: RelayConfig, stop: Arc<AtomicBool>, state: Arc<Mutex<R
                     break;
                 }
                 backoff_secs = 1;
-                set_state(
-                    &state,
-                    RelayState::Connected {
-                        public_url: config.public_endpoint_url(),
-                    },
-                );
+                set_state(&state, RelayState::Connected);
                 set_ws_nonblocking(&mut ws);
 
                 let disconnected_reason = pump_uplink(&config, &stop, &mut ws);
@@ -861,7 +856,7 @@ fn proxy_local_http(
     }
 }
 
-fn b64_encode(bytes: &[u8]) -> String {
+pub(crate) fn b64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

@@ -623,14 +623,6 @@ mod tests {
         assert!(parse(b"__kumu_env_begin__\r\nPATH=/usr/bin\r\n").is_empty());
     }
 
-    #[test]
-    fn a_capture_attempt_settles_launch_checks() {
-        // Tests take the fast path in `capture`, but launch code only needs
-        // to know that the attempt finished, successful or not.
-        let _ = captured();
-        assert!(settled());
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn capture_loads_the_profile_and_the_interactive_rc() {
@@ -689,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_paths_preserves_order_and_deduplicates() {
+    fn merge_paths_preserves_order_deduplicates_and_handles_missing_probe() {
         let fallback = default_fallback_dirs(Some(OsStr::new("/Users/test")));
         let merged = merge_paths(
             Some(OsStr::new(
@@ -699,9 +691,8 @@ mod tests {
             Some(OsStr::new("/usr/bin:/bin:/usr/local/bin:/sbin")),
         )
         .expect("merged PATH");
-        let entries: Vec<PathBuf> = std::env::split_paths(&merged).collect();
         assert_eq!(
-            entries,
+            std::env::split_paths(&merged).collect::<Vec<_>>(),
             vec![
                 PathBuf::from("/custom/bin"),
                 PathBuf::from("/opt/homebrew/bin"),
@@ -712,16 +703,11 @@ mod tests {
                 PathBuf::from("/sbin"),
             ]
         );
-    }
 
-    #[test]
-    fn merge_paths_falls_back_when_login_probe_fails() {
-        let fallback = default_fallback_dirs(Some(OsStr::new("/Users/test")));
-        let merged =
+        let fallback_only =
             merge_paths(None, &fallback, Some(OsStr::new("/usr/bin:/bin"))).expect("merged PATH");
-        let entries: Vec<PathBuf> = std::env::split_paths(&merged).collect();
         assert_eq!(
-            entries,
+            std::env::split_paths(&fallback_only).collect::<Vec<_>>(),
             vec![
                 PathBuf::from("/Users/test/.local/bin"),
                 PathBuf::from("/opt/homebrew/bin"),

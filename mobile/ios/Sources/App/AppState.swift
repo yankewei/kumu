@@ -209,17 +209,6 @@ final class AppState {
         remoteToken.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    var savedAddressSummary: String {
-        var parts: [String] = []
-        if let lan = lanEndpoint {
-            parts.append(lan.displayAddress)
-        }
-        if let remote = remoteEndpoint {
-            parts.append(remote.displayAddress)
-        }
-        return parts.joined(separator: " · ")
-    }
-
     var attentionCount: Int {
         panes.filter { $0.isAgent && $0.needsAttention }.count
     }

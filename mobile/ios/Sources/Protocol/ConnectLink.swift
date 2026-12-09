@@ -88,25 +88,6 @@ public struct ConnectLink: Equatable, Sendable {
     public let remoteEndpoint: KumuEndpoint?
     public let remoteToken: String?
 
-    /// Convenience accessors kept for backward compatibility with single-endpoint callers/tests.
-    public var host: String {
-        lanEndpoint?.host ?? remoteEndpoint?.host ?? ""
-    }
-
-    public var port: Int {
-        if let lan = lanEndpoint {
-            return lan.port ?? (lan.isSecure ? 443 : 80)
-        }
-        if let remote = remoteEndpoint {
-            return remote.port ?? (remote.isSecure ? 443 : 80)
-        }
-        return 9876
-    }
-
-    public var token: String {
-        lanToken ?? remoteToken ?? ""
-    }
-
     public init(host: String, port: Int, token: String) {
         self.lanEndpoint = KumuEndpoint(scheme: "ws", host: host, port: port)
         self.lanToken = token

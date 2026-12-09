@@ -705,22 +705,7 @@ pub(crate) fn relative_subdir(cwd: &str, project_root: &Path) -> Option<String> 
         }
         return Some(format!("./{rel_str}"));
     }
-    Some(shorten_home(trimmed))
-}
-
-fn shorten_home(path: &str) -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        let home = home.trim_end_matches('/');
-        if !home.is_empty() {
-            if path == home {
-                return "~".to_string();
-            }
-            if let Some(rest) = path.strip_prefix(home).and_then(|s| s.strip_prefix('/')) {
-                return format!("~/{rest}");
-            }
-        }
-    }
-    path.to_string()
+    Some(crate::ui::home::short_cwd_display(trimmed))
 }
 
 fn format_resume_command(agent: &str, session_id: &str) -> String {

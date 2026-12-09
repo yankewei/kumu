@@ -129,21 +129,11 @@ pub(super) fn paint_color(rgb: Rgb) -> Hsla {
     .into()
 }
 
-/// WCAG relative luminance of an sRGB cell color.
-fn luminance(rgb: Rgb) -> f32 {
-    let ch = |v: u8| {
-        let v = v as f32 / 255.0;
-        if v <= 0.03928 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * ch(rgb.0) + 0.7152 * ch(rgb.1) + 0.0722 * ch(rgb.2)
-}
-
 fn contrast_ratio(a: Rgb, b: Rgb) -> f32 {
-    let (x, y) = (luminance(a), luminance(b));
+    let (x, y) = (
+        crate::theme::relative_luminance(a),
+        crate::theme::relative_luminance(b),
+    );
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
@@ -153,7 +143,7 @@ fn readable_fg(fg: Rgb, bg: Rgb, text: &str) -> Rgb {
     if sprites::is_sprite(text) || preserves_graphics_color(text) {
         return fg;
     }
-    let light_background = luminance(bg) > 0.5;
+    let light_background = crate::theme::relative_luminance(bg) > 0.5;
     let minimum = if light_background { 4.5 } else { 1.1 };
     if contrast_ratio(fg, bg) >= minimum {
         return fg;
@@ -295,7 +285,10 @@ fn row_ops(
         let sprite = sprites::is_sprite(&c.text);
         let mut color = paint_color(readable_fg(c.fg, cell_bg, &c.text));
         if c.faint {
-            color.a = if luminance(cell_bg) > 0.5 && !sprite && !preserves_graphics_color(&c.text) {
+            color.a = if crate::theme::relative_luminance(cell_bg) > 0.5
+                && !sprite
+                && !preserves_graphics_color(&c.text)
+            {
                 0.75
             } else {
                 0.6

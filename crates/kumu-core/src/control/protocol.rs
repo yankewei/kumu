@@ -292,9 +292,6 @@ pub struct AttachedPane {
     /// Viewport the attached client renders (after an optional attach-time resize).
     pub cols: u16,
     pub rows: u16,
-    /// Viewport before the attach-time resize, so detach can restore the desktop.
-    pub orig_cols: u16,
-    pub orig_rows: u16,
     pub initial_ansi: Vec<u8>,
     pub rx: std::sync::mpsc::Receiver<Vec<u8>>,
     pub lease: crate::term::PtyLease,
@@ -383,14 +380,11 @@ pub enum Command {
         bytes: Vec<u8>,
         reply: Sender<Result<PaneSummary, ControlError>>,
     },
-    /// Resize a pane's PTY to match an attached remote viewport (and restore on detach).
+    /// Resize a pane's PTY to match an attached remote viewport.
     Resize {
         target: PaneTarget,
         cols: u16,
         rows: u16,
-        /// Clamp remote viewport requests to safe bounds; `false` for internal
-        /// detach restore so wide desktop terminals recover their original width.
-        clamp: bool,
         reply: Sender<Result<ResizeResult, ControlError>>,
     },
     Close {

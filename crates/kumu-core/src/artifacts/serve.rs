@@ -38,39 +38,9 @@ impl ArtifactServer {
     /// Serve `root` on an ephemeral loopback port, with `entry` as the page the
     /// reading sheet loads.
     pub fn start(root: &Path, entry: &Path) -> Result<Self, ArtifactError> {
-        Self::start_inner(root, entry, false, None)
-    }
-
-    /// Serve `root` for a remote mobile client on an ephemeral port (bound to
-    /// `0.0.0.0` when `bind_all` is true, otherwise loopback), requiring the
-    /// per-artifact Cookie (or Bearer token) on every request.
-    pub fn start_remote(
-        root: &Path,
-        entry: &Path,
-        bind_all: bool,
-        cookie_name: impl Into<String>,
-        cookie_token: impl Into<String>,
-    ) -> Result<Self, ArtifactError> {
-        let name = cookie_name.into();
-        let token = cookie_token.into();
-        if name.is_empty() || token.is_empty() {
-            return Err(ArtifactError::new(
-                "cookie name and token must be non-empty",
-            ));
-        }
-        Self::start_inner(root, entry, bind_all, Some(CookieAuth { name, token }))
-    }
-
-    fn start_inner(
-        root: &Path,
-        entry: &Path,
-        bind_all: bool,
-        auth: Option<CookieAuth>,
-    ) -> Result<Self, ArtifactError> {
         let (root, entry_path) = canonicalize_entry(root, entry)?;
 
-        let bind_addr = if bind_all { "0.0.0.0:0" } else { "127.0.0.1:0" };
-        let listener = TcpListener::bind(bind_addr)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let origin = format!("http://127.0.0.1:{port}");
 
@@ -78,7 +48,6 @@ impl ArtifactServer {
         let stop_thread = Arc::clone(&stop);
         let active = Arc::new(AtomicUsize::new(0));
         let serve_root = root;
-        let auth = auth.map(Arc::new);
         let thread = thread::Builder::new()
             .name("kumu-artifact-server".into())
             .spawn(move || {
@@ -96,11 +65,10 @@ impl ArtifactServer {
                     }
                     let root = serve_root.clone();
                     let active_req = Arc::clone(&active);
-                    let req_auth = auth.clone();
                     let spawned = thread::Builder::new()
                         .name("kumu-artifact-request".into())
                         .spawn(move || {
-                            serve(stream, &root, req_auth.as_deref());
+                            serve_with_prefix(stream, &root, None, None);
                             active_req.fetch_sub(1, Ordering::AcqRel);
                         });
                     if spawned.is_err() {
@@ -126,16 +94,6 @@ impl ArtifactServer {
     /// The loopback origin every artifact page and asset shares.
     pub fn origin(&self) -> &str {
         &self.origin
-    }
-
-    /// The bound TCP port.
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
-    /// Encoded relative path to the artifact entry file (without leading `/`).
-    pub fn entry_path(&self) -> &str {
-        &self.entry_path
     }
 }
 
@@ -182,10 +140,6 @@ pub fn serve_prefixed_http(
         token: cookie_token.to_owned(),
     };
     serve_with_prefix(stream, root, Some(path_prefix), Some(&auth));
-}
-
-fn serve(stream: TcpStream, root: &Path, auth: Option<&CookieAuth>) {
-    serve_with_prefix(stream, root, None, auth);
 }
 
 fn serve_with_prefix(
@@ -600,102 +554,6 @@ mod tests {
         assert_ne!(status, 200);
         drop(server);
         let _ = fs::remove_file(root.with_extension("secret"));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    fn get_with_header(url: &str, path: &str, extra_header: Option<&str>) -> (u16, String) {
-        let address = url
-            .trim_start_matches("http://")
-            .split('/')
-            .next()
-            .expect("authority");
-        let mut stream = TcpStream::connect(address).expect("connect");
-        match extra_header {
-            Some(header) => {
-                write!(
-                    stream,
-                    "GET {path} HTTP/1.1\r\nHost: {address}\r\n{header}\r\n\r\n"
-                )
-            }
-            None => write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n"),
-        }
-        .expect("request");
-        let mut reader = BufReader::new(stream);
-        let mut status = String::new();
-        reader.read_line(&mut status).expect("status");
-        let mut length = 0;
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).expect("header");
-            if line == "\r\n" || line.is_empty() {
-                break;
-            }
-            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = value.trim().parse().unwrap_or(0);
-            }
-        }
-        let mut body = vec![0u8; length];
-        reader.read_exact(&mut body).expect("body");
-        (
-            status
-                .split_whitespace()
-                .nth(1)
-                .and_then(|code| code.parse().ok())
-                .unwrap_or(0),
-            String::from_utf8_lossy(&body).into_owned(),
-        )
-    }
-
-    #[test]
-    fn remote_server_requires_matching_cookie_or_bearer() {
-        let root = std::env::temp_dir().join(format!(
-            "kumu-artifact-remote-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos()
-        ));
-        fs::create_dir_all(root.join("assets")).unwrap();
-        fs::write(root.join("index.html"), "<h1>Remote</h1>").unwrap();
-        fs::write(root.join("assets/app.js"), "console.log(1);").unwrap();
-        let server = ArtifactServer::start_remote(
-            &root,
-            &root.join("index.html"),
-            false,
-            "kumu_artifact_token",
-            "secret-tok",
-        )
-        .expect("start remote");
-        let origin = server.origin().to_string();
-
-        assert_eq!(get_with_header(&origin, "/index.html", None).0, 401);
-        assert_eq!(
-            get_with_header(
-                &origin,
-                "/index.html",
-                Some("Cookie: kumu_artifact_token=wrong")
-            )
-            .0,
-            401
-        );
-        let (status, body) = get_with_header(
-            &origin,
-            "/index.html",
-            Some("Cookie: foo=bar; kumu_artifact_token=secret-tok"),
-        );
-        assert_eq!(status, 200);
-        assert!(body.contains("Remote"));
-
-        let (status, asset) = get_with_header(
-            &origin,
-            "/assets/app.js",
-            Some("Cookie: kumu_artifact_token=secret-tok"),
-        );
-        assert_eq!(status, 200);
-        assert_eq!(asset, "console.log(1);");
-
-        drop(server);
         let _ = fs::remove_dir_all(&root);
     }
 }

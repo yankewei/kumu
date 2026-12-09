@@ -54,7 +54,7 @@ impl TerminalView {
             if !mods.alt && !mods.control && !mods.shift {
                 match key {
                     "f" => {
-                        self.open_find(window, cx);
+                        self.open_find(cx);
                         cx.stop_propagation();
                         return;
                     }
@@ -124,11 +124,7 @@ impl TerminalView {
         true
     }
 
-    pub(in crate::ui::home) fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
-        self.paste(cx);
-    }
-
-    pub(super) fn paste(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui::home) fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(project) = self.project else {
             return;
         };
@@ -200,7 +196,7 @@ impl TerminalView {
 
     /// Open the find bar and request input focus. ⌘F on an open bar bumps the
     /// focus nonce so the NSH find input re-focuses.
-    pub(crate) fn open_find(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_find(&mut self, cx: &mut Context<Self>) {
         if self.project.is_none() {
             return;
         }

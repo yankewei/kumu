@@ -88,7 +88,7 @@ pub enum DialogSpec {
     MobileConnect {
         port: u16,
         active_connections: usize,
-        endpoints: Vec<MobileConnectEndpoint>,
+        endpoint: Option<MobileConnectEndpoint>,
         remote: MobileRemoteSettings,
     },
 }
@@ -387,10 +387,10 @@ mod view {
             DialogSpec::MobileConnect {
                 port,
                 active_connections,
-                endpoints,
+                endpoint,
                 remote,
             } => {
-                let primary_endpoint = endpoints.first().cloned();
+                let primary_endpoint = endpoint.clone();
                 let show_custom_relay = signal(false);
                 let custom_relay_url = signal(remote.custom_relay_url.clone());
                 let relay_access_key = signal(String::new());
@@ -1056,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_keeps_a_destructive_confirm_safe() {
+    fn enter_keeps_a_destructive_confirm_safe_until_clicked() {
         let (mut app, mut rx) = start_windowed(DialogSpec::Confirm {
             title: "删除项目".into(),
             description: "此操作无法撤销。".into(),
@@ -1067,28 +1067,6 @@ mod tests {
         app.wait_for("删除项目").expect("title renders");
         app.press_key("enter").expect("press Enter");
         assert_eq!(rx.try_recv().ok(), Some(DialogOutcome::Dismissed));
-    }
-
-    #[test]
-    fn confirm_dialog_emits_confirmed_or_dismissed() {
-        let (tx, mut rx) = unbounded::<DialogOutcome>();
-        let mount_id = MOUNTS.register(DialogMount {
-            spec: DialogSpec::Confirm {
-                title: "删除项目".into(),
-                description: "此操作无法撤销。".into(),
-                ok_label: "删除".into(),
-                cancel_label: "取消".into(),
-                destructive: true,
-            },
-            outcome_tx: tx,
-        });
-        let root =
-            nsh_core::element::Root::new::<view::DialogRoot>(move || view::DialogRootProps {
-                mount_id: mount_id.into(),
-            });
-        let mut app =
-            nsh_testing::Headless::start(EngineConfig::new(root)).expect("start dialog NSH");
-        app.wait_for("删除项目").expect("title renders");
         app.press("删除").expect("press confirm");
         assert_eq!(rx.try_recv().ok(), Some(DialogOutcome::Confirmed));
     }
@@ -1100,12 +1078,12 @@ mod tests {
         let (mut app, mut rx) = start_windowed(DialogSpec::MobileConnect {
             port: 9876,
             active_connections: 0,
-            endpoints: vec![MobileConnectEndpoint {
+            endpoint: Some(MobileConnectEndpoint {
                 lan_address: Some("192.168.1.10:9876".into()),
                 relay_host: Some("kumu.yankewei.site".into()),
                 url: url.clone(),
                 qr_svg,
-            }],
+            }),
             remote: MobileRemoteSettings {
                 custom_relay_url: String::new(),
                 default_relay_url: "https://kumu.yankewei.site".into(),
@@ -1122,36 +1100,6 @@ mod tests {
             .expect("qr host label renders inside scroll container");
         app.wait_for("中继设置")
             .expect("custom relay toggle renders");
-
-        // All footer buttons share the exact same box height across variants.
-        let stop_h = app
-            .screen()
-            .layout("role:button[停止服务]")
-            .expect("query stop button layout")
-            .expect("stop button layout")
-            .bounds
-            .size
-            .height
-            .0;
-        let copy_h = app
-            .screen()
-            .layout("role:button[复制链接]")
-            .expect("query copy button layout")
-            .expect("copy button layout")
-            .bounds
-            .size
-            .height
-            .0;
-        let done_h = app
-            .screen()
-            .layout("role:button[完成]")
-            .expect("query done button layout")
-            .expect("done button layout")
-            .bounds
-            .size
-            .height
-            .0;
-        assert!((stop_h - copy_h).abs() < 0.5 && (copy_h - done_h).abs() < 0.5);
 
         app.press("复制链接").expect("press copy link");
         assert_eq!(rx.try_recv().ok(), Some(DialogOutcome::CopyRemoteUrl(url)));

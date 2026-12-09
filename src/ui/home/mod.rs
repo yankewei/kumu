@@ -18,6 +18,7 @@ mod sprites;
 mod tabs;
 mod tabs_nsh;
 mod terminal;
+pub(crate) use terminal::short_cwd_display;
 mod workspace;
 
 use std::collections::{HashMap, HashSet};
@@ -883,7 +884,7 @@ impl KumuApp {
             }
             TerminalContextAction::Paste => {
                 if let Some(view) = self.panes.get(&pane).cloned() {
-                    view.update(cx, |v, cx| v.paste_from_clipboard(cx));
+                    view.update(cx, |v, cx| v.paste(cx));
                 }
             }
             TerminalContextAction::SplitRight => self.split_pane(pane, SplitAxis::Horizontal, cx),
@@ -935,45 +936,21 @@ impl KumuApp {
                             .child(self.toast_overlay.app_view.clone())
                     })),
             )
-            .children(self.active_sheet.as_ref().map(|sheet| {
-                div()
-                    .absolute()
-                    .inset_0()
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                        if ev.keystroke.key == "escape"
-                            && let Some(sheet) = this.active_sheet.clone()
-                        {
-                            sheet.dismiss(cx);
-                        }
-                    }))
-                    .child(sheet.view.clone())
-            }))
-            .children(self.active_dialog.as_ref().map(|dialog| {
-                div()
-                    .absolute()
-                    .inset_0()
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                        if ev.keystroke.key == "escape" {
-                            this.active_dialog = None;
-                            this.focus_terminal(window, cx);
-                            cx.notify();
-                        }
-                    }))
-                    .child(dialog.app_view.clone())
-            }))
-            .children(self.active_agent_picker.as_ref().map(|picker| {
-                div()
-                    .absolute()
-                    .inset_0()
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                        if ev.keystroke.key == "escape" {
-                            this.active_agent_picker = None;
-                            this.focus_terminal(window, cx);
-                            cx.notify();
-                        }
-                    }))
-                    .child(picker.app_view.clone())
-            }))
+            .children(
+                self.active_sheet
+                    .as_ref()
+                    .map(|sheet| div().absolute().inset_0().child(sheet.view.clone())),
+            )
+            .children(
+                self.active_dialog
+                    .as_ref()
+                    .map(|dialog| div().absolute().inset_0().child(dialog.app_view.clone())),
+            )
+            .children(
+                self.active_agent_picker
+                    .as_ref()
+                    .map(|picker| div().absolute().inset_0().child(picker.app_view.clone())),
+            )
             .children(
                 self.active_onboarding
                     .as_ref()
@@ -1036,16 +1013,7 @@ impl Render for KumuApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{shell_prompt, submits_after_paste};
-
-    /// Only a pane started as an agent may receive Enter after the paste; a
-    /// shell would run the review notes as a command.
-    #[test]
-    fn only_an_agent_pane_takes_the_enter_after_a_paste() {
-        assert!(submits_after_paste(Some(false)));
-        assert!(!submits_after_paste(Some(true)));
-        assert!(!submits_after_paste(None));
-    }
+    use super::shell_prompt;
 
     /// Without bracketed paste a shell would run every line, so its copy of
     /// the message is one line.

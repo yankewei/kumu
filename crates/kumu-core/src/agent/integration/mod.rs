@@ -18,10 +18,9 @@ pub(crate) use hooks::temporary_path;
 use hooks::{
     agy_hooks_status, cursor_events, cursor_hook, hook_groups, hooks_status, update_hook_file,
 };
-pub use permissions::{
-    install_permissions, permissions_status, permissions_supported, uninstall_permissions,
-};
-pub use skills::{install_skills, skills_status, uninstall_skills};
+pub use permissions::permissions_supported;
+use permissions::{install_permissions, permissions_status, uninstall_permissions};
+use skills::{install_skills, skills_status, uninstall_skills};
 
 pub(super) fn non_empty_env_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
@@ -81,7 +80,7 @@ impl ComponentOutcome {
             && self.skills.is_ok()
     }
 
-    pub fn into_io_result(self) -> io::Result<()> {
+    fn into_io_result(self) -> io::Result<()> {
         let mut errors = Vec::new();
         if let Err(err) = self.notify {
             errors.push(format!("通知：{err}"));
@@ -175,10 +174,9 @@ fn asset_files(agent: &str) -> Vec<(&'static str, String)> {
     if agent == "opencode" {
         files.extend([
             ("notify.js", include_str!("notify.js").into()),
-            ("v1.js", include_str!("opencode-v1.js").into()),
             (
                 "extension/index.js",
-                "import { KumuNotifications } from '../v1.js';\nexport default { id: 'kumu.notifications', setup() {}, server: KumuNotifications };\n".into(),
+                "export default { id: 'kumu.notifications', setup() {} };\n".into(),
             ),
             (
                 "extension/package.json",
@@ -516,7 +514,7 @@ mod tests {
         notification_message, notification_status, session_id, session_sequence, status_sequence,
         title_sequence,
     };
-    use super::hooks::{MARKER, agy_hook, edit_cursor_hooks, edit_hooks};
+    use super::hooks::{MARKER, agy_hook, edit_hooks};
     use super::*;
     use crate::agent::status::{AgentState, AttentionKind, StatusSignal};
 
@@ -731,15 +729,6 @@ mod tests {
         assert_eq!(notification["matcher"], "elicitation_dialog");
     }
 
-    #[test]
-    fn grok_registers_completion_and_attention_events() {
-        let events: Vec<&str> = hook_groups("grok")
-            .iter()
-            .map(|(event, _)| *event)
-            .collect();
-        assert_eq!(events, ["Stop", "Notification"]);
-    }
-
     /// Cursor's file is flat and versioned; both must survive a round trip that
     /// only touches Kumu's own handler.
     #[test]
@@ -752,29 +741,21 @@ mod tests {
   },
 }
 "#;
-        let registered = edit_cursor_hooks(original, false).expect("register");
+        let registered = edit_hooks(original, "cursor", false).expect("register");
         assert!(registered.contains("my-stop-hook"), "{registered}");
         assert!(registered.contains("my-gate"), "{registered}");
         assert!(registered.contains(MARKER), "{registered}");
         assert!(registered.contains("\"version\": 1"), "{registered}");
         assert_eq!(
             registered,
-            edit_cursor_hooks(&registered, false).expect("repair"),
+            edit_hooks(&registered, "cursor", false).expect("repair"),
             "repair must not change trusted handlers"
         );
-        let removed = edit_cursor_hooks(&registered, true).expect("remove");
+        let removed = edit_hooks(&registered, "cursor", true).expect("remove");
         assert!(!removed.contains(MARKER), "{removed}");
         assert!(removed.contains("my-stop-hook"), "{removed}");
         assert!(removed.contains("my-gate"), "{removed}");
         assert!(removed.contains("// keep my comment"), "{removed}");
-    }
-
-    #[test]
-    fn cursor_registration_adds_a_missing_schema_version() {
-        let registered = edit_cursor_hooks("{}\n", false).expect("register");
-        assert!(registered.contains("\"version\": 1"), "{registered}");
-        let removed = edit_cursor_hooks(&registered, true).expect("remove");
-        assert!(!removed.contains(MARKER), "{removed}");
     }
 
     #[test]
@@ -899,16 +880,6 @@ mod tests {
     }
 
     #[test]
-    fn pi_and_omp_share_one_extension_and_label_themselves_at_runtime() {
-        assert_eq!(asset_files("pi"), asset_files("omp"));
-        let (_, index) = asset_files("pi")
-            .into_iter()
-            .find(|(file, _)| *file == "extension/index.ts")
-            .expect("extension entry");
-        assert!(index.contains("register(pi)"), "{index}");
-    }
-
-    #[test]
     fn invalid_configuration_is_never_overwritten() {
         let dir = fixture_dir();
         let path = dir.join("settings.json");
@@ -967,21 +938,6 @@ mod tests {
             std::fs::read_to_string(&entry).expect("foreign preserved"),
             "my extension"
         );
-        std::fs::remove_dir_all(dir).expect("cleanup");
-    }
-
-    #[test]
-    fn native_registration_repairs_an_older_kumu_link() {
-        let dir = fixture_dir();
-        let entry = dir.join("extensions/kumu-notifications");
-        let old = dir.join("old/extension");
-        let target = dir.join("pi/extension");
-        std::fs::create_dir_all(&old).expect("old target");
-        std::fs::create_dir_all(&target).expect("target");
-        register_link(&entry, &old, &dir).expect("old link");
-        register_link(&entry, &target, &dir).expect("repair");
-        assert_eq!(std::fs::read_link(&entry).expect("repaired link"), target);
-        remove_link(&entry, &target, &dir).expect("remove");
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 

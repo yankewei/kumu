@@ -18,7 +18,6 @@ kumu-core = { path = "crates/kumu-core" }
 kumu-protocol = { path = "crates/kumu-protocol" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures = "0.3"
-ghostty-sys = { path = "crates/ghostty-sys" }
 # Shared GPUI backend for nsh-platform-gpui and Kumu's Ghostty VT TerminalView.
 gpui = { package = "gpui-fast", version = "=0.1.19", default-features = false, features = ["font-kit"] }
 gpui-platform = { package = "gpui-fast-platform", version = "=0.1.19" }
@@ -26,7 +25,6 @@ gpui-updater-core = "0.4.4"
 nsh-core = { git = "https://github.com/longbridge/nsh", rev = "3e904af", features = ["svg"] }
 nsh-base = { git = "https://github.com/longbridge/nsh", rev = "3e904af", default-features = false, features = ["editor", "highlight", "math"] }
 nsh-platform-gpui = { git = "https://github.com/longbridge/nsh", rev = "3e904af", default-features = false, features = ["editor", "highlight", "math", "svg", "runtime-shaders", "webview"] }
-portable-pty = "=0.9.0"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 rust-embed = { version = "8", features = ["include-exclude"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -34,7 +32,6 @@ serde_json = { version = "1.0.151" }
 tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 sha2 = "0.10"
-jsonc-parser = { version = "0.34.0", features = ["cst", "serde_json"] }
 merman = { version = "0.9.0", default-features = false, features = ["svg", "layout-cytoscape", "all-diagrams"] }
 
 [dev-dependencies]
@@ -55,7 +52,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSImage",
     "NSRunningApplication",
 ] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSError", "NSFileManager", "NSProcessInfo", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSProcessInfo", "NSString"] }
 libc = "0.2"
 
 # Dependencies are optimized even in dev builds: unoptimized GPUI layout, text

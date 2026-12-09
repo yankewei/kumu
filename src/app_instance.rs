@@ -26,18 +26,10 @@ pub fn already_running() -> Option<u32> {
 }
 
 fn enforce() -> bool {
-    enforce_with(
-        std::env::var("KUMU_ALLOW_MULTI").as_deref() == Ok("1"),
-        std::env::var("KUMU_SINGLE_INSTANCE").as_deref() == Ok("1"),
-        cfg!(debug_assertions),
-    )
-}
-
-fn enforce_with(allow_multi: bool, force_single: bool, debug: bool) -> bool {
-    if allow_multi {
+    if std::env::var("KUMU_ALLOW_MULTI").as_deref() == Ok("1") {
         return false;
     }
-    force_single || !debug
+    std::env::var("KUMU_SINGLE_INSTANCE").as_deref() == Ok("1") || !cfg!(debug_assertions)
 }
 
 /// Bring the window of `pid` forward. Returns false when the system has no such
@@ -58,21 +50,4 @@ pub fn activate(pid: u32) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn activate(_pid: u32) -> bool {
     false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_second_launch_is_decided_by_build_and_env() {
-        // Shipped builds hold the line; a debug build leaves `cargo run` room.
-        assert!(enforce_with(false, false, false));
-        assert!(!enforce_with(false, false, true));
-
-        // An explicit override wins either way.
-        assert!(!enforce_with(true, false, false));
-        assert!(!enforce_with(true, true, false));
-        assert!(enforce_with(false, true, true));
-    }
 }

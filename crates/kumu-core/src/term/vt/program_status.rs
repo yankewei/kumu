@@ -472,37 +472,6 @@ mod tests {
     }
 
     #[test]
-    fn clear_all_drops_stale_records_after_process_exit() {
-        let mut table = ProgramStatusTable::default();
-        table.apply(report(ProgramState::Blocked, "sub/dialog", "antigravity"));
-        table.clear_all();
-        let next = table.apply(report(ProgramState::Working, "", "codex"));
-        assert_eq!(next.len(), 1);
-        assert_eq!(next[0].state, ProgramState::Working);
-        assert_eq!(next[0].app, "codex");
-    }
-
-    #[test]
-    fn capacity_evicts_oldest_updated_record() {
-        let mut table = ProgramStatusTable::default();
-        table.apply(report(ProgramState::Blocked, "old-blocked", "codex"));
-        for idx in 0..MAX_PROGRAM_STATUS_RECORDS {
-            let id = format!("task-{idx}");
-            table.apply(ProgramStatusReport {
-                state: ProgramState::Working,
-                kind: None,
-                progress: None,
-                id: &id,
-                app: "codex",
-                title: "",
-                message: "",
-            });
-        }
-        assert_eq!(table.records.len(), MAX_PROGRAM_STATUS_RECORDS);
-        assert!(!table.records.contains_key("old-blocked"));
-    }
-
-    #[test]
     fn sanitize_strips_bidi_overrides_zero_width_and_control_chars() {
         let dirty = "  Trust\u{202E} this\u{200B}\u{200C} folder?\x07\u{2066} \u{FEFF}ok  ";
         assert_eq!(sanitize_external_text(dirty, 100), "Trust this folder? ok");

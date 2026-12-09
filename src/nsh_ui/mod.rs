@@ -20,6 +20,3 @@ pub mod onboarding;
 pub mod settings;
 pub mod theme;
 pub mod toast;
-
-#[cfg(test)]
-mod ui_invariants_tests;

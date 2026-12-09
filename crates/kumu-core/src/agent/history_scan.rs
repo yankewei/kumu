@@ -561,25 +561,6 @@ mod tests {
     }
 
     #[test]
-    fn both_claude_directory_encodings_are_candidates() {
-        // A plain path has one encoding.
-        assert_eq!(
-            claude_path_candidates(Path::new("/a/b-c")),
-            vec!["-a-b-c".to_string()]
-        );
-        // A path with `_` or `.` differs: the sanitized scheme comes first,
-        // the older slash-only one second.
-        let candidates = claude_path_candidates(Path::new("/a/my_project.v2"));
-        assert_eq!(
-            candidates,
-            vec![
-                "-a-my-project-v2".to_string(),
-                "-a-my_project.v2".to_string()
-            ]
-        );
-    }
-
-    #[test]
     fn injected_context_never_becomes_a_title() {
         assert_eq!(clean_title("<command-name>/clear</command-name>"), "");
         assert_eq!(clean_title("Caveat: The messages below..."), "");

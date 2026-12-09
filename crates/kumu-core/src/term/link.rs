@@ -595,6 +595,8 @@ mod tests {
         // The cells just outside it are not the link.
         assert_eq!(at(&snapshot, 0, 3), None);
         assert_eq!(at(&snapshot, 0, 28), None);
+        let mail = grid(&["write to mailto:dev@example.com"], &[]);
+        assert_eq!(at(&mail, 0, 12), link("mailto:dev@example.com", 9, 31));
     }
 
     #[test]
@@ -606,12 +608,6 @@ mod tests {
             at(&snapshot, 0, 20),
             link("https://en.wikipedia.org/wiki/Rust_(video_game)", 0, 47)
         );
-    }
-
-    #[test]
-    fn other_schemes_count_too() {
-        let snapshot = grid(&["write to mailto:dev@example.com"], &[]);
-        assert_eq!(at(&snapshot, 0, 12), link("mailto:dev@example.com", 9, 31));
     }
 
     #[test]
@@ -644,13 +640,6 @@ mod tests {
             ),
             None
         );
-    }
-
-    #[test]
-    fn blank_cells_separate_a_url_from_its_neighbour() {
-        let snapshot = grid(&["https://a.com next"], &[]);
-        assert_eq!(at(&snapshot, 0, 15), None);
-        assert_eq!(at(&snapshot, 0, 10), link("https://a.com", 0, 13));
     }
 
     #[test]

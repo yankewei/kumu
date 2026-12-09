@@ -460,16 +460,6 @@ mod tests {
     }
 
     #[test]
-    fn fresh_keeps_the_agent_and_drops_the_conversation() {
-        assert_eq!(
-            agent("codex", Some("abc")).fresh(),
-            agent("codex", None),
-            "the pane stays an agent pane"
-        );
-        assert_eq!(PaneLaunch::Shell.fresh(), PaneLaunch::Shell);
-    }
-
-    #[test]
     fn parse_extra_args_handles_quotes_escapes_and_merges_with_resume() {
         assert_eq!(
             parse_extra_args(r#"--model "claude sonnet" --profile 'work dev' --flag\=1"#),

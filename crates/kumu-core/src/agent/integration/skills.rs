@@ -148,7 +148,6 @@ where
                     }
                 }
                 Ok(current) if is_under_managed(&current, &managed) => {}
-                Ok(_) if is_kumu_legacy_skill_copy(&entry, name) => {}
                 Ok(_) => {
                     return Err(io::Error::other(format!(
                         "Skill 路径已被其他链接占用：{}",
@@ -158,12 +157,10 @@ where
                 Err(error) => return Err(error),
             },
             Ok(_) => {
-                if !is_kumu_legacy_skill_copy(&entry, name) {
-                    return Err(io::Error::other(format!(
-                        "Skill 路径已有非 Kumu 文件，未覆盖：{}",
-                        entry.display()
-                    )));
-                }
+                return Err(io::Error::other(format!(
+                    "Skill 路径已有非 Kumu 文件，未覆盖：{}",
+                    entry.display()
+                )));
             }
         }
     }
@@ -199,26 +196,18 @@ where
                 let ours = std::fs::read_link(&entry)
                     .ok()
                     .is_some_and(|p| is_under_managed(&p, &managed));
-                if !ours && !is_kumu_legacy_skill_copy(&entry, name) {
+                if !ours {
                     return Err(io::Error::other(format!(
                         "Skill 路径已被其他链接占用，未覆盖：{}",
                         entry.display()
                     )));
                 }
             }
-            Ok(meta) => {
-                if !is_kumu_legacy_skill_copy(&entry, name) {
-                    return Err(io::Error::other(format!(
-                        "Skill 路径已有非 Kumu 文件，未覆盖：{}",
-                        entry.display()
-                    )));
-                }
-                // Migrate a skill directory an older version was installed by hand.
-                if meta.is_dir() {
-                    std::fs::remove_dir_all(&entry)?;
-                } else {
-                    std::fs::remove_file(&entry)?;
-                }
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "Skill 路径已有非 Kumu 文件，未覆盖：{}",
+                    entry.display()
+                )));
             }
         }
         let temporary = temporary_path(&entry);
@@ -290,48 +279,6 @@ fn write_managed_skills(managed: &Path) -> io::Result<()> {
         result?;
     }
     Ok(())
-}
-
-/// Detect whether `path` is a legacy Kumu skill copy (dropped into the skills
-/// directory by hand, which is how early versions asked users to install it) so
-/// installation can migrate it to a managed symlink without ever touching
-/// unrelated user files.
-pub(super) fn is_kumu_legacy_skill_copy(path: &Path, skill_name: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(path.join("SKILL.md")) else {
-        return false;
-    };
-    let Some(frontmatter) = extract_frontmatter(&text) else {
-        return false;
-    };
-    let name_matches = frontmatter.lines().any(|line| {
-        let Some(rest) = line.trim().strip_prefix("name:") else {
-            return false;
-        };
-        let value = rest.trim().trim_matches('"').trim_matches('\'');
-        value == skill_name
-    });
-    if !name_matches {
-        return false;
-    }
-    text.contains("KUMU_APP_BINARY")
-        || text.contains("kumu pane")
-        || text.contains("kumu artifact")
-        || text.contains("artifact_publish")
-        || text.contains("pane_read")
-}
-
-fn extract_frontmatter(text: &str) -> Option<&str> {
-    let rest = text
-        .strip_prefix("---\n")
-        .or_else(|| text.strip_prefix("---\r\n"))?;
-    let mut offset = 0usize;
-    for line in rest.split_inclusive('\n') {
-        if line.trim_end_matches(['\r', '\n']) == "---" {
-            return Some(&rest[..offset]);
-        }
-        offset += line.len();
-    }
-    None
 }
 
 #[cfg(test)]
@@ -420,34 +367,8 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_kumu_copy_and_refuses_foreign_directory() {
-        let home = temp_home("legacy");
-        let claude_skills = home.join(".claude/skills");
-
-        // A hand-installed copy is recognized and migrated to the managed link.
-        let legacy_dir = claude_skills.join("kumu-panes");
-        std::fs::create_dir_all(&legacy_dir).unwrap();
-        std::fs::write(
-            legacy_dir.join("SKILL.md"),
-            "---\nname: kumu-panes\n---\nUse $KUMU_APP_BINARY panes.\n",
-        )
-        .unwrap();
-        assert_eq!(
-            skills_status_in("claude", &home, no_env).unwrap(),
-            Status::NeedsRepair
-        );
-        install_skills_in("claude", &home, no_env).unwrap();
-        assert_eq!(
-            skills_status_in("claude", &home, no_env).unwrap(),
-            Status::Registered
-        );
-        assert!(
-            std::fs::symlink_metadata(&legacy_dir)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-
+    fn refuses_foreign_directory() {
+        let home = temp_home("foreign");
         // Unrelated user directory with same name is never overwritten.
         let foreign_dir = home.join(".cursor/skills/kumu-panes");
         std::fs::create_dir_all(&foreign_dir).unwrap();

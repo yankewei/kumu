@@ -58,20 +58,12 @@ pub(super) mod view {
     use crate::nsh_ui::components::{
         ButtonVariant, ControlTone, kumu_button, kumu_icon_button, kumu_tab_button, kumu_tooltip,
     };
-    use crate::nsh_ui::theme::{TOKEN_SUCCESS, TOKEN_WARNING, kumu_color, text_xs_size};
+    use crate::nsh_ui::theme::{success_color, text_xs_size, warning_color};
 
     fn send(tx: &Option<UnboundedSender<TabBarAction>>, action: TabBarAction) {
         if let Some(tx) = tx {
             let _ = tx.unbounded_send(action);
         }
-    }
-
-    fn warning_color() -> AdaptiveColor {
-        kumu_color(TOKEN_WARNING, |t| t.destructive)
-    }
-
-    fn success_color() -> AdaptiveColor {
-        kumu_color(TOKEN_SUCCESS, |t| t.primary)
     }
 
     pub(in crate::ui::home) fn render_tab_bar(

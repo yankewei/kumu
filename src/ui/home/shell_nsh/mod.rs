@@ -526,7 +526,7 @@ mod view {
                 )
                 .child(kumu_icon_button(
                     "关闭错误提示",
-                    icon_svg("icons/close.svg", 12.0).text_color(warning_color),
+                    icon_svg("icons/x.svg", 12.0).text_color(warning_color),
                     ControlTone::Default,
                     move || send(&tx_x, HomeShellAction::DismissStoreError),
                 ))
@@ -631,7 +631,7 @@ mod view {
                         )
                         .child(view().flex_1())
                         .child(header_icon_button(
-                            "icons/close.svg",
+                            "icons/x.svg",
                             "收起面板",
                             move || {
                                 send(&tx_x, HomeShellAction::ClosePlugin);

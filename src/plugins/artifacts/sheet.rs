@@ -726,7 +726,7 @@ mod nsh_view {
                         "icons/loader-circle.svg",
                         move || send(&tx_reload, SheetAction::Reload),
                     ))
-                    .child(icon_action("关闭", "icons/close.svg", move || {
+                    .child(icon_action("关闭", "icons/x.svg", move || {
                         send(&tx_close, SheetAction::Close)
                     }));
                 view()

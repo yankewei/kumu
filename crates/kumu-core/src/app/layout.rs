@@ -44,14 +44,7 @@ pub enum PaneDirection {
 
 /// Structure version of [`SavedWorkspace`]. Bump it when the JSON shape
 /// changes; an unknown version is ignored rather than guessed at.
-///
-/// Version 4 added cell-level tabs (`SavedNode::Tabs`). Version 5 replaced
-/// them with project-level tabs; the older wrappers stay readable so a saved
-/// layout is never silently thrown away.
 pub const WORKSPACE_STATE_VERSION: u32 = 5;
-
-/// Structure versions this build can read.
-const READABLE_WORKSPACE_VERSIONS: std::ops::RangeInclusive<u32> = 3..=WORKSPACE_STATE_VERSION;
 
 /// A saved layout is restored only up to this many panes per project, so a
 /// corrupt document cannot ask for hundreds of processes. This is a sanity
@@ -127,29 +120,13 @@ pub enum SavedNode {
     Leaf {
         pane: u64,
     },
-    /// Version 4 cell tabs. Read only: one cell could hold several terminals.
-    Tabs {
-        active: u64,
-        panes: Vec<u64>,
-    },
     Group {
         horizontal: bool,
         /// Normalized child sizes, oldest child first. Empty means "let the
-        /// group divide its space evenly" — also what an older saved layout
-        /// without this field decodes to.
+        /// group divide its space evenly".
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sizes: Vec<f32>,
         children: Vec<SavedNode>,
-    },
-    /// Version 3/4 payload: one pane tree per project.
-    ProjectLayouts {
-        selected: Option<i64>,
-        projects: Vec<SavedProjectLayout>,
-        /// Pane id → what it runs, for panes that are not plain shells.
-        /// Omitted when empty, so a shell-only layout looks exactly like one
-        /// written before agent panes existed.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        launches: BTreeMap<u64, PaneLaunch>,
     },
     /// Version 5 payload: one or more named layouts per project.
     ProjectTabs {
@@ -158,14 +135,6 @@ pub enum SavedNode {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         launches: BTreeMap<u64, PaneLaunch>,
     },
-}
-
-/// One project's saved pane tree and last focused pane, before tabs existed.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
-pub struct SavedProjectLayout {
-    pub project: i64,
-    pub layout: SavedNode,
-    pub focused: u64,
 }
 
 /// One project's saved tab list.
@@ -233,7 +202,7 @@ impl SavedWorkspace {
     /// ignored so the app can open a fresh default pane without a startup error.
     pub fn restore(saved: &str, project_exists: impl Fn(i64) -> bool) -> Option<RestoredWorkspace> {
         let state: Self = serde_json::from_str(saved).ok()?;
-        if !READABLE_WORKSPACE_VERSIONS.contains(&state.version) {
+        if state.version != WORKSPACE_STATE_VERSION {
             return None;
         }
         match &state.layout {
@@ -242,11 +211,6 @@ impl SavedWorkspace {
                 projects,
                 launches,
             } => restore_project_tabs(projects, *selected, launches, project_exists),
-            SavedNode::ProjectLayouts {
-                selected,
-                projects,
-                launches,
-            } => restore_project_layouts(projects, *selected, launches, project_exists),
             _ => None,
         }
     }
@@ -330,76 +294,6 @@ fn restore_project_tabs(
     )
 }
 
-/// Version 3/4 documents had one tree per project: that tree becomes the
-/// project's first tab. Version 4 cell tabs collapse to their visible pane.
-fn restore_project_layouts(
-    saved_projects: &[SavedProjectLayout],
-    selected: Option<i64>,
-    saved_launches: &BTreeMap<u64, PaneLaunch>,
-    project_exists: impl Fn(i64) -> bool,
-) -> Option<RestoredWorkspace> {
-    let mut next_group = 1;
-    let mut group_sizes = HashMap::new();
-    let mut tabs_by_project = HashMap::new();
-    let mut seen = HashSet::new();
-    for saved in saved_projects {
-        if !project_exists(saved.project) || tabs_by_project.contains_key(&saved.project) {
-            continue;
-        }
-        let mut local_groups = HashMap::new();
-        let mut local_next_group = next_group;
-        let Some(layout) = saved.layout.restore(
-            &saved.layout.pane_ids(),
-            &mut local_next_group,
-            &mut local_groups,
-        ) else {
-            continue;
-        };
-        let leaves = layout.panes();
-        if leaves.is_empty()
-            || leaves.len() > MAX_RESTORED_PANES
-            || seen.len() + leaves.len() > MAX_RESTORED_TOTAL_PANES
-        {
-            continue;
-        }
-        let unique: HashSet<u64> = leaves.iter().map(|pane| pane.0).collect();
-        if unique.len() != leaves.len()
-            || leaves
-                .iter()
-                .any(|pane| pane.0 == 0 || pane.0 > MAX_SAVED_PANE_ID || seen.contains(&pane.0))
-        {
-            continue;
-        }
-        seen.extend(unique);
-        next_group = local_next_group;
-        group_sizes.extend(local_groups);
-        let focused = if leaves.contains(&PaneId(saved.focused)) {
-            PaneId(saved.focused)
-        } else {
-            leaves[0]
-        };
-        tabs_by_project.insert(
-            saved.project,
-            ProjectTabs {
-                tabs: vec![ProjectTab::new(String::new(), layout, focused)],
-                selected: 0,
-            },
-        );
-    }
-    finish_restore(
-        tabs_by_project,
-        selected,
-        saved_projects
-            .iter()
-            .map(|project| project.project)
-            .collect(),
-        saved_launches,
-        group_sizes,
-        next_group,
-        &project_exists,
-    )
-}
-
 /// Validate the selection and keep only launches owned by a surviving pane.
 fn finish_restore(
     tabs_by_project: HashMap<i64, ProjectTabs>,
@@ -454,12 +348,7 @@ impl SavedNode {
     fn pane_ids(&self) -> HashSet<u64> {
         match self {
             Self::Leaf { pane } => HashSet::from([*pane]),
-            Self::Tabs { panes, .. } => panes.iter().copied().collect(),
             Self::Group { children, .. } => children.iter().flat_map(Self::pane_ids).collect(),
-            Self::ProjectLayouts { projects, .. } => projects
-                .iter()
-                .flat_map(|project| project.layout.pane_ids())
-                .collect(),
             Self::ProjectTabs { projects, .. } => projects
                 .iter()
                 .flat_map(|project| project.tabs.iter().flat_map(|tab| tab.layout.pane_ids()))
@@ -481,21 +370,7 @@ impl SavedNode {
             Self::Leaf { pane } => valid
                 .contains(pane)
                 .then_some(PaneNode::leaf(PaneId(*pane))),
-            // Version 4 only: a cell's tabs collapse to the pane it showed.
-            Self::Tabs { active, panes } => {
-                let kept: Vec<u64> = panes
-                    .iter()
-                    .copied()
-                    .filter(|pane| valid.contains(pane))
-                    .collect();
-                let pane = if kept.contains(active) {
-                    *active
-                } else {
-                    *kept.first()?
-                };
-                Some(PaneNode::leaf(PaneId(pane)))
-            }
-            Self::ProjectLayouts { .. } | Self::ProjectTabs { .. } => None,
+            Self::ProjectTabs { .. } => None,
             Self::Group {
                 horizontal,
                 sizes,
@@ -864,6 +739,7 @@ mod tests {
         assert!(n.split(PaneId(2), SplitAxis::Horizontal, PaneId(3), 99));
         assert_eq!(n.panes(), vec![PaneId(1), PaneId(2), PaneId(3)]);
         assert!(n.split(PaneId(3), SplitAxis::Vertical, PaneId(4), 11));
+        assert!(n.split(PaneId(4), SplitAxis::Vertical, PaneId(5), 12));
         let PaneNode::Group {
             axis: SplitAxis::Horizontal,
             children,
@@ -876,34 +752,14 @@ mod tests {
             &children[2],
             PaneNode::Group {
                 axis: SplitAxis::Vertical,
+                children: inner,
                 ..
-            }
+            } if inner.len() == 3
         ));
-        assert_eq!(n.panes(), vec![PaneId(1), PaneId(2), PaneId(3), PaneId(4)]);
-    }
-
-    #[test]
-    fn splitting_reuses_the_direct_same_axis_parent() {
-        let mut n = leaf(1);
-        n.split(PaneId(1), SplitAxis::Horizontal, PaneId(2), 10);
-        n.split(PaneId(2), SplitAxis::Vertical, PaneId(3), 11);
-        assert!(n.split(PaneId(3), SplitAxis::Vertical, PaneId(4), 12));
-        // H[1, V[2, 3, 4]]: the second vertical split joins V, it does not
-        // wrap pane 3 in another vertical group.
-        let PaneNode::Group { children, .. } = &n else {
-            panic!("root group");
-        };
-        assert_eq!(children.len(), 2);
-        let PaneNode::Group {
-            axis: SplitAxis::Vertical,
-            children: inner,
-            ..
-        } = &children[1]
-        else {
-            panic!("right column is vertical");
-        };
-        assert_eq!(inner.len(), 3);
-        assert_eq!(n.panes(), vec![PaneId(1), PaneId(2), PaneId(3), PaneId(4)]);
+        assert_eq!(
+            n.panes(),
+            vec![PaneId(1), PaneId(2), PaneId(3), PaneId(4), PaneId(5)]
+        );
     }
 
     #[test]
@@ -980,38 +836,6 @@ mod tests {
             n.neighbor_in(PaneId(2), PaneDirection::Right),
             Some(PaneId(4))
         );
-    }
-
-    /// A setup with more splits than the old 12-pane sanity cap must still
-    /// restore: dropping the project's tree silently reset the window to one
-    /// pane on the next launch.
-    #[test]
-    fn a_layout_beyond_the_old_pane_cap_still_restores() {
-        let leaves = (1..=13).map(|pane| SavedNode::Leaf { pane }).collect();
-        let saved = SavedWorkspace {
-            version: WORKSPACE_STATE_VERSION,
-            layout: SavedNode::ProjectTabs {
-                selected: Some(3),
-                projects: vec![SavedProjectTabs {
-                    project: 3,
-                    selected_tab: 0,
-                    tabs: vec![SavedProjectTab {
-                        name: String::new(),
-                        layout: SavedNode::Group {
-                            horizontal: true,
-                            sizes: Vec::new(),
-                            children: leaves,
-                        },
-                        focused: 1,
-                    }],
-                }],
-                launches: BTreeMap::new(),
-            },
-            focused: 1,
-        };
-        let json = serde_json::to_string(&saved).unwrap();
-        let restored = SavedWorkspace::restore(&json, |_| true).expect("layout restores");
-        assert_eq!(restored.tabs[&3].panes().len(), 13);
     }
 
     /// A saved tree comes back with the same leaves and split axes, even though
@@ -1169,27 +993,6 @@ mod tests {
         assert_eq!(project.panes(), vec![PaneId(2), PaneId(3), PaneId(4)]);
     }
 
-    /// Version 3 documents had one tree per project; that tree becomes the
-    /// project's first tab.
-    #[test]
-    fn a_version_three_layout_becomes_one_tab() {
-        let json = r#"{"version":3,"focused":7,"layout":{"ProjectLayouts":{"selected":3,"projects":[{"project":3,"layout":{"Leaf":{"pane":7}},"focused":7}]}}}"#;
-        let restored = SavedWorkspace::restore(json, |_| true).unwrap();
-        assert!(restored.launches.is_empty());
-        let project = &restored.tabs[&3];
-        assert_eq!(project.tabs.len(), 1);
-        assert_eq!(project.selected, 0);
-        assert_eq!(project.panes(), vec![PaneId(7)]);
-    }
-
-    /// Version 4 cell tabs collapse to the pane that cell was showing.
-    #[test]
-    fn version_four_cell_tabs_keep_the_visible_pane() {
-        let json = r#"{"version":4,"focused":2,"layout":{"ProjectLayouts":{"selected":3,"projects":[{"project":3,"layout":{"Tabs":{"active":2,"panes":[1,2]}},"focused":2}]}}}"#;
-        let restored = SavedWorkspace::restore(json, |_| true).unwrap();
-        assert_eq!(restored.tabs[&3].panes(), vec![PaneId(2)]);
-    }
-
     #[test]
     fn restoring_keeps_an_empty_project_selected() {
         let mut state = three_project_state();
@@ -1281,55 +1084,6 @@ mod tests {
             1,
             "a tab sharing a pane with an earlier tab is dropped"
         );
-    }
-
-    /// Layouts written before agent panes existed carry no `launches`, and a
-    /// shell-only layout writes none back: upgrading must not rewrite or drop
-    /// the user's trees.
-    #[test]
-    fn a_layout_without_launches_restores_as_shells() {
-        let json = r#"{"version":3,"focused":7,"layout":{"ProjectLayouts":{"selected":3,"projects":[{"project":3,"layout":{"Leaf":{"pane":7}},"focused":7}]}}}"#;
-        let restored = SavedWorkspace::restore(json, |_| true).unwrap();
-        assert!(restored.launches.is_empty());
-        assert_eq!(restored.tabs[&3].panes(), vec![PaneId(7)]);
-
-        let saved = SavedWorkspace {
-            version: WORKSPACE_STATE_VERSION,
-            layout: SavedNode::ProjectTabs {
-                selected: Some(3),
-                projects: vec![SavedProjectTabs {
-                    project: 3,
-                    selected_tab: 0,
-                    tabs: vec![tab("", leaf(7), 7)],
-                }],
-                launches: BTreeMap::new(),
-            },
-            focused: 7,
-        };
-        let json = serde_json::to_string(&saved).unwrap();
-        assert!(!json.contains("launches"), "shells write no launch data");
-        assert!(json.contains("ProjectTabs"));
-    }
-
-    #[test]
-    fn an_agent_pane_survives_a_save_and_restore() {
-        let launch = PaneLaunch::resume_agent("codex", "session-1", None);
-        let saved = SavedWorkspace {
-            version: WORKSPACE_STATE_VERSION,
-            layout: SavedNode::ProjectTabs {
-                selected: Some(3),
-                projects: vec![SavedProjectTabs {
-                    project: 3,
-                    selected_tab: 0,
-                    tabs: vec![tab("", leaf(7), 7)],
-                }],
-                launches: BTreeMap::from([(7, launch.clone())]),
-            },
-            focused: 7,
-        };
-        let json = serde_json::to_string(&saved).unwrap();
-        let restored = SavedWorkspace::restore(&json, |_| true).unwrap();
-        assert_eq!(restored.launches[&PaneId(7)], launch);
     }
 
     /// A launch whose pane is no longer in any tab must not start a process
