@@ -18,6 +18,9 @@ private enum InboxFilter: String, CaseIterable, Identifiable {
 
 struct InboxView: View {
     @Bindable var appState: AppState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
     @State private var path: [PaneSummary] = []
     @State private var collapsedProjects: Set<Int64> = []
     @State private var filter: InboxFilter = .all
@@ -102,11 +105,7 @@ struct InboxView: View {
                 if !appState.isConnected {
                     reconnectBannerSection
                 } else if let error = appState.lastError {
-                    Section {
-                        Label(error, systemImage: "wifi.exclamationmark")
-                            .foregroundStyle(KumuTheme.statusPermission)
-                            .font(.footnote)
-                    }
+                    errorSection(error)
                 }
 
                 if !sorted.isEmpty {
@@ -132,9 +131,9 @@ struct InboxView: View {
                                     ? { respond(pane, text: "n") }
                                     : nil
                             )
-                            .listRowBackground(
-                                KumuTheme.statusColor(for: pane).opacity(0.07)
-                            )
+                            .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 if !pane.exited {
                                     Button(role: .destructive) {
@@ -152,20 +151,7 @@ struct InboxView: View {
                             }
                         }
                     } header: {
-                        HStack(spacing: 6) {
-                            Text("需要你")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(KumuTheme.statusPermission)
-                            Text("\(attentionPanes.count)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.tertiary)
-                            Spacer()
-                        }
-                        .textCase(nil)
-                    } footer: {
-                        Text("点击「允许 / 拒绝」直接回应 Agent，不必打开终端。")
-                            .font(.caption2)
-                            .textCase(nil)
+                        attentionHeader(count: attentionPanes.count)
                     }
                 }
 
@@ -178,14 +164,7 @@ struct InboxView: View {
                         Section {
                             if !isCollapsed {
                                 if group.panes.isEmpty {
-                                    Button {
-                                        openNewTerminal(projectId: group.project.id)
-                                    } label: {
-                                        Label("新建终端", systemImage: "plus.circle")
-                                            .font(.subheadline)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .disabled(appState.isCreatingTerminal || !appState.isConnected)
+                                    newTerminalRow(projectId: group.project.id)
                                 } else {
                                     ForEach(group.panes) { pane in
                                         InboxPaneRow(
@@ -195,6 +174,9 @@ struct InboxView: View {
                                             onApprove: nil,
                                             onDeny: nil
                                         )
+                                        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+                                        .listRowBackground(Color.clear)
+                                        .listRowSeparator(.hidden)
                                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                             if !pane.exited {
                                                 Button(role: .destructive) {
@@ -213,7 +195,8 @@ struct InboxView: View {
                     }
                 }
             }
-            .listStyle(.insetGrouped)
+            .listStyle(.plain)
+            .listSectionSpacing(14)
             .scrollContentBackground(.hidden)
             .background(KumuTheme.background)
             .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索项目、终端或 Agent")
@@ -224,7 +207,7 @@ struct InboxView: View {
                     await appState.reconnectNow()
                 }
             }
-            .navigationTitle("Kumu")
+            .navigationTitle("会话")
             .navigationBarTitleDisplayMode(.large)
             .navigationDestination(for: PaneSummary.self) { pane in
                 TerminalPaneView(appState: appState, initialPane: pane)
@@ -248,9 +231,30 @@ struct InboxView: View {
             }
             .task {
                 consumeDeepLink()
+                #if DEBUG
+                applyPreviewHooksIfNeeded()
+                #endif
             }
         }
     }
+
+    #if DEBUG
+    /// Screenshot hooks for local UI verification (`KUMU_UI_PREVIEW`):
+    /// `inbox-settings` opens the settings sheet; `terminal` pushes the
+    /// first attention pane. Inert in release builds.
+    private func applyPreviewHooksIfNeeded() {
+        switch ProcessInfo.processInfo.environment["KUMU_UI_PREVIEW"] ?? "" {
+        case "inbox-settings":
+            showSettings = true
+        case "terminal":
+            if let pane = appState.sortedPanes.first(where: \.needsAttention) ?? appState.sortedPanes.first {
+                path = [pane]
+            }
+        default:
+            break
+        }
+    }
+    #endif
 
     /// Notification taps arrive before (or without) the inbox list, so keep the
     /// requested pane until its data lands, then replace the stack with it.
@@ -275,7 +279,7 @@ struct InboxView: View {
                     .fill(appState.isConnected ? KumuTheme.statusRunning : KumuTheme.statusPermission)
                     .frame(width: 7, height: 7)
                 Text(hostDisplayName)
-                    .font(.caption.weight(.medium))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .frame(maxWidth: 140, alignment: .leading)
@@ -283,9 +287,14 @@ struct InboxView: View {
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(KumuTheme.secondarySurface, in: Capsule())
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(KumuTheme.surface, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(KumuTheme.border, lineWidth: 1)
+            )
+            .shadow(color: KumuTheme.cardShadow, radius: 6, y: 2)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("连接状态与设置")
@@ -307,33 +316,68 @@ struct InboxView: View {
                 Haptics.lightTap()
                 Task { await appState.reconnectNow() }
             } label: {
-                HStack(spacing: 10) {
-                    if appState.isReconnecting {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "wifi.slash")
-                            .foregroundStyle(KumuTheme.statusPermission)
-                    }
+                HStack(spacing: 12) {
+                    KumuIconBadge(
+                        systemName: "wifi.slash",
+                        tint: KumuTheme.statusPermission,
+                        size: 38
+                    )
+
                     VStack(alignment: .leading, spacing: 2) {
                         Text(appState.isReconnecting ? "正在重新连接桌面端…" : "与桌面端断开连接")
-                            .font(.subheadline.weight(.medium))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                         Text(appState.lastError ?? "轻点重试，或检查桌面端 Kumu 是否仍在运行")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer()
-                    if !appState.isReconnecting {
+
+                    Spacer(minLength: 8)
+
+                    if appState.isReconnecting {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
                         Text("重连")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(KumuTheme.accent)
+                            .foregroundStyle(KumuTheme.ctaForeground(for: colorScheme))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(KumuTheme.accent))
                     }
                 }
-                .padding(.vertical, 2)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .disabled(appState.isReconnecting)
+            .padding(14)
+            .kumuCard(cornerRadius: 18)
+            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+        }
+    }
+
+    private func errorSection(_ error: String) -> some View {
+        Section {
+            Label(error, systemImage: "wifi.exclamationmark")
+                .font(.footnote)
+                .foregroundStyle(KumuTheme.statusPermission)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(
+                    KumuTheme.statusPermission.opacity(0.1),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(KumuTheme.statusPermission.opacity(0.24), lineWidth: 1)
+                )
+                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
         }
     }
 
@@ -345,10 +389,11 @@ struct InboxView: View {
                     filterChip(.attention, count: attention, highlightColor: KumuTheme.statusPermission)
                     filterChip(.running, count: running, highlightColor: KumuTheme.statusRunning)
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 4)
             }
-            .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
+            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 2, trailing: 16))
             .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
         }
     }
 
@@ -357,27 +402,35 @@ struct InboxView: View {
         let activeColor = highlightColor ?? KumuTheme.accent
         return Button {
             Haptics.selection()
-            withAnimation(.easeInOut(duration: 0.15)) {
+            if reduceMotion {
                 filter = item
+            } else {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    filter = item
+                }
             }
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Text(item.title)
-                    .font(.caption.weight(.semibold))
+                    .font(.subheadline.weight(.semibold))
                 if count > 0 {
                     Text("\(count)")
-                        .font(.caption2.monospacedDigit().weight(.semibold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
                         .background(
-                            isSelected ? Color.white.opacity(0.24) : activeColor.opacity(0.14),
+                            isSelected ? Color.white.opacity(0.26) : activeColor.opacity(0.14),
                             in: Capsule()
                         )
                 }
             }
-            .foregroundStyle(isSelected ? Color.white : (count > 0 && highlightColor != nil ? activeColor : Color.primary))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .foregroundStyle(
+                isSelected
+                    ? KumuTheme.ctaForeground(for: colorScheme)
+                    : (count > 0 && highlightColor != nil ? activeColor : Color.primary)
+            )
+            .padding(.horizontal, 15)
+            .frame(minHeight: 36)
             .background(
                 isSelected ? activeColor : KumuTheme.surface,
                 in: Capsule()
@@ -386,37 +439,108 @@ struct InboxView: View {
                 Capsule()
                     .strokeBorder(isSelected ? Color.clear : KumuTheme.border, lineWidth: 1)
             )
+            .shadow(
+                color: isSelected ? activeColor.opacity(0.3) : .clear,
+                radius: 8,
+                y: 3
+            )
         }
         .buttonStyle(.plain)
     }
 
+    private func attentionHeader(count: Int) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(KumuTheme.statusPermission)
+                .frame(width: 8, height: 8)
+            Text("需要你")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(.primary)
+            Text("\(count)")
+                .font(.caption2.monospacedDigit().weight(.bold))
+                .foregroundStyle(KumuTheme.statusPermission)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(KumuTheme.statusPermission.opacity(0.14), in: Capsule())
+            Spacer()
+            Text("可直接在卡片上处理")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 20)
+        .textCase(nil)
+    }
+
+    private func newTerminalRow(projectId: Int64) -> some View {
+        Button {
+            openNewTerminal(projectId: projectId)
+        } label: {
+            HStack(spacing: 10) {
+                KumuIconBadge(systemName: "plus", tint: .secondary, size: 34)
+                Text("新建终端")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(appState.isCreatingTerminal || !appState.isConnected)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .kumuCard(cornerRadius: 18, shadowRadius: 8, shadowY: 3)
+        .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+    }
+
     @ViewBuilder
     private var emptyStateView: some View {
-        if filter != .all || !trimmedQuery.isEmpty {
-            ContentUnavailableView {
-                Label("没有匹配的终端", systemImage: "line.3.horizontal.decrease.circle")
-            } description: {
-                Text("尝试清除筛选条件或搜索关键词。")
-            } actions: {
-                Button("显示全部") {
-                    filter = .all
-                    searchText = ""
+        Section {
+            Group {
+                if filter != .all || !trimmedQuery.isEmpty {
+                    ContentUnavailableView {
+                        Label("没有匹配的终端", systemImage: "line.3.horizontal.decrease.circle")
+                    } description: {
+                        Text("尝试清除筛选条件或搜索关键词。")
+                    } actions: {
+                        Button("显示全部") {
+                            filter = .all
+                            searchText = ""
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(KumuTheme.accent)
+                    }
+                } else {
+                    ContentUnavailableView(
+                        "暂无终端",
+                        systemImage: "terminal",
+                        description: Text("点右上角 + 新建一个终端，或在桌面端 Kumu 打开项目。")
+                    )
                 }
-                .buttonStyle(.bordered)
             }
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
+            .kumuCard(cornerRadius: 20, shadowRadius: 8, shadowY: 3)
+            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
             .listRowBackground(Color.clear)
-        } else {
-            ContentUnavailableView(
-                "暂无终端",
-                systemImage: "terminal",
-                description: Text("点右上角 + 新建一个终端，或在桌面端 Kumu 打开项目。")
-            )
-            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
         }
     }
 
     @ViewBuilder
     private var newTerminalMenu: some View {
+        let label = Image(systemName: "plus")
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.primary)
+            .frame(width: 32, height: 32)
+            .background(KumuTheme.surface, in: Circle())
+            .overlay(
+                Circle()
+                    .strokeBorder(KumuTheme.border, lineWidth: 1)
+            )
+            .shadow(color: KumuTheme.cardShadow, radius: 6, y: 2)
+
         if appState.projects.count > 1 {
             Menu {
                 ForEach(appState.projects) { project in
@@ -430,63 +554,61 @@ struct InboxView: View {
                     }
                 }
             } label: {
-                Image(systemName: "plus")
-                    .fontWeight(.semibold)
+                label
             }
             .disabled(appState.isCreatingTerminal || !appState.isConnected)
         } else {
             Button {
                 openNewTerminal(projectId: appState.projects.first?.id)
             } label: {
-                Image(systemName: "plus")
-                    .fontWeight(.semibold)
+                label
             }
             .disabled(appState.isCreatingTerminal || !appState.isConnected)
         }
     }
 
     private func projectHeader(_ project: ProjectSummary, isCollapsed: Bool, count: Int) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Button {
                 Haptics.selection()
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    if isCollapsed {
-                        collapsedProjects.remove(project.id)
-                    } else {
-                        collapsedProjects.insert(project.id)
+                if reduceMotion {
+                    toggleProject(project.id, isCollapsed: isCollapsed)
+                } else {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        toggleProject(project.id, isCollapsed: isCollapsed)
                     }
                 }
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: 10)
-                    Image(systemName: "folder")
-                        .font(.caption)
-                        .foregroundStyle(project.selected ? KumuTheme.accent : .secondary)
+                HStack(spacing: 8) {
+                    KumuIconBadge(
+                        systemName: "folder.fill",
+                        tint: project.selected ? KumuTheme.accent : .secondary,
+                        size: 28
+                    )
                     Text(project.name)
-                        .font(.footnote.weight(.semibold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     if project.selected {
                         Text("当前")
-                            .font(.caption2.weight(.medium))
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(KumuTheme.accent)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(KumuTheme.accent.opacity(0.14), in: Capsule())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(KumuTheme.accent.opacity(0.13), in: Capsule())
                     }
-                    if isCollapsed && count > 0 {
-                        Text("\(count)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.tertiary)
-                    }
+                    Text("\(count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(isCollapsed ? "展开 \(project.name)" : "折叠 \(project.name)")
 
             Spacer()
 
@@ -496,13 +618,27 @@ struct InboxView: View {
                 Image(systemName: "plus")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .padding(6)
+                    .frame(width: 28, height: 28)
+                    .background(KumuTheme.surface, in: Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(KumuTheme.border, lineWidth: 1)
+                    )
             }
             .buttonStyle(.plain)
             .disabled(appState.isCreatingTerminal || !appState.isConnected)
             .accessibilityLabel("在 \(project.name) 中新建终端")
         }
+        .padding(.horizontal, 20)
         .textCase(nil)
+    }
+
+    private func toggleProject(_ projectId: Int64, isCollapsed: Bool) {
+        if isCollapsed {
+            collapsedProjects.remove(projectId)
+        } else {
+            collapsedProjects.insert(projectId)
+        }
     }
 
     private func open(_ pane: PaneSummary) {
@@ -524,32 +660,33 @@ struct InboxView: View {
     }
 }
 
-/// One inbox row. Tapping opens the terminal; permission rows expose the two
-/// answers inline so approving never costs a navigation.
+/// One inbox card. Tapping opens the terminal; permission cards expose the
+/// two answers as a full-width action row so approving never costs a
+/// navigation.
 private struct InboxPaneRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     let pane: PaneSummary
     let prominent: Bool
     let onOpen: () -> Void
     let onApprove: (() -> Void)?
     let onDeny: (() -> Void)?
 
+    private var statusColor: Color {
+        KumuTheme.statusColor(for: pane)
+    }
+
     var body: some View {
-        HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: prominent && onApprove != nil ? 12 : 0) {
             Button(action: onOpen) {
-                HStack(spacing: 10) {
-                    if pane.isAgent {
-                        StatusDot(pane: pane, size: prominent ? 8 : 7)
-                    } else {
-                        Image(systemName: "terminal")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 15)
-                    }
+                HStack(spacing: 12) {
+                    leadingBadge
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
                             Text(pane.displayTitle)
                                 .font(.subheadline.weight(prominent ? .semibold : .medium))
+                                .foregroundStyle(.primary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             if pane.unread {
@@ -559,27 +696,16 @@ private struct InboxPaneRow: View {
                             }
                         }
 
-                        HStack(spacing: 5) {
-                            Text(subtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            if pane.needsAttention {
-                                Text(pane.statusLabel)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(KumuTheme.statusColor(for: pane))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(
-                                        KumuTheme.statusColor(for: pane).opacity(0.14),
-                                        in: Capsule()
-                                    )
-                            }
-                        }
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
 
-                    Spacer(minLength: 6)
+                    Spacer(minLength: 8)
+
+                    trailing
                 }
                 .contentShape(Rectangle())
             }
@@ -587,28 +713,53 @@ private struct InboxPaneRow: View {
             .accessibilityLabel("\(pane.displayTitle)，\(pane.statusLabel)")
 
             if let onApprove {
-                HStack(spacing: 6) {
+                HStack(spacing: 10) {
                     quickAction("允许", tint: KumuTheme.statusRunning, filled: true, action: onApprove)
                     if let onDeny {
                         quickAction("拒绝", tint: KumuTheme.statusFailed, filled: false, action: onDeny)
                     }
                 }
-            } else {
-                HStack(spacing: 6) {
-                    if pane.isAgent {
-                        StatusBadge(pane: pane)
-                    } else if pane.exited {
-                        Text("已退出")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
             }
         }
-        .padding(.vertical, prominent ? 5 : 3)
+        .padding(prominent ? 14 : 12)
+        .kumuCard(
+            cornerRadius: prominent ? 20 : 18,
+            borderColor: prominent ? statusColor.opacity(0.38) : KumuTheme.border,
+            shadowRadius: prominent ? 16 : 9,
+            shadowY: prominent ? 7 : 3
+        )
+    }
+
+    @ViewBuilder
+    private var leadingBadge: some View {
+        if pane.isAgent {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(statusColor.opacity(0.13))
+                    .frame(width: 40, height: 40)
+                StatusDot(pane: pane, size: 9)
+            }
+        } else {
+            KumuIconBadge(systemName: "terminal", tint: .secondary, size: 40)
+        }
+    }
+
+    @ViewBuilder
+    private var trailing: some View {
+        HStack(spacing: 6) {
+            if pane.isAgent {
+                StatusBadge(pane: pane)
+            } else if pane.exited {
+                Text("已退出")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            if !(prominent && onApprove != nil) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+        }
     }
 
     private func quickAction(
@@ -619,20 +770,32 @@ private struct InboxPaneRow: View {
     ) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(filled ? Color.white : tint)
-                .padding(.horizontal, 10)
-                .frame(height: 30)
+                .font(.subheadline.weight(.semibold))
+                // The filled tint is the light status green in dark mode,
+                // where white text would be unreadable.
+                .foregroundStyle(
+                    filled
+                        ? KumuTheme.ctaForeground(for: colorScheme)
+                        : tint
+                )
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 40)
                 .background(
-                    filled ? tint : tint.opacity(0.14),
-                    in: Capsule()
+                    Capsule().fill(filled ? tint : tint.opacity(0.13))
                 )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityLabel(title)
     }
 
+    /// The project already frames every grouped row, so ordinary rows lead
+    /// with tab/agent instead of repeating the project name; pinned
+    /// "需要你" cards span projects and keep it.
     private var subtitle: String {
-        var parts = [pane.projectName]
+        var parts: [String] = []
+        if prominent {
+            parts.append(pane.projectName)
+        }
         if let tab = pane.tabName, !tab.isEmpty {
             parts.append(tab)
         }
@@ -640,6 +803,9 @@ private struct InboxPaneRow: View {
             parts.append(agent)
         } else if !pane.command.isEmpty {
             parts.append(pane.command)
+        }
+        if parts.isEmpty {
+            parts.append(pane.projectName)
         }
         return parts.joined(separator: " · ")
     }

@@ -78,6 +78,41 @@ enum KumuTheme {
         }
     )
 
+    /// Full-width call-to-action fill. A shallow top-to-bottom gradient keeps
+    /// the large primary buttons from reading as flat, while staying on the
+    /// same indigo hue as the rest of the app.
+    static let ctaGradient = LinearGradient(
+        colors: [
+            Color(uiColor: UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(hex: 0x7DB4FF)
+                    : UIColor(hex: 0x6C84F5)
+            }),
+            Color(uiColor: UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(hex: 0x4E86E8)
+                    : UIColor(hex: 0x4B62DD)
+            }),
+        ],
+        startPoint: .top,
+        endPoint: .bottom
+    )
+
+    /// Foreground for filled accent/CTA surfaces. In dark mode those fills are
+    /// light tints, so use dark text to keep contrast sufficient.
+    static func ctaForeground(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? Color.black.opacity(0.85) : .white
+    }
+
+    /// Soft elevation used by floating cards on the connect screen.
+    static let cardShadow = Color(
+        uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.black.withAlphaComponent(0.42)
+                : UIColor.black.withAlphaComponent(0.07)
+        }
+    )
+
     // MARK: - Semantic Status Colors (High-contrast in both Light & Dark)
 
     static let statusPermission = Color(
@@ -240,5 +275,11 @@ extension UIColor {
         let g = CGFloat((hex >> 8) & 0xFF) / 255.0
         let b = CGFloat(hex & 0xFF) / 255.0
         self.init(red: r, green: g, blue: b, alpha: alpha)
+    }
+}
+
+extension Color {
+    init(hex: UInt32, alpha: Double = 1.0) {
+        self.init(uiColor: UIColor(hex: hex, alpha: CGFloat(alpha)))
     }
 }
