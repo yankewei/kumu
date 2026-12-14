@@ -84,7 +84,7 @@ pub(super) mod view {
     use nsh_base::theme as active_theme;
     use nsh_core::ContextMenuEvent;
     use nsh_core::element::desktop::{MenuItem, popup_menu_at};
-    use nsh_core::element::{scroll, virtual_list};
+    use nsh_core::element::{list, scroll};
     use nsh_core::prelude::*;
 
     const AGENT_ROW_HEIGHT: f32 = 40.0;
@@ -352,6 +352,7 @@ pub(super) mod view {
             if !collapsed {
                 hdr = hdr.child(
                     text(snap.agents.len().to_string())
+                        .tabular_nums()
                         .text_size(text_xs_size)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || active_theme().muted_foreground),
@@ -402,7 +403,7 @@ pub(super) mod view {
                 let rows = Arc::new(snap.agents);
                 let row_count = rows.len();
                 let tx_rows = tx_body.clone();
-                virtual_list(row_count, move |pos| {
+                list(row_count, move |pos| {
                     let Some(row) = rows.get(pos.index()) else {
                         return view().h(px(AGENT_ROW_HEIGHT)).into_element();
                     };

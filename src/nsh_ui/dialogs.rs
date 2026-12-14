@@ -162,6 +162,17 @@ mod view {
             ),
         };
 
+        // Non-destructive confirms focus their primary button directly via
+        // `confirm_ref.focus()` once laid out; disabling dialog auto-focus
+        // avoids a transient focus flash on Cancel before switching.
+        let dialog_auto_focus = !matches!(
+            spec,
+            DialogSpec::Confirm {
+                destructive: false,
+                ..
+            }
+        );
+
         let (dialog_role, dialog_label) = match &spec {
             DialogSpec::TextInput { title, .. } | DialogSpec::WorktreePicker { title, .. } => {
                 (AccessibilityRole::Dialog, title.clone())
@@ -933,6 +944,7 @@ mod view {
         dialog()
             .role(dialog_role)
             .label(dialog_label)
+            .auto_focus(dialog_auto_focus)
             .on_cancel(move || send(&tx_cancel, DialogOutcome::Dismissed))
             .child(
                 view()

@@ -998,7 +998,7 @@ impl KumuApp {
                             ));
                     }
                 }
-                if let Some(handle) = &this.settings_window {
+                if let super::SettingsWindowState::Open(handle) = &this.settings_window {
                     let _ = handle.update(cx, |view, _, cx| {
                         if let Ok(settings) = view.downcast::<SettingsWindow>() {
                             settings.update(cx, |settings, cx| settings.refresh_cli_status(cx));
@@ -1012,28 +1012,54 @@ impl KumuApp {
 
     /// Focus the settings window if it's open, else open a new one.
     pub(super) fn open_settings(&mut self, show_updates: bool, cx: &mut Context<Self>) {
-        let activate = |view: AnyView, window: &mut Window, cx: &mut App| {
-            if show_updates && let Ok(settings) = view.downcast::<SettingsWindow>() {
-                settings.update(cx, |settings, cx| settings.show_updates(cx));
+        let activate = |show_updates: bool| {
+            move |view: AnyView, window: &mut Window, cx: &mut App| {
+                if show_updates && let Ok(settings) = view.downcast::<SettingsWindow>() {
+                    settings.update(cx, |settings, cx| settings.show_updates(cx));
+                }
+                window.activate_window();
             }
-            window.activate_window();
         };
-        if let Some(handle) = &self.settings_window
-            && handle.update(cx, activate).is_ok()
-        {
-            return;
+        match &mut self.settings_window {
+            super::SettingsWindowState::Open(handle)
+                if handle.update(cx, activate(show_updates)).is_ok() =>
+            {
+                return;
+            }
+            super::SettingsWindowState::Opening {
+                show_updates: pending,
+            } => {
+                *pending |= show_updates;
+                return;
+            }
+            _ => {}
         }
+        self.settings_window = super::SettingsWindowState::Opening { show_updates };
         let mut options = crate::ui::titlebar::window_options();
         options.window_bounds = Some(WindowBounds::centered(None, size(px(680.), px(640.)), cx));
         options.window_min_size = Some(size(px(680.), px(640.)));
         let updater = self.updater.clone();
-        if let Ok(handle) = cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, |window, cx| {
             cx.new(|cx| SettingsWindow::new(updater, window, cx))
-        }) {
-            let handle: gpui::AnyWindowHandle = handle.into();
-            handle.update(cx, activate).ok();
-            self.settings_window = Some(handle);
-        }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = open_task.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(handle) => {
+                    let show_updates = match this.settings_window {
+                        super::SettingsWindowState::Opening { show_updates } => show_updates,
+                        _ => show_updates,
+                    };
+                    let handle: gpui::AnyWindowHandle = handle.into();
+                    handle.update(cx, activate(show_updates)).ok();
+                    this.settings_window = super::SettingsWindowState::Open(handle);
+                }
+                Err(_) => {
+                    this.settings_window = super::SettingsWindowState::Closed;
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {

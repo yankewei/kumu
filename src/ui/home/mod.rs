@@ -71,13 +71,19 @@ const SIDEBAR_WIDTH: f32 = 256.;
 pub(super) const SIDEBAR_MIN_WIDTH: f32 = 180.;
 pub(super) const SIDEBAR_MAX_WIDTH: f32 = 520.;
 
+pub(super) enum SettingsWindowState {
+    Closed,
+    Opening { show_updates: bool },
+    Open(AnyWindowHandle),
+}
+
 pub struct KumuApp {
     /// Projects and their live shells; the home view draws it and hands it
     /// every user action.
     workspace: Entity<Workspace>,
     /// Owned by the home window so closing Settings does not interrupt an update.
     updater: Entity<Updater>,
-    settings_window: Option<AnyWindowHandle>,
+    settings_window: SettingsWindowState,
     /// Project currently shown in the content area.
     selected: Option<i64>,
     /// Terminals that requested attention while unattended, mapped to their
@@ -629,7 +635,7 @@ impl KumuApp {
         let mut app = Self {
             workspace,
             updater,
-            settings_window: None,
+            settings_window: SettingsWindowState::Closed,
             selected: None,
             unread_notifications: HashMap::new(),
             artifact_unread: HashSet::new(),

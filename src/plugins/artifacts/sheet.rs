@@ -959,7 +959,12 @@ mod nsh_view {
                             })
                             .text_color(move || active_theme().muted_foreground),
                     )
-                    .child(meta_text(right_meta).flex_shrink_0().app_class("truncate")),
+                    .child(
+                        meta_text(right_meta)
+                            .flex_shrink_0()
+                            .tabular_nums()
+                            .app_class("truncate"),
+                    ),
             )
         });
 
@@ -967,6 +972,7 @@ mod nsh_view {
 
         sheet()
             .open(move || Some(open.get()))
+            .auto_focus(false)
             .side(Placement::Right)
             .close_on_escape(true)
             .close_on_backdrop_press(true)

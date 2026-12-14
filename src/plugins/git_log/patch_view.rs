@@ -214,6 +214,7 @@ mod nsh_view {
         // Reading controls & UI state.
         let layout = signal(DiffLayout::Unified);
         let soft_wrap = signal(false);
+        let ignore_whitespace = signal(false);
         let wide_mode = signal(false);
         let sidebar_open = signal(true);
         let collapsed_files: Signal<HashSet<String>> = signal(HashSet::new());
@@ -343,6 +344,7 @@ mod nsh_view {
             let scope = scope_sig.get();
             let cur_layout = layout.get();
             let cur_wrap = soft_wrap.get();
+            let cur_ignore_ws = ignore_whitespace.get();
             let cur_wide = wide_mode.get();
             let cur_sidebar = sidebar_open.get();
             let hunks_total = total_hunks.get();
@@ -373,6 +375,7 @@ mod nsh_view {
                                         .child(
                                             text(format!("+{total_added}"))
                                                 .font_family(mono_font)
+                                                .tabular_nums()
                                                 .text_size(text_xs_size)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(success_color),
@@ -380,6 +383,7 @@ mod nsh_view {
                                         .child(
                                             text(format!("−{total_deleted}"))
                                                 .font_family(mono_font)
+                                                .tabular_nums()
                                                 .text_size(text_xs_size)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(move || active_theme().destructive),
@@ -447,12 +451,14 @@ mod nsh_view {
             if file_count > 1 {
                 right = right.child(
                     view()
+                        .app_class("@max-[920px]/diff-hdr:hidden")
                         .px_2()
                         .py_0p5()
                         .rounded(move || active_theme().radius)
                         .bg(move || active_theme().muted)
                         .child(
                             text(format!("{viewed_count} / {file_count} 已查看"))
+                                .tabular_nums()
                                 .text_size(text_xs_size)
                                 .text_color(move || {
                                     if viewed_count == file_count {
@@ -550,6 +556,53 @@ mod nsh_view {
                     })),
             );
 
+            // Ignore whitespace toggle
+            right = right.child(
+                view()
+                    .role(AccessibilityRole::Button)
+                    .label("忽略空白")
+                    .tooltip(kumu_tooltip(if cur_ignore_ws {
+                        "显示空白变更"
+                    } else {
+                        "忽略空白变更"
+                    }))
+                    .px_2()
+                    .py_1()
+                    .rounded(move || active_theme().radius)
+                    .border_1()
+                    .border_color(move || {
+                        if cur_ignore_ws {
+                            link_color().opacity(0.6)
+                        } else {
+                            active_theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if cur_ignore_ws {
+                            link_color().opacity(0.14)
+                        } else {
+                            AdaptiveColor::TRANSPARENT
+                        }
+                    })
+                    .app_class("cursor-pointer")
+                    .hover(|s| s.bg(move || active_theme().accent.opacity(0.5)))
+                    .on_press(move || {
+                        ignore_whitespace.update(|w| *w = !*w);
+                        current_hunk.set(None);
+                    })
+                    .child(
+                        text("忽略空白")
+                            .text_size(text_xs_size)
+                            .text_color(move || {
+                                if cur_ignore_ws {
+                                    link_color()
+                                } else {
+                                    active_theme().muted_foreground
+                                }
+                            }),
+                    ),
+            );
+
             // Hunk navigation stepper
             if hunks_total > 0 {
                 let dv_prev = dv_hunk_prev;
@@ -587,6 +640,7 @@ mod nsh_view {
                             text(counter)
                                 .px_1()
                                 .font_family(mono_font)
+                                .tabular_nums()
                                 .text_size(text_xs_size)
                                 .text_color(move || active_theme().muted_foreground),
                         )
@@ -693,6 +747,7 @@ mod nsh_view {
             );
 
             view()
+                .app_class("@container/diff-hdr")
                 .flex_row()
                 .flex_shrink_0()
                 .w_full()
@@ -878,6 +933,7 @@ mod nsh_view {
                                 r.child(
                                     text(format!("+{added}"))
                                         .font_family(mono_font)
+                                        .tabular_nums()
                                         .text_size(text_xs_size)
                                         .text_color(success_color),
                                 )
@@ -886,6 +942,7 @@ mod nsh_view {
                                 r.child(
                                     text(format!("−{deleted}"))
                                         .font_family(mono_font)
+                                        .tabular_nums()
                                         .text_size(text_xs_size)
                                         .text_color(move || active_theme().destructive),
                                 )
@@ -1009,6 +1066,7 @@ mod nsh_view {
                     .min_w_0()
                     .layout(move || layout.get())
                     .soft_wrap(move || soft_wrap.get())
+                    .ignore_whitespace(move || ignore_whitespace.get())
                     .indicators(DiffIndicators::Classic)
                     .patch(move || patch_text_sig.get().map(SharedString::from))
                     .annotations(move || annotations_memo.get())
@@ -1114,12 +1172,14 @@ mod nsh_view {
                                         .child(
                                             text(format!("+{added}"))
                                                 .font_family(mono_font)
+                                                .tabular_nums()
                                                 .text_size(text_xs_size)
                                                 .text_color(success_color),
                                         )
                                         .child(
                                             text(format!("−{deleted}"))
                                                 .font_family(mono_font)
+                                                .tabular_nums()
                                                 .text_size(text_xs_size)
                                                 .text_color(move || active_theme().destructive),
                                         ),
@@ -1194,6 +1254,7 @@ mod nsh_view {
                                 text(label)
                                     .app_class("truncate")
                                     .font_family(mono_font)
+                                    .tabular_nums()
                                     .text_size(text_xs_size)
                                     .text_color(move || active_theme().muted_foreground),
                             )
@@ -1612,6 +1673,7 @@ mod nsh_view {
 
         sheet()
             .open(move || Some(open.get()))
+            .auto_focus(false)
             .side(Placement::Right)
             .close_on_escape(true)
             .close_on_backdrop_press(true)
@@ -2179,15 +2241,15 @@ mod tests {
 diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -1,2 +1,2 @@
+@@ -1,1 +1,1 @@
 -let old = 1;
 +let new = 2;
 diff --git a/src/util.rs b/src/util.rs
 --- a/src/util.rs
 +++ b/src/util.rs
-@@ -1,1 +1,2 @@
- fn a() {}
-+fn b() {}
+@@ -1,1 +1,1 @@
+-fn a() {}
++  fn a() {}
 ";
         let (normalized, index) = normalize_and_index_patch(raw, false);
         assert_eq!(index.files.len(), 2);
@@ -2235,6 +2297,12 @@ diff --git a/src/util.rs b/src/util.rs
             .expect("multi-file sidebar renders");
         app.wait_for("优化 Git Diff 折叠视图")
             .expect("agent session title renders in target selector");
+        app.wait_for("text:2 处")
+            .expect("both content and whitespace hunks counted by default");
+        app.press("label:忽略空白")
+            .expect("toggle ignore whitespace");
+        app.wait_for("text:1 处")
+            .expect("whitespace-only hunk filtered out when ignore whitespace is enabled");
         app.press("label:关闭 Diff 面板")
             .expect("press close diff sheet button");
         // The sheet sends `Close` when its close transition finishes, so wait

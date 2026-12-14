@@ -238,11 +238,12 @@ fn row_element(
                         .child(
                             text(row.updated)
                                 .flex_shrink_0()
+                                .tabular_nums()
                                 .text_size(text_xs_size)
                                 .text_color(move || active_theme().muted_foreground),
                         ),
                 )
-                .child(meta_text(row.size).app_class("truncate")),
+                .child(meta_text(row.size).tabular_nums().app_class("truncate")),
         )
         .children(trailing)
         .into_element()
@@ -288,6 +289,7 @@ fn group_element(
     header = header.child(
         text(format!("{count}"))
             .flex_shrink_0()
+            .tabular_nums()
             .text_size(text_xs_size)
             .text_color(move || active_theme().muted_foreground),
     );
