@@ -52,15 +52,15 @@ final class AppState {
     let client = KumuClient()
 
     var host: String {
-        didSet { UserDefaults.standard.set(host, forKey: "kumu.host") }
+        didSet { persist(host, forKey: "kumu.host") }
     }
     var portText: String {
-        didSet { UserDefaults.standard.set(portText, forKey: "kumu.port") }
+        didSet { persist(portText, forKey: "kumu.port") }
     }
     var token: String = ""
 
     var remoteURLText: String {
-        didSet { UserDefaults.standard.set(remoteURLText, forKey: "kumu.remoteURL") }
+        didSet { persist(remoteURLText, forKey: "kumu.remoteURL") }
     }
     var remoteToken: String = ""
 
@@ -68,14 +68,14 @@ final class AppState {
     var activeEndpoint: KumuEndpoint?
 
     var lastHostName: String {
-        didSet { UserDefaults.standard.set(lastHostName, forKey: "kumu.lastHostName") }
+        didSet { persist(lastHostName, forKey: "kumu.lastHostName") }
     }
     var hasSavedPairing: Bool {
-        didSet { UserDefaults.standard.set(hasSavedPairing, forKey: "kumu.hasSavedPairing") }
+        didSet { persist(hasSavedPairing, forKey: "kumu.hasSavedPairing") }
     }
 
     var appearanceMode: AppearanceMode {
-        didSet { UserDefaults.standard.set(appearanceMode.rawValue, forKey: "kumu.appearanceMode") }
+        didSet { persist(appearanceMode.rawValue, forKey: "kumu.appearanceMode") }
     }
     var terminalFontSize: Double {
         didSet {
@@ -83,7 +83,7 @@ final class AppState {
             if clamped != terminalFontSize {
                 terminalFontSize = clamped
             }
-            UserDefaults.standard.set(clamped, forKey: "kumu.terminalFontSize")
+            persist(clamped, forKey: "kumu.terminalFontSize")
         }
     }
 
@@ -97,7 +97,7 @@ final class AppState {
     /// launch land straight in the inbox (served from the last cached snapshot)
     /// while reconnecting.
     var isInWorkspace = false {
-        didSet { UserDefaults.standard.set(isInWorkspace, forKey: "kumu.isInWorkspace") }
+        didSet { persist(isInWorkspace, forKey: "kumu.isInWorkspace") }
     }
     var isReconnecting = false
     /// Incremented after every successful reconnect so open terminals and artifacts automatically refresh.
@@ -149,6 +149,19 @@ final class AppState {
     private(set) var isCellularNetwork = false
     private var lastPathSignature: String?
 
+    #if DEBUG
+    /// UI preview hooks seed fake credentials/snapshots; keep them out of
+    /// UserDefaults and the on-disk cache.
+    private var suppressPersistence = false
+    #endif
+
+    private func persist(_ value: Any?, forKey key: String) {
+        #if DEBUG
+        if suppressPersistence { return }
+        #endif
+        UserDefaults.standard.set(value, forKey: key)
+    }
+
     init() {
         self.host = UserDefaults.standard.string(forKey: "kumu.host") ?? ""
         self.portText = UserDefaults.standard.string(forKey: "kumu.port") ?? "9876"
@@ -174,6 +187,9 @@ final class AppState {
             self.panes = cached.panes
             self.projects = cached.projects
         }
+        #if DEBUG
+        applyUIPreviewIfNeeded()
+        #endif
         // Older installs predate the persisted flag: treat a saved pairing as
         // "wants the workspace", but keep an explicit disconnect sticky.
         let storedWorkspace = UserDefaults.standard.object(forKey: "kumu.isInWorkspace") as? Bool
@@ -183,6 +199,104 @@ final class AppState {
         rebuildDerivedState()
         startPathMonitor()
     }
+
+    #if DEBUG
+    /// Local UI verification hook (`KUMU_UI_PREVIEW=inbox*`): seeds a fake
+    /// saved pairing plus representative panes/projects so the inbox, its
+    /// settings sheet, and a pushed terminal can be screenshotted without a
+    /// live desktop. `bootstrap()` skips its reconnect when already
+    /// "connected", but the scene-active ping still fails and flips the
+    /// preview into the disconnected banner — harmless for screenshots.
+    /// Inert in release builds. Persistence stays suppressed for the whole
+    /// preview session so neither defaults nor the snapshot cache are touched,
+    /// and nothing here starts the poll task.
+    private func applyUIPreviewIfNeeded() {
+        let raw = ProcessInfo.processInfo.environment["KUMU_UI_PREVIEW"] ?? ""
+        guard raw.hasPrefix("inbox") || raw == "terminal" else { return }
+        suppressPersistence = true
+
+        host = "192.168.1.20"
+        portText = "9876"
+        token = "preview-lan-token"
+        remoteURLText = "https://relay.kumu.one/d/preview"
+        remoteToken = "preview-remote-token"
+        lastHostName = "MacBook Pro"
+        hasSavedPairing = true
+        isConnected = true
+        hostInfo = HostInfo(
+            name: "MacBook Pro",
+            version: "0.1.71",
+            protocolVersion: 1,
+            pid: 4242,
+            platform: "Darwin"
+        )
+
+        projects = [
+            ProjectSummary(id: 1, name: "kumu", path: "/Users/you/kumu", selected: true),
+            ProjectSummary(id: 2, name: "opencode", path: "/Users/you/opencode", selected: false),
+            ProjectSummary(id: 3, name: "design-system", path: "/Users/you/design-system", selected: false),
+        ]
+
+        func pane(
+            _ id: UInt64,
+            project: Int64,
+            projectName: String,
+            title: String,
+            command: String,
+            agent: String?,
+            tab: String?,
+            state: String,
+            attention: String?,
+            unread: Bool = false
+        ) -> PaneSummary {
+            PaneSummary(
+                id: id,
+                project: project,
+                projectName: projectName,
+                title: title,
+                command: command,
+                cwd: "/Users/you/\(projectName)",
+                agent: agent,
+                focused: false,
+                selected: project == 1,
+                projectPath: "/Users/you/\(projectName)",
+                agentSessionId: nil,
+                tabName: tab,
+                state: state,
+                attention: attention,
+                unread: unread,
+                cols: 120,
+                rows: 38,
+                exited: false
+            )
+        }
+
+        panes = [
+            pane(1, project: 1, projectName: "kumu", title: "修复终端错位", command: "claude", agent: "claude", tab: "主会话", state: "waiting", attention: "permission", unread: true),
+            pane(2, project: 1, projectName: "kumu", title: "写发布说明", command: "codex", agent: "codex", tab: "docs", state: "waiting", attention: "input"),
+            pane(3, project: 1, projectName: "kumu", title: "运行测试套件", command: "opencode", agent: "opencode", tab: "ci", state: "running", attention: nil),
+            pane(4, project: 2, projectName: "opencode", title: "重构插件系统", command: "pi", agent: "pi", tab: "feature/plugin", state: "running", attention: nil, unread: true),
+            pane(5, project: 2, projectName: "opencode", title: "整理周报", command: "claude", agent: "claude", tab: nil, state: "completed", attention: nil),
+            pane(6, project: 1, projectName: "kumu", title: "zsh", command: "zsh", agent: nil, tab: "shell", state: "idle", attention: nil),
+            pane(7, project: 2, projectName: "opencode", title: "迁移构建脚本", command: "codex", agent: "codex", tab: "build", state: "failed", attention: nil),
+        ]
+    }
+
+    /// Local UI verification hook (`KUMU_UI_PREVIEW=returning`) for the saved
+    /// host state of ConnectView. Seeded credentials remain in memory only.
+    func applyConnectUIPreviewIfNeeded() {
+        let raw = ProcessInfo.processInfo.environment["KUMU_UI_PREVIEW"] ?? ""
+        guard raw == "returning", !canQuickReconnect else { return }
+        suppressPersistence = true
+        lastHostName = "MacBook Pro"
+        host = "192.168.1.20"
+        portText = "9876"
+        token = "preview-lan-token"
+        remoteURLText = "https://relay.kumu.one/d/preview"
+        remoteToken = "preview-remote-token"
+        hasSavedPairing = true
+    }
+    #endif
 
     var lanEndpoint: KumuEndpoint? {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -649,6 +763,9 @@ final class AppState {
     }
 
     private func scheduleCacheWrite() {
+        #if DEBUG
+        if suppressPersistence { return }
+        #endif
         cacheWriteTask?.cancel()
         cacheWriteTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))
@@ -658,6 +775,9 @@ final class AppState {
     }
 
     private func writeCache() {
+        #if DEBUG
+        if suppressPersistence { return }
+        #endif
         let defaults = UserDefaults.standard
         if let data = try? JSONEncoder().encode(panes) {
             defaults.set(data, forKey: "kumu.cachedPanes")

@@ -302,7 +302,11 @@ struct TerminalPaneView: View {
             )
         }
         .padding(3)
-        .background(KumuTheme.secondarySurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(KumuTheme.secondarySurface, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(KumuTheme.border, lineWidth: 1)
+        )
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(.bar)
@@ -337,9 +341,9 @@ struct TerminalPaneView: View {
             .frame(height: 28)
             .background(
                 isSelected ? KumuTheme.surface : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                in: Capsule()
             )
-            .shadow(color: isSelected ? Color.black.opacity(0.06) : .clear, radius: 2, y: 1)
+            .shadow(color: isSelected ? Color.black.opacity(0.08) : .clear, radius: 3, y: 1)
         }
         .buttonStyle(.plain)
     }
@@ -561,12 +565,21 @@ struct TerminalPaneView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(prominent ? Color.white : tint)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 5)
+                // Prominent chips sit on a light tint in dark mode (status
+                // green / accent), so dark text keeps them legible there.
+                .foregroundStyle(
+                    prominent
+                        ? KumuTheme.ctaForeground(for: colorScheme)
+                        : tint
+                )
+                .padding(.horizontal, 12)
+                .frame(minHeight: 30)
                 .background(
-                    prominent ? tint : tint.opacity(0.14),
-                    in: Capsule()
+                    Capsule().fill(prominent ? tint : tint.opacity(0.14))
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(prominent ? Color.clear : tint.opacity(0.22), lineWidth: 1)
                 )
         }
         .buttonStyle(.plain)
@@ -642,8 +655,12 @@ struct TerminalPaneView: View {
                             .foregroundStyle(composeText.isEmpty ? Color.primary : KumuTheme.accent)
                             .frame(width: 34, height: 34)
                             .background(
-                                (composeText.isEmpty ? Color.secondary.opacity(0.14) : KumuTheme.accent.opacity(0.14)),
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                (composeText.isEmpty ? KumuTheme.secondarySurface : KumuTheme.accent.opacity(0.14)),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(KumuTheme.border, lineWidth: 1)
                             )
                         if !composeText.isEmpty {
                             Circle()
@@ -665,7 +682,14 @@ struct TerminalPaneView: View {
                             .font(.callout.weight(.medium))
                             .foregroundStyle(.primary)
                             .frame(width: 34, height: 34)
-                            .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(
+                                KumuTheme.secondarySurface,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(KumuTheme.border, lineWidth: 1)
+                            )
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("收起键盘")
@@ -711,7 +735,14 @@ struct TerminalPaneView: View {
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.primary)
                     .frame(width: 34, height: 34)
-                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(
+                        KumuTheme.secondarySurface,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(KumuTheme.border, lineWidth: 1)
+                    )
                     .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(.plain)
@@ -729,7 +760,14 @@ struct TerminalPaneView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(KumuTheme.secondarySurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(
+                    KumuTheme.secondarySurface,
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(KumuTheme.border, lineWidth: 1)
+                )
 
             Button {
                 sendCompose()
@@ -757,7 +795,14 @@ struct TerminalPaneView: View {
                 .foregroundStyle(tint)
                 .frame(minWidth: 30, minHeight: 30)
                 .padding(.horizontal, 8)
-                .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(
+                    KumuTheme.secondarySurface,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(KumuTheme.border, lineWidth: 1)
+                )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -774,7 +819,14 @@ struct TerminalPaneView: View {
                 .foregroundStyle(tint)
                 .frame(minWidth: 30, minHeight: 30)
                 .padding(.horizontal, 8)
-                .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(
+                    KumuTheme.secondarySurface,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(KumuTheme.border, lineWidth: 1)
+                )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -977,13 +1029,14 @@ struct TerminalPaneView: View {
         appState.registerTerminalHandler(paneId: paneId) { [weak terminalController] frame in
             switch frame.kind {
             case .snapshot:
-                terminalController?.receive(frame.payload) {
-                    Task { @MainActor [weak terminalController] in
+                guard let terminalController else { break }
+                terminalController.receive(frame.payload) {
+                    Task { @MainActor in
                         // Give SwiftTerm one display frame after parsing the
                         // snapshot so Metal/CoreGraphics presents populated
                         // cells before the opaque cover fades away.
                         try? await Task.sleep(for: .milliseconds(24))
-                        terminalController?.onSnapshotCommitted?(attempt)
+                        terminalController.onSnapshotCommitted?(attempt)
                     }
                 }
             case .output:
