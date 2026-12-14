@@ -2314,7 +2314,10 @@ mod tests {
             .map(|r| r.iter().map(|c| c.text.as_str()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!scrolled_text.contains("LINE_60"), "viewport stayed at bottom");
+        assert!(
+            !scrolled_text.contains("LINE_60"),
+            "viewport stayed at bottom"
+        );
 
         term.key(KeyInput {
             key: "a".into(),
@@ -2352,9 +2355,7 @@ mod tests {
         let snap = term.snapshot();
         assert_eq!(snap.rows, 20);
         assert!(
-            term.content(20)
-                .unwrap_or_default()
-                .contains("WINCH_DONE"),
+            term.content(20).unwrap_or_default().contains("WINCH_DONE"),
             "resize_remote_and_wait should return after the SIGWINCH redraw lands"
         );
     }
