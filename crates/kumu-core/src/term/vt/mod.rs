@@ -974,6 +974,26 @@ impl Vt {
         unsafe { ghostty_terminal_scroll_viewport(self.term, scroll) };
     }
 
+    /// Snap the viewport back to the bottom of the primary screen if the user
+    /// is currently scrolled up into scrollback. Returns `true` when moved.
+    pub fn scroll_viewport_bottom(&mut self) -> bool {
+        if self.alt_screen() {
+            return false;
+        }
+        let Some(bar) = self.scrollbar() else {
+            return false;
+        };
+        if bar.offset.saturating_add(bar.len) >= bar.total {
+            return false;
+        }
+        let scroll = GhosttyTerminalScrollViewport {
+            tag: GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM,
+            ..Default::default()
+        };
+        unsafe { ghostty_terminal_scroll_viewport(self.term, scroll) };
+        true
+    }
+
     /// Where the viewport sits in the scrollable area, when the terminal
     /// reports it.
     pub fn scrollbar(&mut self) -> Option<GhosttyTerminalScrollbar> {

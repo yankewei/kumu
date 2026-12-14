@@ -621,6 +621,14 @@ enum Msg {
         cols: u16,
         rows: u16,
     },
+    /// Synchronous variant of [`Msg::ResizeRemote`] that reports the post-resize
+    /// `frame_rev` (or `None` when no resize occurred) so the caller can wait
+    /// briefly for the TUI's `SIGWINCH` redraw to settle.
+    ResizeRemoteSync {
+        cols: u16,
+        rows: u16,
+        reply: Sender<Option<u64>>,
+    },
     /// Restore the remembered desktop viewport after the last remote lease drops.
     RestoreDesktop,
     Colors(TermColors),
@@ -877,6 +885,29 @@ impl Term {
             return;
         }
         self.inbox.send_control(Msg::ResizeRemote { cols, rows });
+    }
+
+    /// Resize from a remote client and wait briefly for the running TUI to
+    /// finish its `SIGWINCH` redraw before returning. Keeps subsequent input
+    /// (such as slash-command modals) from racing ahead of a `CSI 3 J` reflow.
+    pub fn resize_remote_and_wait(&self, cols: u16, rows: u16) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        if !self.live.activate_remote_viewport_if_subscribed() {
+            return;
+        }
+        let deadline = Instant::now() + ATTACH_PREPARE_TIMEOUT;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.inbox.send_control(Msg::ResizeRemoteSync {
+            cols,
+            rows,
+            reply: reply_tx,
+        });
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Ok(Some(after_rev)) = reply_rx.recv_timeout(remaining) {
+            self.wait_for_resize_redraw(after_rev, deadline);
+        }
     }
 
     /// Reclaim viewport ownership for the desktop after direct user interaction
@@ -1472,27 +1503,15 @@ impl Running {
                     }
                 }
                 NextWork::Control(Msg::Key(input)) => {
-                    self.autoscroll = None;
-                    if self.vt.clear_selection() {
-                        self.publish(false);
-                    }
                     let bytes = self.vt.encode_input(&input);
-                    self.write_pty(bytes);
+                    self.send_user_input(bytes);
                 }
                 NextWork::Control(Msg::Write(bytes)) => {
-                    self.autoscroll = None;
-                    if self.vt.clear_selection() {
-                        self.publish(false);
-                    }
-                    self.write_pty(bytes);
+                    self.send_user_input(bytes);
                 }
                 NextWork::Control(Msg::Paste(text)) => {
-                    self.autoscroll = None;
-                    if self.vt.clear_selection() {
-                        self.publish(false);
-                    }
                     let bytes = self.vt.encode_paste(&text);
-                    self.write_pty(bytes);
+                    self.send_user_input(bytes);
                 }
                 NextWork::Control(Msg::Mouse(input)) => {
                     let bytes = self.vt.encode_mouse(input);
@@ -1713,17 +1732,11 @@ impl Running {
                     self.apply_resize(cols, rows, cell_w, cell_h);
                 }
                 NextWork::Control(Msg::ResizeRemote { cols, rows }) => {
-                    if !self.exited {
-                        let (cell_w, cell_h) = self.vt.cell_pixel_size();
-                        let (cell_w, cell_h) = (cell_w.max(1.0) as u32, cell_h.max(1.0) as u32);
-                        self.live.init_desktop_size_if_unset(
-                            self.vt.cols(),
-                            self.vt.rows(),
-                            cell_w,
-                            cell_h,
-                        );
-                        self.apply_resize(cols.max(1), rows.max(1), 0, 0);
-                    }
+                    self.apply_remote_resize(cols, rows);
+                }
+                NextWork::Control(Msg::ResizeRemoteSync { cols, rows, reply }) => {
+                    let after_rev = self.apply_remote_resize(cols, rows);
+                    let _ = reply.send(after_rev);
                 }
                 NextWork::Control(Msg::RestoreDesktop) => {
                     if !self.exited
@@ -1758,6 +1771,33 @@ impl Running {
                 NextWork::Shutdown => break,
             }
         }
+    }
+
+    fn send_user_input(&mut self, bytes: Vec<u8>) {
+        self.autoscroll = None;
+        let cleared = self.vt.clear_selection();
+        let scrolled = !bytes.is_empty() && self.vt.scroll_viewport_bottom();
+        if cleared || scrolled {
+            self.publish(false);
+        }
+        self.write_pty(bytes);
+    }
+
+    fn apply_remote_resize(&mut self, cols: u16, rows: u16) -> Option<u64> {
+        if self.exited {
+            return None;
+        }
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        if cols == self.vt.cols() && rows == self.vt.rows() {
+            return None;
+        }
+        let (cell_w, cell_h) = self.vt.cell_pixel_size();
+        let (cell_w, cell_h) = (cell_w.max(1.0) as u32, cell_h.max(1.0) as u32);
+        self.live
+            .init_desktop_size_if_unset(self.vt.cols(), self.vt.rows(), cell_w, cell_h);
+        self.apply_resize(cols, rows, 0, 0);
+        Some(self.live.frame_rev.load(Ordering::Acquire))
     }
 
     fn apply_resize(&mut self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) {
@@ -2249,6 +2289,74 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(term.snapshot().rows, 32);
+    }
+
+    #[test]
+    fn key_input_snaps_scrolled_viewport_back_to_bottom() {
+        let (term, _wake) = Term::launch(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "for i in $(seq 1 60); do printf 'LINE_%02d\\n' \"$i\"; done; cat".into(),
+            ],
+            std::env::temp_dir(),
+            TermColors::default(),
+        );
+        term.resize(40, 10, 8, 16);
+        assert!(wait_text(&term, "LINE_60").contains("LINE_60"));
+
+        let scrolled = term.scroll_control(-20, None, None).expect("scroll up");
+        assert!(scrolled.moved.is_some_and(|m| m < 0));
+        let scrolled_text: String = term
+            .snapshot()
+            .cells
+            .iter()
+            .map(|r| r.iter().map(|c| c.text.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!scrolled_text.contains("LINE_60"), "viewport stayed at bottom");
+
+        term.key(KeyInput {
+            key: "a".into(),
+            key_char: Some("a".into()),
+            shift: false,
+            control: false,
+            alt: false,
+        });
+        assert!(wait_text(&term, "LINE_60").contains("LINE_60"));
+        assert_eq!(
+            term.scroll_control(5, None, None)
+                .and_then(|outcome| outcome.moved),
+            Some(0),
+            "viewport should already be at bottom after keypress"
+        );
+    }
+
+    #[test]
+    fn resize_remote_and_wait_waits_for_sigwinch_redraw() {
+        let (term, _wake) = Term::launch(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "trap 'sleep 0.03; printf \"\\033[2J\\033[HWINCH_DONE\"' WINCH; printf 'READY'; sleep 3 & wait; sleep 1"
+                    .into(),
+            ],
+            std::env::temp_dir(),
+            TermColors::default(),
+        );
+        assert!(wait_text(&term, "READY").contains("READY"));
+
+        let _sub = term.subscribe_pty(None);
+        term.resize_remote_and_wait(50, 20);
+
+        let snap = term.snapshot();
+        assert_eq!(snap.rows, 20);
+        assert!(
+            term.content(20)
+                .unwrap_or_default()
+                .contains("WINCH_DONE"),
+            "resize_remote_and_wait should return after the SIGWINCH redraw lands"
+        );
     }
 
     #[test]

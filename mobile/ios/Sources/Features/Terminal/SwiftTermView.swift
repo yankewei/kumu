@@ -150,6 +150,15 @@ enum ComposerPanelMode: Equatable {
     case terminalDirect
 }
 
+enum KeyboardDismissPhase: Equatable, Sendable {
+    /// No `keyboardWillHide` / `keyboardDidHide` notification observed yet.
+    case pending
+    /// `keyboardWillHide` received; keyboard dismissal animation is in flight.
+    case animating
+    /// `keyboardDidHide` received; keyboard dismissal animation has completed.
+    case finished
+}
+
 /// Pure keyboard & responder state machine for `TerminalPaneView`.
 ///
 /// Separates logical input focus (`focus`: where keystrokes go) from system
@@ -159,6 +168,14 @@ enum ComposerPanelMode: Equatable {
 struct TerminalKeyboardState: Equatable {
     var focus: TerminalKeyboardFocus = .none
     var isSoftKeyboardVisible: Bool = false
+    /// True when the visible soft keyboard docks against the bottom of the
+    /// window and compresses the terminal viewport (false for floating or
+    /// non-overlapping iPad keyboards).
+    var keyboardAffectsLayout: Bool = false
+    /// True between `keyboardWillHide` and `keyboardDidHide`.
+    var isKeyboardHiding: Bool = false
+    /// Monotonic counter incremented on every `keyboardDidHide`.
+    var keyboardHideGeneration: UInt64 = 0
 
     var panelMode: ComposerPanelMode {
         switch focus {
@@ -173,6 +190,27 @@ struct TerminalKeyboardState: Equatable {
 
     var showsDismissButton: Bool {
         isSoftKeyboardVisible
+    }
+
+    var shouldWaitForGridExpansionOnDismiss: Bool {
+        isSoftKeyboardVisible && keyboardAffectsLayout
+    }
+
+    /// Docked soft keyboards span the full window width and touch the bottom
+    /// edge; floating or Stage Manager keyboards that do not dock against the
+    /// window's bottom edge will not expand the terminal grid on dismiss.
+    static func keyboardFrameAffectsLayout(
+        _ endFrameInWindow: CGRect,
+        in windowBounds: CGRect?
+    ) -> Bool {
+        guard endFrameInWindow.height > 0 else { return false }
+        guard let windowBounds, windowBounds.width > 0, windowBounds.height > 0 else {
+            return true
+        }
+        let overlap = endFrameInWindow.intersection(windowBounds)
+        guard !overlap.isNull, overlap.height > 0 else { return false }
+        return overlap.width >= windowBounds.width - 2
+            && overlap.maxY >= windowBounds.maxY - 2
     }
 
     mutating func setComposeFocused(_ focused: Bool) {
@@ -191,14 +229,25 @@ struct TerminalKeyboardState: Equatable {
         }
     }
 
-    mutating func applyKeyboardWillShow(frameHeight: CGFloat) {
+    mutating func applyKeyboardWillShow(frameHeight: CGFloat, affectsLayout: Bool = true) {
         if frameHeight > 0 {
             isSoftKeyboardVisible = true
+            keyboardAffectsLayout = affectsLayout
+            isKeyboardHiding = false
         }
     }
 
     mutating func applyKeyboardWillHide() {
         isSoftKeyboardVisible = false
+        keyboardAffectsLayout = false
+        isKeyboardHiding = true
+    }
+
+    mutating func applyKeyboardDidHide() {
+        isSoftKeyboardVisible = false
+        keyboardAffectsLayout = false
+        isKeyboardHiding = false
+        keyboardHideGeneration &+= 1
     }
 
     mutating func clearFocus() {
@@ -223,6 +272,93 @@ struct TerminalKeyboardState: Equatable {
     /// after sending expands the terminal and reveals the developer key bar.
     static func shouldDismissKeyboardAfterSend(_ text: String) -> Bool {
         text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+    }
+
+    /// Wait for the terminal grid to finish expanding after dismissing the soft
+    /// keyboard so `pane.resize` (`SIGWINCH`) completes *before* a slash command
+    /// like `/usage` opens its modal. Some TUIs (notably `agy`) emit `CSI 3 J`
+    /// on `SIGWINCH` without re-printing conversation history while a modal is
+    /// open, which would otherwise wipe scrollback right after `/usage` appears.
+    static func settleGridAfterKeyboardDismiss(
+        previousGrid: (cols: Int, rows: Int)?,
+        pollInterval: Duration = .milliseconds(16),
+        maxWaitForChangeTicks: Int = 22,
+        maxWaitPendingTicks: Int = 6,
+        requiredStableTicks: Int = 5,
+        postHideStableTicks: Int = 2,
+        maxSettleTicks: Int = 22,
+        dismissPhase: (@Sendable () async -> KeyboardDismissPhase)? = nil,
+        currentGrid: @escaping @Sendable () async -> (cols: Int, rows: Int)?
+    ) async -> (cols: Int, rows: Int)? {
+        guard let previousGrid else {
+            return await currentGrid()
+        }
+        var latest = await currentGrid()
+        var postHideUnchangedTicks = 0
+        if latest.map({ $0 == previousGrid }) ?? true, maxWaitForChangeTicks > 0 {
+            for tick in 1...maxWaitForChangeTicks {
+                if pollInterval > .zero {
+                    try? await Task.sleep(for: pollInterval)
+                }
+                guard !Task.isCancelled else { return latest }
+                latest = await currentGrid()
+                if let current = latest, current != previousGrid {
+                    break
+                }
+                if let dismissPhase {
+                    switch await dismissPhase() {
+                    case .pending:
+                        if tick >= maxWaitPendingTicks {
+                            return latest
+                        }
+                    case .animating:
+                        postHideUnchangedTicks = 0
+                    case .finished:
+                        postHideUnchangedTicks += 1
+                        if postHideUnchangedTicks >= postHideStableTicks {
+                            return latest
+                        }
+                    }
+                }
+            }
+        }
+        guard var stableGrid = latest, stableGrid != previousGrid else {
+            return latest
+        }
+        var stableTicks = 0
+        for _ in 0..<maxSettleTicks {
+            if pollInterval > .zero {
+                try? await Task.sleep(for: pollInterval)
+            }
+            guard !Task.isCancelled else { return stableGrid }
+            guard let current = await currentGrid() else { continue }
+            if current == stableGrid {
+                stableTicks += 1
+            } else {
+                stableGrid = current
+                stableTicks = 0
+            }
+            if let dismissPhase {
+                switch await dismissPhase() {
+                case .animating:
+                    // Keep waiting while the system keyboard dismiss animation
+                    // is still running, even if an intermediate row count
+                    // persists across multiple frames.
+                    continue
+                case .finished:
+                    if stableTicks >= postHideStableTicks {
+                        return stableGrid
+                    }
+                case .pending:
+                    if stableTicks >= requiredStableTicks {
+                        return stableGrid
+                    }
+                }
+            } else if stableTicks >= requiredStableTicks {
+                return stableGrid
+            }
+        }
+        return stableGrid
     }
 }
 
@@ -285,6 +421,14 @@ final class TerminalController {
     /// if the user previously dragged up into scrollback history.
     func scrollToBottom() {
         view?.scrollTo(row: .max, notifyAccessibility: false)
+    }
+
+    func keyboardFrameAffectsLayout(_ screenEndFrame: CGRect) -> Bool {
+        guard let window = view?.window else {
+            return TerminalKeyboardState.keyboardFrameAffectsLayout(screenEndFrame, in: nil)
+        }
+        let localEndFrame = window.convert(screenEndFrame, from: nil)
+        return TerminalKeyboardState.keyboardFrameAffectsLayout(localEndFrame, in: window.bounds)
     }
 
     var isTerminalFirstResponder: Bool {

@@ -385,6 +385,7 @@ pub enum Command {
         target: PaneTarget,
         cols: u16,
         rows: u16,
+        wait_redraw: bool,
         reply: Sender<Result<ResizeResult, ControlError>>,
     },
     Close {

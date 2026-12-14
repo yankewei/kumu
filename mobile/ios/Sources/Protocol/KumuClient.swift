@@ -132,10 +132,20 @@ public actor KumuClient {
         let _: DetachResult = try await call(method: "pane.detach", params: PaneIdParams(pane: paneId))
     }
 
-    public func paneResize(paneId: UInt64, cols: UInt16, rows: UInt16) async throws -> ResizeResult {
+    public func paneResize(
+        paneId: UInt64,
+        cols: UInt16,
+        rows: UInt16,
+        waitRedraw: Bool = false
+    ) async throws -> ResizeResult {
         try await call(
             method: "pane.resize",
-            params: PaneResizeParams(pane: paneId, cols: cols, rows: rows)
+            params: PaneResizeParams(
+                pane: paneId,
+                cols: cols,
+                rows: rows,
+                waitRedraw: waitRedraw ? true : nil
+            )
         )
     }
 

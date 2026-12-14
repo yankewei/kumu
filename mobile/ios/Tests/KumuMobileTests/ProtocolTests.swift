@@ -327,9 +327,27 @@ final class ProtocolTests: XCTestCase {
         state.setTerminalFocused(false)
         XCTAssertEqual(state.focus, .compose)
 
-        // External keyboard hide clears dismiss button even if focus remains active.
+        // Floating iPad keyboard stays dismissible but must not trigger a
+        // grid-expansion settle wait since it does not shrink the viewport.
+        let iPadWindow = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        let dockedFrame = CGRect(x: 0, y: 468, width: 1024, height: 300)
+        let floatingFrame = CGRect(x: 340, y: 380, width: 320, height: 260)
+        XCTAssertTrue(TerminalKeyboardState.keyboardFrameAffectsLayout(dockedFrame, in: iPadWindow))
+        XCTAssertFalse(TerminalKeyboardState.keyboardFrameAffectsLayout(floatingFrame, in: iPadWindow))
+        state.applyKeyboardWillShow(frameHeight: floatingFrame.height, affectsLayout: false)
+        XCTAssertTrue(state.showsDismissButton)
+        XCTAssertFalse(state.shouldWaitForGridExpansionOnDismiss)
+        state.applyKeyboardWillShow(frameHeight: dockedFrame.height, affectsLayout: true)
+        XCTAssertTrue(state.shouldWaitForGridExpansionOnDismiss)
+
+        // External keyboard hide clears dismiss button and advances hide generation on didHide.
+        let genBefore = state.keyboardHideGeneration
         state.applyKeyboardWillHide()
         XCTAssertFalse(state.showsDismissButton)
+        XCTAssertTrue(state.isKeyboardHiding)
+        state.applyKeyboardDidHide()
+        XCTAssertFalse(state.isKeyboardHiding)
+        XCTAssertEqual(state.keyboardHideGeneration, genBefore &+ 1)
         state.clearFocus()
         XCTAssertEqual(state.panelMode, .idle)
 
@@ -339,6 +357,98 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(TerminalKeyboardState.shouldDismissKeyboardAfterSend("  /model "))
         XCTAssertFalse(TerminalKeyboardState.shouldDismissKeyboardAfterSend("continue"))
         XCTAssertFalse(TerminalKeyboardState.shouldDismissKeyboardAfterSend(""))
+    }
+
+    @MainActor
+    func testSettleGridAfterKeyboardDismissWaitsForExpandedFinalSize() async {
+        // Intermediate row count repeating across multiple frames during keyboard
+        // dismiss animation must not settle early until `keyboardDidHide` fires.
+        let animatedFrames: [(grid: (cols: Int, rows: Int), phase: KeyboardDismissPhase)] = [
+            ((46, 15), .animating),
+            ((46, 22), .animating),
+            ((46, 22), .animating),
+            ((46, 22), .animating),
+            ((46, 22), .animating),
+            ((46, 28), .finished),
+            ((46, 28), .finished),
+            ((46, 28), .finished),
+        ]
+        var animIdx = 0
+        let animatedSettled = await TerminalKeyboardState.settleGridAfterKeyboardDismiss(
+            previousGrid: (46, 15),
+            pollInterval: .zero,
+            dismissPhase: { @MainActor in
+                animatedFrames[min(max(animIdx - 1, 0), animatedFrames.count - 1)].phase
+            }
+        ) { @MainActor in
+            let current = animatedFrames[min(animIdx, animatedFrames.count - 1)].grid
+            animIdx += 1
+            return current
+        }
+        XCTAssertEqual(animatedSettled?.cols, 46)
+        XCTAssertEqual(animatedSettled?.rows, 28)
+
+        // Pure polling fallback (without dismissPhase) also survives repeated
+        // intermediate frames (3 frames < default requiredStableTicks = 5).
+        let fallbackFrames: [(cols: Int, rows: Int)] = [
+            (46, 15), (46, 22), (46, 22), (46, 22),
+            (46, 28), (46, 28), (46, 28), (46, 28), (46, 28), (46, 28),
+        ]
+        var fallbackIdx = 0
+        let fallbackSettled = await TerminalKeyboardState.settleGridAfterKeyboardDismiss(
+            previousGrid: (46, 15),
+            pollInterval: .zero
+        ) { @MainActor in
+            let current = fallbackFrames[min(fallbackIdx, fallbackFrames.count - 1)]
+            fallbackIdx += 1
+            return current
+        }
+        XCTAssertEqual(fallbackSettled?.cols, 46)
+        XCTAssertEqual(fallbackSettled?.rows, 28)
+
+        // When no docked soft keyboard was visible (`previousGrid == nil`), return immediately.
+        var immediateCalls = 0
+        let immediate = await TerminalKeyboardState.settleGridAfterKeyboardDismiss(
+            previousGrid: nil,
+            pollInterval: .zero
+        ) { @MainActor in
+            immediateCalls += 1
+            return (46, 28)
+        }
+        XCTAssertEqual(immediateCalls, 1)
+        XCTAssertEqual(immediate?.rows, 28)
+
+        // Unchanged grid exits promptly once `keyboardDidHide` arrives instead
+        // of burning the full 22-tick change timeout (~352ms).
+        var didHideUnchangedCalls = 0
+        let didHideUnchanged = await TerminalKeyboardState.settleGridAfterKeyboardDismiss(
+            previousGrid: (46, 28),
+            pollInterval: .zero,
+            maxWaitForChangeTicks: 22,
+            postHideStableTicks: 2,
+            dismissPhase: { .finished }
+        ) { @MainActor in
+            didHideUnchangedCalls += 1
+            return (46, 28)
+        }
+        XCTAssertEqual(didHideUnchangedCalls, 3)
+        XCTAssertEqual(didHideUnchanged?.rows, 28)
+
+        // If no hide notification arrives at all and grid never changes, exit at
+        // the shorter `maxWaitPendingTicks` cap instead of waiting all 22 ticks.
+        var pendingUnchangedCalls = 0
+        let pendingUnchanged = await TerminalKeyboardState.settleGridAfterKeyboardDismiss(
+            previousGrid: (46, 28),
+            pollInterval: .zero,
+            maxWaitForChangeTicks: 22,
+            maxWaitPendingTicks: 6,
+            dismissPhase: { .pending }
+        ) { @MainActor in
+            pendingUnchangedCalls += 1
+            return (46, 28)
+        }
+        XCTAssertEqual(pendingUnchangedCalls, 7)
+        XCTAssertEqual(pendingUnchanged?.rows, 28)
     }
 
     @MainActor

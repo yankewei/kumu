@@ -23,6 +23,7 @@ struct TerminalPaneView: View {
     @State private var isAttaching = true
     @State private var showAttachingSpinner = false
     @State private var isAttached = false
+    @State private var isViewVisible = false
     @State private var attachAttempt: UInt64 = 0
     @State private var attachRpcCompleted = false
     @State private var attachSnapshotCommitted = false
@@ -245,11 +246,15 @@ struct TerminalPaneView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { notification in
             guard paneMode == .terminal, selectedArtifact == nil, selectedDiff == nil else { return }
-            let height = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect)?.height ?? 0
-            keyboardState.applyKeyboardWillShow(frameHeight: height)
+            let endFrame = (notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect) ?? .zero
+            let affectsLayout = controller.keyboardFrameAffectsLayout(endFrame)
+            keyboardState.applyKeyboardWillShow(frameHeight: endFrame.height, affectsLayout: affectsLayout)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             keyboardState.applyKeyboardWillHide()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+            keyboardState.applyKeyboardDidHide()
         }
         .onChange(of: paneMode) { _, mode in
             if mode != .terminal {
@@ -270,9 +275,11 @@ struct TerminalPaneView: View {
             await loadArtifacts()
         }
         .onAppear {
+            isViewVisible = true
             appState.setTerminalActive(true)
         }
         .onDisappear {
+            isViewVisible = false
             appState.setTerminalActive(false)
             detach(paneId: activePaneId)
         }
@@ -1098,17 +1105,34 @@ struct TerminalPaneView: View {
                 try? await Task.sleep(for: .milliseconds(250))
             }
             guard !Task.isCancelled, isAttached, activePaneId == targetPaneId else { return }
-            do {
-                let res = try await appState.client.paneResize(
-                    paneId: targetPaneId,
-                    cols: UInt16(clamping: cols),
-                    rows: UInt16(clamping: rows)
-                )
-                lastSentSize = (Int(res.cols), Int(res.rows))
-                sizeLabel = "\(res.cols)×\(res.rows)"
-            } catch {
-                errorMessage = error.localizedDescription
-            }
+            await applyResize(paneId: targetPaneId, cols: cols, rows: rows)
+        }
+    }
+
+    @discardableResult
+    private func applyResize(
+        paneId: UInt64,
+        cols: Int,
+        rows: Int,
+        waitRedraw: Bool = false
+    ) async -> Bool {
+        guard isAttached, activePaneId == paneId, cols >= 20, rows >= 5 else { return false }
+        if let last = lastSentSize, last.cols == cols, last.rows == rows {
+            return false
+        }
+        do {
+            let res = try await appState.client.paneResize(
+                paneId: paneId,
+                cols: UInt16(clamping: cols),
+                rows: UInt16(clamping: rows),
+                waitRedraw: waitRedraw
+            )
+            lastSentSize = (Int(res.cols), Int(res.rows))
+            sizeLabel = "\(res.cols)×\(res.rows)"
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -1173,12 +1197,36 @@ struct TerminalPaneView: View {
         guard !text.isEmpty else { return }
         Haptics.lightTap()
         composeText = ""
-        if TerminalKeyboardState.shouldDismissKeyboardAfterSend(text) {
+        let shouldDismiss = TerminalKeyboardState.shouldDismissKeyboardAfterSend(text)
+        let previousGrid = (shouldDismiss && keyboardState.shouldWaitForGridExpansionOnDismiss)
+            ? controller.currentGridSize()
+            : nil
+        let hideGenerationBeforeDismiss = keyboardState.keyboardHideGeneration
+        if shouldDismiss {
             dismissAllKeyboards()
         }
         controller.scrollToBottom()
         let paneId = activePaneId
         Task {
+            if shouldDismiss {
+                let settledGrid = await TerminalKeyboardState.settleGridAfterKeyboardDismiss(
+                    previousGrid: previousGrid,
+                    dismissPhase: { @MainActor in
+                        if keyboardState.keyboardHideGeneration != hideGenerationBeforeDismiss {
+                            return .finished
+                        }
+                        return keyboardState.isKeyboardHiding ? .animating : .pending
+                    }
+                ) { @MainActor in
+                    controller.currentGridSize()
+                }
+                guard handlePendingSlashSendGuard(paneId: paneId, text: text) else { return }
+                if let grid = settledGrid {
+                    await flushResizeBeforeSlashSend(paneId: paneId, initialGrid: grid)
+                }
+                guard handlePendingSlashSendGuard(paneId: paneId, text: text) else { return }
+                controller.scrollToBottom()
+            }
             do {
                 _ = try await appState.client.sendText(paneId: paneId, text: text, enter: true)
                 errorMessage = nil
@@ -1187,5 +1235,59 @@ struct TerminalPaneView: View {
                 Haptics.error()
             }
         }
+    }
+
+    /// Synchronously applies the expanded grid and waits for the host TUI to
+    /// finish its `SIGWINCH` redraw before sending a slash command, re-checking
+    /// once so no late debounced `resizeTask` fires after the modal opens.
+    private func flushResizeBeforeSlashSend(
+        paneId: UInt64,
+        initialGrid: (cols: Int, rows: Int)
+    ) async {
+        var targetGrid: (cols: Int, rows: Int)? = initialGrid
+        for _ in 0..<2 {
+            guard let grid = targetGrid, grid.cols >= 20, grid.rows >= 5 else { break }
+            resizeTask?.cancel()
+            resizeTask = nil
+            guard lastSentSize?.cols != grid.cols || lastSentSize?.rows != grid.rows else {
+                break
+            }
+            _ = await applyResize(
+                paneId: paneId,
+                cols: grid.cols,
+                rows: grid.rows,
+                waitRedraw: true
+            )
+            guard isAttached, activePaneId == paneId else { return }
+            if let latest = controller.currentGridSize(),
+               latest.cols != lastSentSize?.cols || latest.rows != lastSentSize?.rows
+            {
+                targetGrid = latest
+            } else {
+                resizeTask?.cancel()
+                resizeTask = nil
+                break
+            }
+        }
+    }
+
+    /// Guards delayed slash-command dispatch so pane switches or disconnects
+    /// never silently swallow the already-cleared input.
+    private func handlePendingSlashSendGuard(paneId: UInt64, text: String) -> Bool {
+        if isAttached, activePaneId == paneId {
+            return true
+        }
+        if activePaneId == paneId {
+            if composeText.isEmpty {
+                composeText = text
+            }
+            errorMessage = "连接已断开，命令未发送"
+        } else {
+            errorMessage = "已切换终端，上一条命令未发送"
+        }
+        if isViewVisible {
+            Haptics.error()
+        }
+        return false
     }
 }

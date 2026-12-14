@@ -371,9 +371,10 @@ impl KumuApp {
                 target,
                 cols,
                 rows,
+                wait_redraw,
                 reply,
             } => {
-                let answer = self.control_resolve(&target, None, cx).and_then(|pane| {
+                let resolved = self.control_resolve(&target, None, cx).and_then(|pane| {
                     let term = self
                         .workspace
                         .read(cx)
@@ -381,18 +382,42 @@ impl KumuApp {
                         .ok_or_else(|| {
                             ControlError::new("paneGone", format!("pane {} is not running", pane.0))
                         })?;
-                    let (cols, rows) = (cols.clamp(20, 300), rows.clamp(5, 120));
-                    term.resize_remote(cols, rows);
                     let summary = self.control_summary(pane, cx).ok_or_else(|| {
                         ControlError::new("paneGone", format!("pane {} is not running", pane.0))
                     })?;
-                    Ok(crate::control::ResizeResult {
+                    Ok((term, summary))
+                });
+                let (term, summary) = match resolved {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
+                };
+                let (cols, rows) = (cols.clamp(20, 300), rows.clamp(5, 120));
+                if wait_redraw {
+                    // Waiting for a TUI's `SIGWINCH` redraw may block briefly,
+                    // so run it off the UI thread just like `Command::Attach`.
+                    cx.spawn(async move |_, cx| {
+                        cx.background_spawn(async move {
+                            term.resize_remote_and_wait(cols, rows);
+                        })
+                        .await;
+                        let _ = reply.send(Ok(crate::control::ResizeResult {
+                            pane: summary,
+                            cols,
+                            rows,
+                        }));
+                    })
+                    .detach();
+                } else {
+                    term.resize_remote(cols, rows);
+                    let _ = reply.send(Ok(crate::control::ResizeResult {
                         pane: summary,
                         cols,
                         rows,
-                    })
-                });
-                let _ = reply.send(answer);
+                    }));
+                }
             }
             Command::Close {
                 target,

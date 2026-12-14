@@ -742,3 +742,24 @@ fn remote_attach_ansi_respects_byte_budget_and_skips_alt_screen() {
     vt.write(b"\x1b[?1049hOpenCode");
     assert!(vt.remote_attach_ansi(100, 64 * 1024).is_none());
 }
+
+#[test]
+fn scroll_viewport_bottom_only_moves_when_scrolled_up_on_primary_screen() {
+    let mut vt = Vt::new(24, 4);
+    for i in 1..=20 {
+        vt.write(format!("row-{i:02}\r\n").as_bytes());
+    }
+    assert!(!vt.scroll_viewport_bottom(), "already at bottom");
+
+    vt.scroll_viewport(-8);
+    let scrolled = vt.scrollbar().expect("scrollbar");
+    assert!(scrolled.offset + scrolled.len < scrolled.total);
+
+    assert!(vt.scroll_viewport_bottom(), "must snap back to bottom");
+    let bottom = vt.scrollbar().expect("scrollbar");
+    assert_eq!(bottom.offset + bottom.len, bottom.total);
+    assert!(!vt.scroll_viewport_bottom(), "second call is a no-op");
+
+    vt.write(b"\x1b[?1049hAlt");
+    assert!(!vt.scroll_viewport_bottom(), "alt screen has no scrollback");
+}

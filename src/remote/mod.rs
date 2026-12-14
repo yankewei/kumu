@@ -1268,12 +1268,18 @@ fn handle_resize(
         ));
     }
 
+    let wait_redraw = params
+        .get("waitRedraw")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     let (reply_tx, reply_rx) = mpsc::channel();
     commands
         .unbounded_send(Command::Resize {
             target,
             cols,
             rows,
+            wait_redraw,
             reply: reply_tx,
         })
         .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;

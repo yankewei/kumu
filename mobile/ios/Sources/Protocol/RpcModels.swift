@@ -317,6 +317,7 @@ struct PaneResizeParams: Encodable {
     let pane: UInt64
     let cols: UInt16
     let rows: UInt16
+    let waitRedraw: Bool?
 }
 
 struct PaneNewParams: Encodable {
