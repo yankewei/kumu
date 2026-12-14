@@ -47,6 +47,9 @@ impl KumuApp {
             move |app, outcome, window, cx| {
                 app.active_dialog = None;
                 on_outcome(app, outcome, window, cx);
+                // Clearing the overlay must repaint the home window even when
+                // the outcome handler has no further state changes (e.g. Done).
+                cx.notify();
             },
         ));
         cx.notify();
@@ -348,6 +351,11 @@ impl KumuApp {
                             None,
                             "已停止手机远程连接",
                         ));
+                    app.focus_terminal(window, cx);
+                    cx.notify();
+                }
+                DialogOutcome::Dismissed => {
+                    app.focus_terminal(window, cx);
                     cx.notify();
                 }
                 _ => {}

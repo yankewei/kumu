@@ -118,6 +118,17 @@ fn with_main_window(
     cx: &mut App,
     action: impl FnOnce(&mut KumuApp, &mut Context<KumuApp>) + 'static,
 ) {
+    // A menu action dispatched through the active window runs while that
+    // window is temporarily checked out of `cx.windows()`. Re-entering it
+    // through its handle from here would fail, so run after the current
+    // update flushes and the window is restored.
+    cx.defer(move |cx| run_with_main_window(cx, action));
+}
+
+fn run_with_main_window(
+    cx: &mut App,
+    action: impl FnOnce(&mut KumuApp, &mut Context<KumuApp>) + 'static,
+) {
     if let Some(handle) = cx.try_global::<MainWindow>().and_then(|m| m.handle)
         && cx.windows().contains(&handle)
     {
