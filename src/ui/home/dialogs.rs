@@ -641,7 +641,7 @@ impl KumuApp {
                     crate::git::list_worktrees(&path).map(|entries| {
                         entries
                             .into_iter()
-                            .filter(|entry| !entry.main && entry.path.exists())
+                            .filter(|entry| entry.path.exists())
                             .collect::<Vec<_>>()
                     })
                 })
@@ -670,13 +670,19 @@ impl KumuApp {
         };
         let items: Vec<WorktreeChoice> = entries
             .into_iter()
-            .filter(|entry| !entry.main)
             .map(|entry| {
                 let open_project_id = self.workspace.read(cx).project_by_path(&entry.path);
+                let already_open = open_project_id.is_some_and(|id| {
+                    self.tabs_by_project
+                        .get(&id)
+                        .is_some_and(|tabs| !tabs.panes().is_empty())
+                });
                 WorktreeChoice {
                     name: entry.name,
                     path: entry.path,
+                    is_main: entry.main,
                     open_project_id,
+                    already_open,
                 }
             })
             .collect();
@@ -685,7 +691,7 @@ impl KumuApp {
                 DialogSpec::Message {
                     title: "打开已有 worktree".into(),
                     description: format!(
-                        "「{}」没有其他 worktree。可在项目右键菜单中新建一个。",
+                        "「{}」没有可打开的 worktree。可在项目右键菜单中新建一个。",
                         project.name
                     ),
                     ok_label: "关闭".into(),
@@ -704,7 +710,7 @@ impl KumuApp {
             DialogSpec::WorktreePicker {
                 title: "打开已有 worktree".into(),
                 description: format!(
-                    "选择要加入「{}」的 worktree，它会作为子项目出现在侧栏。",
+                    "选择要打开的「{}」worktree，它会在侧栏中显示。",
                     project.name
                 ),
                 items,
