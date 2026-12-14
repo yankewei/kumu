@@ -332,6 +332,13 @@ final class ProtocolTests: XCTestCase {
         XCTAssertFalse(state.showsDismissButton)
         state.clearFocus()
         XCTAssertEqual(state.panelMode, .idle)
+
+        // Slash commands open interactive TUI panels (e.g. agy `/usage`) and
+        // should dismiss the compose keyboard to expose navigation/Esc keys.
+        XCTAssertTrue(TerminalKeyboardState.shouldDismissKeyboardAfterSend("/usage"))
+        XCTAssertTrue(TerminalKeyboardState.shouldDismissKeyboardAfterSend("  /model "))
+        XCTAssertFalse(TerminalKeyboardState.shouldDismissKeyboardAfterSend("continue"))
+        XCTAssertFalse(TerminalKeyboardState.shouldDismissKeyboardAfterSend(""))
     }
 
     @MainActor
@@ -437,6 +444,16 @@ final class ProtocolTests: XCTestCase {
             topRows.first?.contains("agent-line-001") == true,
             "Earliest scrollback line must be visible at row 0: \(topRows)"
         )
+
+        // Sending keys/commands from the toolbar must snap back from scrollback
+        // history to the live bottom viewport and resume auto-follow.
+        controller.scrollToBottom()
+        XCTAssertGreaterThanOrEqual(tv.terminalStateSnapshot().viewportRow, 55)
+        controller.receive(Data("\r\nagent-live-tail".utf8))
+        let followed = await waitUntil {
+            tv.visibleRowsText(0..<dims.rows).contains(where: { $0.contains("agent-live-tail") })
+        }
+        XCTAssertTrue(followed, "Terminal must keep following live output after scrollToBottom()")
     }
 
     @MainActor

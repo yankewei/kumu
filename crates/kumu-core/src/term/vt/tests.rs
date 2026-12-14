@@ -609,8 +609,19 @@ fn key_specs_encode_to_terminal_input() {
     assert_eq!(bytes(&mut vt, "shift-tab"), b"\x1b[Z");
     assert_eq!(bytes(&mut vt, "ctrl-c"), b"\x03");
     assert_eq!(bytes(&mut vt, "alt-enter"), b"\x1b\r");
+    assert_eq!(bytes(&mut vt, "pageup"), b"\x1b[5~");
+    assert_eq!(bytes(&mut vt, "pagedown"), b"\x1b[6~");
     assert_eq!(bytes(&mut vt, " "), b" ");
     assert_eq!(bytes(&mut vt, "f5"), b"\x1b[15~");
+
+    // Under Kitty keyboard protocol (`CSI > 5 u`, as enabled by `agy`), Esc
+    // and navigation keys must keep encoding cleanly for interactive overlays.
+    vt.write(b"\x1b[>5u");
+    assert_eq!(bytes(&mut vt, "escape"), b"\x1b[27u");
+    assert_eq!(bytes(&mut vt, "up"), b"\x1b[A");
+    assert_eq!(bytes(&mut vt, "down"), b"\x1b[B");
+    assert_eq!(bytes(&mut vt, "pageup"), b"\x1b[5~");
+    assert_eq!(bytes(&mut vt, "pagedown"), b"\x1b[6~");
 }
 
 #[test]

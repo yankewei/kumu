@@ -673,16 +673,19 @@ struct TerminalPaneView: View {
     private var developerKeyRow: some View {
         HStack(spacing: 6) {
             keyButton("Esc", key: "escape")
+            keyButton("↑", key: "up")
+            keyButton("↓", key: "down")
+            keyButton("⏎", key: "enter", tint: KumuTheme.accent)
+            Divider().frame(height: 16)
             keyButton("Tab", key: "tab")
             rawKeyButton("⇧Tab", bytes: Data("\u{1B}[Z".utf8))
             keyButton("Ctrl-C", key: "ctrl-c", tint: KumuTheme.statusFailed)
-            rawKeyButton("Ctrl-D", bytes: Data([0x04]))
             Divider().frame(height: 16)
-            keyButton("↑", key: "up")
-            keyButton("↓", key: "down")
+            keyButton("PgUp", key: "pageup")
+            keyButton("PgDn", key: "pagedown")
             keyButton("←", key: "left")
             keyButton("→", key: "right")
-            keyButton("⏎", key: "enter", tint: KumuTheme.accent)
+            rawKeyButton("Ctrl-D", bytes: Data([0x04]))
         }
     }
 
@@ -756,6 +759,7 @@ struct TerminalPaneView: View {
     private func rawKeyButton(_ label: String, bytes: Data, tint: Color = .primary) -> some View {
         Button {
             Haptics.lightTap()
+            controller.scrollToBottom()
             sendRawBytes(bytes)
         } label: {
             Text(label)
@@ -1124,6 +1128,7 @@ struct TerminalPaneView: View {
     }
 
     private func sendKey(_ key: String) {
+        controller.scrollToBottom()
         let paneId = activePaneId
         Task {
             do {
@@ -1137,6 +1142,7 @@ struct TerminalPaneView: View {
     }
 
     private func sendQuickText(_ text: String) {
+        controller.scrollToBottom()
         let paneId = activePaneId
         Task {
             do {
@@ -1167,6 +1173,10 @@ struct TerminalPaneView: View {
         guard !text.isEmpty else { return }
         Haptics.lightTap()
         composeText = ""
+        if TerminalKeyboardState.shouldDismissKeyboardAfterSend(text) {
+            dismissAllKeyboards()
+        }
+        controller.scrollToBottom()
         let paneId = activePaneId
         Task {
             do {
