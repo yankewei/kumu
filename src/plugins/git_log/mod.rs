@@ -39,10 +39,10 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 /// picked up, just not at a sub-second cost while nothing is happening.
 const IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(16);
 
-/// Commit row height for `virtual_list`.
+/// Commit row height for `list`.
 const ROW_HEIGHT: f32 = 32.;
 
-/// Change row and section header height for `virtual_list`.
+/// Change row and section header height for `list`.
 const CHANGE_ROW_HEIGHT: f32 = 28.;
 
 /// Which of the panel's two lists is showing.

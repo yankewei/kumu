@@ -119,6 +119,7 @@ fn render_pane_leaf(
         let focus_label = format!("聚焦窗格 {}", snap.name);
 
         let mut row = view()
+            .app_class("@container/pane-hdr")
             .flex_row()
             .flex_shrink_0()
             .w_full()
@@ -158,7 +159,7 @@ fn render_pane_leaf(
                 text(snap.cwd)
                     .flex_1()
                     .min_w_0()
-                    .app_class("truncate")
+                    .app_class("truncate @max-[380px]/pane-hdr:hidden")
                     .text_size(text_xs_size)
                     .text_color(move || active_theme().muted_foreground),
             );
@@ -179,7 +180,11 @@ fn render_pane_leaf(
             extras = extras.child(render_agent_badge(status, snap.agent_unseen));
         }
         if zoomed {
-            extras = extras.child(pill("已最大化", PillTone::Neutral).flex_shrink_0());
+            extras = extras.child(
+                pill("已最大化", PillTone::Neutral)
+                    .flex_shrink_0()
+                    .app_class("@max-[260px]/pane-hdr:hidden"),
+            );
         }
         row = row.child(extras);
 
@@ -274,6 +279,7 @@ fn render_pane_leaf(
             });
             if changed {
                 input_ref.focus();
+                input_ref.select_all();
             }
         });
 
@@ -353,6 +359,7 @@ fn render_pane_leaf(
                 text(count_label)
                     .style_when(move || count_label().is_empty(), |s| s.hidden())
                     .flex_shrink_0()
+                    .tabular_nums()
                     .text_size(text_xs_size)
                     .text_color(move || active_theme().muted_foreground),
             )

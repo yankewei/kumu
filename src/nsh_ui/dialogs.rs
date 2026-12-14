@@ -20,7 +20,9 @@ use crate::theme::KumuTheme;
 pub struct WorktreeChoice {
     pub name: String,
     pub path: PathBuf,
+    pub is_main: bool,
     pub open_project_id: Option<i64>,
+    pub already_open: bool,
 }
 
 /// Semantic status tone for the remote relay uplink indicator.
@@ -159,6 +161,17 @@ mod view {
                 None,
             ),
         };
+
+        // Non-destructive confirms focus their primary button directly via
+        // `confirm_ref.focus()` once laid out; disabling dialog auto-focus
+        // avoids a transient focus flash on Cancel before switching.
+        let dialog_auto_focus = !matches!(
+            spec,
+            DialogSpec::Confirm {
+                destructive: false,
+                ..
+            }
+        );
 
         let (dialog_role, dialog_label) = match &spec {
             DialogSpec::TextInput { title, .. } | DialogSpec::WorktreePicker { title, .. } => {
@@ -327,17 +340,28 @@ mod view {
                 for choice in items {
                     let shown = choice.path.to_string_lossy().into_owned();
                     let name = choice.name.clone();
-                    let already_open = choice.open_project_id.is_some();
+                    let is_main = choice.is_main;
+                    let already_open = choice.already_open;
                     let tx_pick = tx.clone();
                     let picked = choice.clone();
+                    let mut title_group = view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(row_title(name).min_w_0().app_class("truncate"));
+                    if is_main {
+                        title_group = title_group
+                            .child(pill("主 worktree", PillTone::Neutral).flex_shrink_0());
+                    }
                     let mut top = view()
                         .flex_row()
                         .gap_2()
                         .justify_between()
                         .items_center()
-                        .child(row_title(name));
+                        .child(title_group);
                     if already_open {
-                        top = top.child(meta_text("已打开"));
+                        top = top.child(meta_text("已打开").flex_shrink_0());
                     }
                     rows = rows.child(
                         view()
@@ -920,6 +944,7 @@ mod view {
         dialog()
             .role(dialog_role)
             .label(dialog_label)
+            .auto_focus(dialog_auto_focus)
             .on_cancel(move || send(&tx_cancel, DialogOutcome::Dismissed))
             .child(
                 view()
@@ -1119,6 +1144,38 @@ mod tests {
                 auto_start: true,
                 prevent_sleep: true,
             })
+        );
+    }
+
+    #[test]
+    fn worktree_picker_shows_main_worktree_and_picks_it() {
+        let main_choice = WorktreeChoice {
+            name: "main".into(),
+            path: PathBuf::from("/tmp/repo"),
+            is_main: true,
+            open_project_id: Some(1),
+            already_open: false,
+        };
+        let linked_choice = WorktreeChoice {
+            name: "feat/demo".into(),
+            path: PathBuf::from("/tmp/repo-demo"),
+            is_main: false,
+            open_project_id: Some(2),
+            already_open: true,
+        };
+        let (mut app, mut rx) = start_windowed(DialogSpec::WorktreePicker {
+            title: "打开已有 worktree".into(),
+            description: "选择要打开的「repo」worktree，它会在侧栏中显示。".into(),
+            items: vec![main_choice.clone(), linked_choice],
+        });
+        app.wait_for("主 worktree")
+            .expect("main worktree badge renders");
+        app.wait_for("已打开")
+            .expect("open linked worktree status renders");
+        app.press("main").expect("click main worktree row");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(DialogOutcome::PickedWorktree(main_choice))
         );
     }
 }

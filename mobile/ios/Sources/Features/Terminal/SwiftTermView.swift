@@ -216,6 +216,14 @@ struct TerminalKeyboardState: Equatable {
         }
         return .allow
     }
+
+    /// Interactive slash commands (e.g. `/usage`, `/model`, `/resume`) often
+    /// open inline TUI panels that ignore compose text and require navigation
+    /// keys (`Esc`, `↑`, `↓`, `PgUp`, `PgDn`). Dismissing the compose keyboard
+    /// after sending expands the terminal and reveals the developer key bar.
+    static func shouldDismissKeyboardAfterSend(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/")
+    }
 }
 
 /// Live terminal controller bridging binary VT frames into SwiftTerm's `TerminalView`.
@@ -271,6 +279,12 @@ final class TerminalController {
 
     func dismissKeyboard() {
         _ = view?.resignFirstResponder()
+    }
+
+    /// Snap the viewport back to the live bottom row and re-engage auto-follow
+    /// if the user previously dragged up into scrollback history.
+    func scrollToBottom() {
+        view?.scrollTo(row: .max, notifyAccessibility: false)
     }
 
     var isTerminalFirstResponder: Bool {

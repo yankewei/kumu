@@ -422,6 +422,7 @@ fn status_line(row: &SessionRow) -> AnyElement {
     }
     meta_text(format!("· {}", row.time_label))
         .flex_shrink_0()
+        .tabular_nums()
         .into_element()
 }
 
@@ -593,6 +594,7 @@ fn row_element(
                 })
                 .child(
                     text(format!("{} 产物", row.artifact_count))
+                        .tabular_nums()
                         .text_size(text_xs_size)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || active_theme().primary),

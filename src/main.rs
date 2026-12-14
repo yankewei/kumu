@@ -102,23 +102,46 @@ fn main() {
     });
 }
 
-fn with_main_window(cx: &mut App, action: impl FnOnce(&mut KumuApp, &mut Context<KumuApp>)) {
-    let alive = cx
-        .try_global::<MainWindow>()
-        .and_then(|m| m.0)
-        .is_some_and(|handle| cx.windows().contains(&handle));
-    if !alive {
-        open_main_window(cx);
-    }
-    if let Some(handle) = cx.try_global::<MainWindow>().and_then(|m| m.0)
+fn run_on_main_window(
+    handle: AnyWindowHandle,
+    cx: &mut App,
+    action: impl FnOnce(&mut KumuApp, &mut Context<KumuApp>),
+) {
+    let _ = handle.update(cx, |view, _, cx| {
+        if let Ok(app) = view.downcast::<KumuApp>() {
+            app.update(cx, action);
+        }
+    });
+}
+
+fn with_main_window(
+    cx: &mut App,
+    action: impl FnOnce(&mut KumuApp, &mut Context<KumuApp>) + 'static,
+) {
+    // A menu action dispatched through the active window runs while that
+    // window is temporarily checked out of `cx.windows()`. Re-entering it
+    // through its handle from here would fail, so run after the current
+    // update flushes and the window is restored.
+    cx.defer(move |cx| run_with_main_window(cx, action));
+}
+
+fn run_with_main_window(
+    cx: &mut App,
+    action: impl FnOnce(&mut KumuApp, &mut Context<KumuApp>) + 'static,
+) {
+    if let Some(handle) = cx.try_global::<MainWindow>().and_then(|m| m.handle)
         && cx.windows().contains(&handle)
     {
-        let _ = handle.update(cx, |view, _, cx| {
-            if let Ok(app) = view.downcast::<KumuApp>() {
-                app.update(cx, action);
-            }
-        });
+        run_on_main_window(handle, cx, action);
+        return;
     }
+    if cx.try_global::<MainWindow>().is_none() {
+        cx.set_global(MainWindow::default());
+    }
+    cx.global_mut::<MainWindow>()
+        .pending_actions
+        .push(Box::new(action));
+    open_main_window(cx);
 }
 
 fn install_app_menus(cx: &mut App) {
@@ -143,19 +166,34 @@ fn install_app_menus(cx: &mut App) {
     }]);
 }
 
-struct MainWindow(Option<AnyWindowHandle>);
+type MainWindowAction = Box<dyn FnOnce(&mut KumuApp, &mut Context<KumuApp>) + 'static>;
+
+#[derive(Default)]
+struct MainWindow {
+    handle: Option<AnyWindowHandle>,
+    opening: bool,
+    pending_actions: Vec<MainWindowAction>,
+}
 impl Global for MainWindow {}
 
 fn open_main_window(cx: &mut App) {
-    // Keep the check and creation synchronous so repeated reopen events
-    // cannot queue multiple main windows. Checking the tracked main window
-    // handle lets the Dock reopen Kumu even while Settings is still open.
-    if let Some(handle) = cx.try_global::<MainWindow>().and_then(|m| m.0)
-        && cx.windows().contains(&handle)
-    {
-        let _ = handle.update(cx, |_, window, _| window.activate_window());
-        return;
+    // Guard against concurrent open tasks so repeated reopen events cannot
+    // queue multiple main windows. Checking the tracked main window handle
+    // lets the Dock reopen Kumu even while Settings is still open.
+    if let Some(state) = cx.try_global::<MainWindow>() {
+        if let Some(handle) = state.handle
+            && cx.windows().contains(&handle)
+        {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+        if state.opening {
+            return;
+        }
+    } else {
+        cx.set_global(MainWindow::default());
     }
+    cx.global_mut::<MainWindow>().opening = true;
 
     let mut window_options = ui::titlebar::window_options();
     window_options.window_bounds = Some(
@@ -167,13 +205,32 @@ fn open_main_window(cx: &mut App) {
         px(window_state::MIN_HEIGHT),
     ));
 
-    match cx.open_window(window_options, |window, cx| {
+    let open_task = cx.open_window(window_options, |window, cx| {
         cx.new(|cx| KumuApp::new(window, cx))
-    }) {
-        Ok(handle) => {
-            cx.set_global(MainWindow(Some(handle.into())));
-            eprintln!("[ui] window opened");
-        }
-        Err(e) => eprintln!("[ui] window open FAILED: {e:?}"),
-    }
+    });
+    cx.spawn(async move |cx| {
+        let result = open_task.await;
+        cx.update(|cx| match result {
+            Ok(handle) => {
+                let handle: AnyWindowHandle = handle.into();
+                let pending = {
+                    let state = cx.global_mut::<MainWindow>();
+                    state.handle = Some(handle);
+                    state.opening = false;
+                    std::mem::take(&mut state.pending_actions)
+                };
+                eprintln!("[ui] window opened");
+                for action in pending {
+                    run_on_main_window(handle, cx, action);
+                }
+            }
+            Err(e) => {
+                let state = cx.global_mut::<MainWindow>();
+                state.opening = false;
+                state.pending_actions.clear();
+                eprintln!("[ui] window open FAILED: {e:?}");
+            }
+        });
+    })
+    .detach();
 }

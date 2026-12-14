@@ -6,7 +6,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
 use nsh_base::{input, theme as active_theme};
-use nsh_core::element::{AccessibilityRole, SignalEquals, signal_with, virtual_list};
+use nsh_core::element::{AccessibilityRole, SignalEquals, list, signal_with};
 use nsh_core::prelude::*;
 
 use super::review::{PatchKey, ReviewMark, ReviewMarks};
@@ -98,6 +98,7 @@ fn render_ref_badges(refs: &[String]) -> Vec<AnyElement> {
         badges.push(
             text(format!("+{}", refs.len() - shown))
                 .flex_shrink_0()
+                .tabular_nums()
                 .text_size(text_xs_size)
                 .text_color(move || active_theme().muted_foreground)
                 .into_element(),
@@ -379,7 +380,7 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
             let rows_len = rows.len();
             let tx = tx_body.clone();
             let list_marks = marks.clone();
-            let list = virtual_list(rows_len, move |pos| {
+            let list = list(rows_len, move |pos| {
                 let Some(row) = rows.get(pos.index()) else {
                     return view().h(px(CHANGE_ROW_HEIGHT)).into_element();
                 };
@@ -540,7 +541,7 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
         let commits: Arc<Vec<Commit>> = snap.commits;
         let filter: Option<Arc<Vec<usize>>> = snap.filter;
         let tx = tx_body.clone();
-        virtual_list(visible, move |pos| {
+        list(visible, move |pos| {
             let row = pos.index();
             let commit_idx = filter.as_ref().map_or(row, |f| f[row]);
             let Some(commit) = commits.get(commit_idx) else {
@@ -607,6 +608,7 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
                                 .clone()
                                 .unwrap_or_else(|| SharedString::from(crate::fonts::TERM_FONT))
                         })
+                        .tabular_nums()
                         .text_size(text_xs_size)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(link_color),

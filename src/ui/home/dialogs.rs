@@ -47,6 +47,9 @@ impl KumuApp {
             move |app, outcome, window, cx| {
                 app.active_dialog = None;
                 on_outcome(app, outcome, window, cx);
+                // Clearing the overlay must repaint the home window even when
+                // the outcome handler has no further state changes (e.g. Done).
+                cx.notify();
             },
         ));
         cx.notify();
@@ -348,6 +351,11 @@ impl KumuApp {
                             None,
                             "已停止手机远程连接",
                         ));
+                    app.focus_terminal(window, cx);
+                    cx.notify();
+                }
+                DialogOutcome::Dismissed => {
+                    app.focus_terminal(window, cx);
                     cx.notify();
                 }
                 _ => {}
@@ -641,7 +649,7 @@ impl KumuApp {
                     crate::git::list_worktrees(&path).map(|entries| {
                         entries
                             .into_iter()
-                            .filter(|entry| !entry.main && entry.path.exists())
+                            .filter(|entry| entry.path.exists())
                             .collect::<Vec<_>>()
                     })
                 })
@@ -670,13 +678,19 @@ impl KumuApp {
         };
         let items: Vec<WorktreeChoice> = entries
             .into_iter()
-            .filter(|entry| !entry.main)
             .map(|entry| {
                 let open_project_id = self.workspace.read(cx).project_by_path(&entry.path);
+                let already_open = open_project_id.is_some_and(|id| {
+                    self.tabs_by_project
+                        .get(&id)
+                        .is_some_and(|tabs| !tabs.panes().is_empty())
+                });
                 WorktreeChoice {
                     name: entry.name,
                     path: entry.path,
+                    is_main: entry.main,
                     open_project_id,
+                    already_open,
                 }
             })
             .collect();
@@ -685,7 +699,7 @@ impl KumuApp {
                 DialogSpec::Message {
                     title: "打开已有 worktree".into(),
                     description: format!(
-                        "「{}」没有其他 worktree。可在项目右键菜单中新建一个。",
+                        "「{}」没有可打开的 worktree。可在项目右键菜单中新建一个。",
                         project.name
                     ),
                     ok_label: "关闭".into(),
@@ -704,7 +718,7 @@ impl KumuApp {
             DialogSpec::WorktreePicker {
                 title: "打开已有 worktree".into(),
                 description: format!(
-                    "选择要加入「{}」的 worktree，它会作为子项目出现在侧栏。",
+                    "选择要打开的「{}」worktree，它会在侧栏中显示。",
                     project.name
                 ),
                 items,
@@ -992,7 +1006,7 @@ impl KumuApp {
                             ));
                     }
                 }
-                if let Some(handle) = &this.settings_window {
+                if let super::SettingsWindowState::Open(handle) = &this.settings_window {
                     let _ = handle.update(cx, |view, _, cx| {
                         if let Ok(settings) = view.downcast::<SettingsWindow>() {
                             settings.update(cx, |settings, cx| settings.refresh_cli_status(cx));
@@ -1006,28 +1020,54 @@ impl KumuApp {
 
     /// Focus the settings window if it's open, else open a new one.
     pub(super) fn open_settings(&mut self, show_updates: bool, cx: &mut Context<Self>) {
-        let activate = |view: AnyView, window: &mut Window, cx: &mut App| {
-            if show_updates && let Ok(settings) = view.downcast::<SettingsWindow>() {
-                settings.update(cx, |settings, cx| settings.show_updates(cx));
+        let activate = |show_updates: bool| {
+            move |view: AnyView, window: &mut Window, cx: &mut App| {
+                if show_updates && let Ok(settings) = view.downcast::<SettingsWindow>() {
+                    settings.update(cx, |settings, cx| settings.show_updates(cx));
+                }
+                window.activate_window();
             }
-            window.activate_window();
         };
-        if let Some(handle) = &self.settings_window
-            && handle.update(cx, activate).is_ok()
-        {
-            return;
+        match &mut self.settings_window {
+            super::SettingsWindowState::Open(handle)
+                if handle.update(cx, activate(show_updates)).is_ok() =>
+            {
+                return;
+            }
+            super::SettingsWindowState::Opening {
+                show_updates: pending,
+            } => {
+                *pending |= show_updates;
+                return;
+            }
+            _ => {}
         }
+        self.settings_window = super::SettingsWindowState::Opening { show_updates };
         let mut options = crate::ui::titlebar::window_options();
         options.window_bounds = Some(WindowBounds::centered(None, size(px(680.), px(640.)), cx));
         options.window_min_size = Some(size(px(680.), px(640.)));
         let updater = self.updater.clone();
-        if let Ok(handle) = cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, |window, cx| {
             cx.new(|cx| SettingsWindow::new(updater, window, cx))
-        }) {
-            let handle: gpui::AnyWindowHandle = handle.into();
-            handle.update(cx, activate).ok();
-            self.settings_window = Some(handle);
-        }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = open_task.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(handle) => {
+                    let show_updates = match this.settings_window {
+                        super::SettingsWindowState::Opening { show_updates } => show_updates,
+                        _ => show_updates,
+                    };
+                    let handle: gpui::AnyWindowHandle = handle.into();
+                    handle.update(cx, activate(show_updates)).ok();
+                    this.settings_window = super::SettingsWindowState::Open(handle);
+                }
+                Err(_) => {
+                    this.settings_window = super::SettingsWindowState::Closed;
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
