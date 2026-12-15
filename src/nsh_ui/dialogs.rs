@@ -53,7 +53,6 @@ pub struct MobileRemoteSettings {
     pub relay_tone: RelayStatusTone,
     pub relay_status: String,
     pub relay_error: Option<String>,
-    pub auto_start: bool,
     pub prevent_sleep: bool,
 }
 
@@ -108,7 +107,6 @@ pub enum DialogOutcome {
         custom_relay_url: String,
         relay_access_key: String,
         clear_relay_key: bool,
-        auto_start: bool,
         prevent_sleep: bool,
     },
     StopRemote,
@@ -419,7 +417,6 @@ mod view {
                 let custom_relay_url = signal(remote.custom_relay_url.clone());
                 let relay_access_key = signal(String::new());
                 let clear_relay_key = signal(false);
-                let auto_start = signal(remote.auto_start);
                 let prevent_sleep = signal(remote.prevent_sleep);
                 let has_relay_key = remote.has_relay_key;
                 let default_relay_host = remote
@@ -727,11 +724,6 @@ mod view {
                                     .border_t_1()
                                     .border_t_color(move || active_theme().border)
                                     .child(switch_row(
-                                        "启动时自动开启",
-                                        "打开 Kumu 时自动启动手机远程服务",
-                                        auto_start,
-                                    ))
-                                    .child(switch_row(
                                         "运行时防止休眠",
                                         "远程服务运行期间保持 Mac 唤醒",
                                         prevent_sleep,
@@ -770,8 +762,6 @@ mod view {
                                                                 custom_relay_url: String::new(),
                                                                 relay_access_key: String::new(),
                                                                 clear_relay_key: true,
-                                                                auto_start: auto_start
-                                                                    .get_untracked(),
                                                                 prevent_sleep: prevent_sleep
                                                                     .get_untracked(),
                                                             },
@@ -791,7 +781,6 @@ mod view {
                                                             .get_untracked(),
                                                         clear_relay_key: clear_relay_key
                                                             .get_untracked(),
-                                                        auto_start: auto_start.get_untracked(),
                                                         prevent_sleep: prevent_sleep
                                                             .get_untracked(),
                                                     },
@@ -1116,7 +1105,6 @@ mod tests {
                 relay_tone: RelayStatusTone::Connected,
                 relay_status: "外网中继已就绪 · kumu.yankewei.site".into(),
                 relay_error: None,
-                auto_start: false,
                 prevent_sleep: true,
             },
         });
@@ -1132,8 +1120,8 @@ mod tests {
         app.press("中继设置").expect("expand relay settings");
         app.wait_for("保存并重连")
             .expect("relay settings form expands");
-        app.press("启动时自动开启")
-            .expect("toggle auto start switch");
+        app.press("运行时防止休眠")
+            .expect("toggle prevent sleep switch");
         app.press("保存并重连").expect("save relay config");
         assert_eq!(
             rx.try_recv().ok(),
@@ -1141,8 +1129,7 @@ mod tests {
                 custom_relay_url: String::new(),
                 relay_access_key: String::new(),
                 clear_relay_key: false,
-                auto_start: true,
-                prevent_sleep: true,
+                prevent_sleep: false,
             })
         );
     }

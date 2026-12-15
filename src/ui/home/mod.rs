@@ -548,6 +548,7 @@ impl KumuApp {
             let _ = weak.update(cx, |app, cx| {
                 app.release_finished_agent_panes(cx);
                 app.persist_workspace(cx);
+                dialogs::persist_remote_enabled(app.remote_handle.is_some());
             });
             true
         });
@@ -571,6 +572,7 @@ impl KumuApp {
             // before the process is gone.
             app.release_finished_agent_panes(cx);
             app.persist_workspace(cx);
+            dialogs::persist_remote_enabled(app.remote_handle.is_some());
             if let Ok(bounds) = window_handle.update(cx, |_, window, _| window.window_bounds()) {
                 crate::window_state::save_bounds(bounds);
             }
