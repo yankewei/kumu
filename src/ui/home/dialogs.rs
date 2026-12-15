@@ -28,6 +28,15 @@ fn short_relay_host(url: &str) -> String {
         .to_owned()
 }
 
+/// Persist whether the mobile remote bridge is on so the next launch restores
+/// the same state the user left Kumu in.
+pub(super) fn persist_remote_enabled(enabled: bool) {
+    let _ = crate::db::set_setting(
+        crate::db::SETTING_REMOTE_AUTO_START,
+        if enabled { "1" } else { "0" },
+    );
+}
+
 impl KumuApp {
     /// Open a full-window Pure Rust NSH modal dialog and clear it automatically
     /// when dismissed or submitted.
@@ -94,8 +103,6 @@ impl KumuApp {
         let has_relay_key =
             crate::remote::keychain::get_secret(crate::remote::keychain::ACCOUNT_RELAY_KEY)
                 .is_some();
-        let auto_start =
-            crate::db::get_setting(crate::db::SETTING_REMOTE_AUTO_START).as_deref() == Some("1");
         let prevent_sleep = Self::configured_prevent_sleep();
 
         let active_public_url = self.relay_handle.as_ref().map(|r| r.public_url());
@@ -192,7 +199,6 @@ impl KumuApp {
             relay_tone,
             relay_status,
             relay_error,
-            auto_start,
             prevent_sleep,
         };
 
@@ -263,7 +269,6 @@ impl KumuApp {
                     custom_relay_url,
                     relay_access_key,
                     clear_relay_key,
-                    auto_start,
                     prevent_sleep,
                 } => {
                     let trimmed_url = custom_relay_url.trim();
@@ -289,10 +294,6 @@ impl KumuApp {
                     let _ = crate::db::set_setting(
                         crate::db::SETTING_REMOTE_RELAY_URL,
                         &persisted_url,
-                    );
-                    let _ = crate::db::set_setting(
-                        crate::db::SETTING_REMOTE_AUTO_START,
-                        if auto_start { "1" } else { "0" },
                     );
                     let _ = crate::db::set_setting(
                         crate::db::SETTING_REMOTE_PREVENT_SLEEP,
@@ -345,6 +346,7 @@ impl KumuApp {
                     if let Some(handle) = app.remote_handle.take() {
                         handle.stop();
                     }
+                    persist_remote_enabled(false);
                     app.toast_overlay
                         .push(crate::nsh_ui::toast::ToastItem::info(
                             "remote-stop",
@@ -466,6 +468,7 @@ impl KumuApp {
             .map_err(|error| error.to_string())?,
         };
         self.remote_handle = Some(handle);
+        persist_remote_enabled(true);
         Ok(())
     }
 

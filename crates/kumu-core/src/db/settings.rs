@@ -81,7 +81,8 @@ pub const SETTING_AGENT_ARGS_PREFIX: &str = "agent_args:";
 /// Persisted TCP port for the mobile remote bridge (default `"9876"`).
 pub const SETTING_REMOTE_PORT: &str = "remote_port";
 
-/// Whether the mobile remote bridge starts automatically on launch (`"1"` enables).
+/// Whether the mobile remote bridge was enabled when Kumu last exited
+/// (`"1"` restores it automatically on the next launch).
 pub const SETTING_REMOTE_AUTO_START: &str = "remote_auto_start";
 
 /// Whether the desktop prevents idle system sleep while the remote bridge is active (`"0"` disables).
