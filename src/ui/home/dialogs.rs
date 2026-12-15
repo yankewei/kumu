@@ -937,12 +937,8 @@ impl KumuApp {
         cx: &mut Context<Self>,
     ) -> Result<Vec<i64>, String> {
         let removed = self.workspace.read(cx).project_tree_ids(project_id);
-        if let Err(error) = self
-            .workspace
-            .update(cx, |workspace, cx| workspace.delete_project(project_id, cx))
-        {
-            return Err(error);
-        }
+        self.workspace
+            .update(cx, |workspace, cx| workspace.delete_project(project_id, cx))?;
         let selected_removed = self.selected.is_some_and(|id| removed.contains(&id));
         for id in &removed {
             if let Some(tabs) = self.tabs_by_project.remove(id) {
