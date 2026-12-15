@@ -6,13 +6,11 @@
 
 use std::path::PathBuf;
 
-use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui::{AppContext, Context, Entity, Task, Window};
-use nsh_platform_gpui::{AppOptions, AppView, Root};
+use gpui::{Context, Window};
+use nsh_platform_gpui::Root;
 
-use super::mount::MountRegistry;
-use super::theme::{appearance, nsh_theme};
+use super::mount::{MountRegistry, NshOverlay};
 use crate::theme::KumuTheme;
 
 /// One entry in the "open existing worktree" picker dialog.
@@ -65,16 +63,12 @@ pub enum DialogSpec {
         placeholder: String,
         initial_value: String,
         ok_label: String,
-        cancel_label: String,
-        require_non_empty: bool,
         select_all: bool,
     },
     Confirm {
         title: String,
         description: String,
         ok_label: String,
-        cancel_label: String,
-        destructive: bool,
     },
     Message {
         title: String,
@@ -113,7 +107,7 @@ pub enum DialogOutcome {
     Dismissed,
 }
 
-struct DialogMount {
+pub(crate) struct DialogMount {
     spec: DialogSpec,
     outcome_tx: UnboundedSender<DialogOutcome>,
 }
@@ -132,7 +126,9 @@ mod view {
         ButtonVariant, ControlTone, PillTone, kumu_button, kumu_button_with_icon, kumu_icon_button,
         kumu_input, kumu_switch_bare, meta_text, pill, row_title, section_title,
     };
-    use crate::nsh_ui::theme::{qr_surface_color, success_color, text_xs_size, warning_color};
+    use crate::nsh_ui::theme::{
+        mono_font, qr_surface_color, sans_font, success_color, text_xs_size, warning_color,
+    };
 
     #[derive(Clone, Debug, PartialEq, Props)]
     pub(super) struct DialogRootProps {
@@ -143,6 +139,18 @@ mod view {
         if let Some(tx) = tx {
             let _ = tx.unbounded_send(outcome);
         }
+    }
+
+    fn dialog_card(width: f32) -> View {
+        view()
+            .flex_col()
+            .w(px(width))
+            .p_5()
+            .gap_3()
+            .rounded(px(10.0))
+            .bg(move || active_theme().popover)
+            .border_1()
+            .border_color(move || active_theme().border)
     }
 
     #[component]
@@ -159,17 +167,6 @@ mod view {
                 None,
             ),
         };
-
-        // Non-destructive confirms focus their primary button directly via
-        // `confirm_ref.focus()` once laid out; disabling dialog auto-focus
-        // avoids a transient focus flash on Cancel before switching.
-        let dialog_auto_focus = !matches!(
-            spec,
-            DialogSpec::Confirm {
-                destructive: false,
-                ..
-            }
-        );
 
         let (dialog_role, dialog_label) = match &spec {
             DialogSpec::TextInput { title, .. } | DialogSpec::WorktreePicker { title, .. } => {
@@ -190,8 +187,6 @@ mod view {
                 placeholder,
                 initial_value,
                 ok_label,
-                cancel_label,
-                require_non_empty,
                 select_all,
             } => {
                 let draft = signal(initial_value);
@@ -201,22 +196,13 @@ mod view {
 
                 let submit_now = move |tx: &Option<UnboundedSender<DialogOutcome>>| {
                     let val = draft.get_untracked().trim().to_string();
-                    if require_non_empty && val.is_empty() {
+                    if val.is_empty() {
                         return;
                     }
                     send(tx, DialogOutcome::SubmittedText(val));
                 };
 
-                let mut col = view()
-                    .flex_col()
-                    .w(px(380.0))
-                    .p_5()
-                    .gap_3()
-                    .rounded(px(10.0))
-                    .bg(move || active_theme().popover)
-                    .border_1()
-                    .border_color(move || active_theme().border)
-                    .child(section_title(title));
+                let mut col = dialog_card(380.0).child(section_title(title));
                 if let Some(desc) = description {
                     col = col.child(meta_text(desc));
                 }
@@ -237,14 +223,12 @@ mod view {
                             .justify_end()
                             .gap_2()
                             .child(
-                                kumu_button(cancel_label, ButtonVariant::Outline)
+                                kumu_button("取消", ButtonVariant::Outline)
                                     .on_press(move || send(&tx_cancel, DialogOutcome::Dismissed)),
                             )
                             .child(
                                 kumu_button(ok_label, ButtonVariant::Primary)
-                                    .disabled(move || {
-                                        require_non_empty && draft.get().trim().is_empty()
-                                    })
+                                    .disabled(move || draft.get().trim().is_empty())
                                     .on_press(move || submit_now(&tx_ok)),
                             ),
                     );
@@ -254,50 +238,25 @@ mod view {
                 title,
                 description,
                 ok_label,
-                cancel_label,
-                destructive,
             } => {
                 let tx_ok = tx.clone();
                 let tx_cancel = tx.clone();
-                let variant = if destructive {
-                    ButtonVariant::Danger
-                } else {
-                    ButtonVariant::Primary
-                };
-                let confirm_ref = element_ref();
-                let mut confirm = kumu_button(ok_label, variant)
-                    .element_ref(&confirm_ref)
-                    .on_press(move || send(&tx_ok, DialogOutcome::Confirmed));
-                let cancel = kumu_button(cancel_label, ButtonVariant::Outline)
-                    .on_press(move || send(&tx_cancel, DialogOutcome::Dismissed));
-                // `dialog()` otherwise focuses the first control, which is
-                // Cancel: Enter would dismiss what the primary button offers.
-                // A destructive confirm keeps that safe default; the others
-                // take the focus once they are laid out.
-                if !destructive {
-                    let focused_once = stored(false);
-                    confirm = confirm.on_layout(move |_: &Bounds<Points>| {
-                        if !focused_once.replace(true) {
-                            confirm_ref.focus();
-                        }
-                    });
-                }
+                // Cancel is focused first by `dialog()` so accidental Enter
+                // dismisses instead of triggering the destructive confirmation.
                 let actions = view()
                     .mt_1()
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(cancel)
-                    .child(confirm);
-                view()
-                    .flex_col()
-                    .w(px(380.0))
-                    .p_5()
-                    .gap_3()
-                    .rounded(px(10.0))
-                    .bg(move || active_theme().popover)
-                    .border_1()
-                    .border_color(move || active_theme().border)
+                    .child(
+                        kumu_button("取消", ButtonVariant::Outline)
+                            .on_press(move || send(&tx_cancel, DialogOutcome::Dismissed)),
+                    )
+                    .child(
+                        kumu_button(ok_label, ButtonVariant::Danger)
+                            .on_press(move || send(&tx_ok, DialogOutcome::Confirmed)),
+                    );
+                dialog_card(380.0)
                     .child(section_title(title))
                     .child(meta_text(description))
                     .child(actions)
@@ -309,15 +268,7 @@ mod view {
                 ok_label,
             } => {
                 let tx_ok = tx.clone();
-                view()
-                    .flex_col()
-                    .w(px(380.0))
-                    .p_5()
-                    .gap_3()
-                    .rounded(px(10.0))
-                    .bg(move || active_theme().popover)
-                    .border_1()
-                    .border_color(move || active_theme().border)
+                dialog_card(380.0)
                     .child(section_title(title))
                     .child(meta_text(description))
                     .child(
@@ -380,15 +331,7 @@ mod view {
                     );
                 }
 
-                view()
-                    .flex_col()
-                    .w(px(420.0))
-                    .p_5()
-                    .gap_3()
-                    .rounded(px(10.0))
-                    .bg(move || active_theme().popover)
-                    .border_1()
-                    .border_color(move || active_theme().border)
+                dialog_card(420.0)
                     .child(section_title(title))
                     .child(meta_text(description))
                     .child(
@@ -446,12 +389,7 @@ mod view {
                     pill(format!("端口 {port}"), PillTone::Neutral)
                 };
 
-                let mono_family = || {
-                    active_theme()
-                        .font_mono
-                        .clone()
-                        .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-                };
+                let mono_family = mono_font;
 
                 let qr_block = if let Some(ep) = primary_endpoint.as_ref() {
                     let mut endpoint_meta = view()
@@ -933,7 +871,7 @@ mod view {
         dialog()
             .role(dialog_role)
             .label(dialog_label)
-            .auto_focus(dialog_auto_focus)
+            .auto_focus(true)
             .on_cancel(move || send(&tx_cancel, DialogOutcome::Dismissed))
             .child(
                 view()
@@ -943,12 +881,7 @@ mod view {
                     .h_full()
                     .items_center()
                     .justify_center()
-                    .font_family(move || {
-                        active_theme()
-                            .font_sans
-                            .clone()
-                            .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-                    })
+                    .font_family(sans_font)
                     .child(
                         view()
                             .absolute()
@@ -962,70 +895,32 @@ mod view {
 }
 
 /// Active modal dialog overlay owned by `KumuApp`.
-pub struct ActiveDialog {
-    mount_id: u64,
-    pub app_view: Entity<AppView>,
-    _task: Task<()>,
-}
-
-impl Drop for ActiveDialog {
-    fn drop(&mut self) {
-        let _ = MOUNTS.take(self.mount_id);
-    }
-}
+pub type ActiveDialog = NshOverlay<DialogMount>;
 
 impl ActiveDialog {
-    pub fn open<V: 'static>(
+    pub fn open_dialog<V: 'static>(
         spec: DialogSpec,
         theme: &KumuTheme,
         window: &mut Window,
         cx: &mut Context<V>,
         on_outcome: impl FnOnce(&mut V, DialogOutcome, &mut Window, &mut Context<V>) + 'static,
     ) -> Self {
-        let (outcome_tx, mut outcome_rx) = unbounded::<DialogOutcome>();
+        let (outcome_tx, outcome_rx) = unbounded::<DialogOutcome>();
         let mount_id = MOUNTS.register(DialogMount { spec, outcome_tx });
-
-        let mapped = nsh_theme(theme);
-        let mode = appearance(theme.mode);
-        let app_view = cx.new(|cx| {
-            let options = AppOptions {
-                title: "Kumu Dialog".to_owned(),
-                // Keep the overlay surface transparent so the underlying Kumu
-                // workspace stays visible behind the dimmed modal backdrop.
-                transparent: true,
-                ..Default::default()
-            };
-            let view = AppView::new(options, window, cx);
-            view.set_theme(Some(mapped), cx);
-            view.set_appearance(mode, cx);
-            view.load(nsh_platform_gpui::App::Rust(Root::new::<view::DialogRoot>(
-                move || view::DialogRootProps {
-                    mount_id: mount_id.into(),
-                },
-            )));
-            view
-        });
-
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let outcome = outcome_rx.next().await.unwrap_or(DialogOutcome::Dismissed);
-            let _ = this.update_in(cx, |host, window, cx| {
-                on_outcome(host, outcome, window, cx);
-            });
-        });
-
-        Self {
+        NshOverlay::open(
+            "Kumu Dialog",
+            &MOUNTS,
             mount_id,
-            app_view,
-            _task: task,
-        }
-    }
-
-    pub fn sync_theme(&self, theme: &KumuTheme, cx: &mut gpui::App) {
-        let (mapped, mode) = (nsh_theme(theme), appearance(theme.mode));
-        self.app_view.update(cx, |view, cx| {
-            view.set_theme(Some(mapped), cx);
-            view.set_appearance(mode, cx);
-        });
+            Root::new::<view::DialogRoot>(move || view::DialogRootProps {
+                mount_id: mount_id.into(),
+            }),
+            outcome_rx,
+            DialogOutcome::Dismissed,
+            theme,
+            window,
+            cx,
+            on_outcome,
+        )
     }
 }
 
@@ -1056,27 +951,11 @@ mod tests {
     }
 
     #[test]
-    fn enter_commits_a_regular_confirm() {
-        let (mut app, mut rx) = start_windowed(DialogSpec::Confirm {
-            title: "重命名项目".into(),
-            description: "这会改变项目名称。".into(),
-            ok_label: "保存".into(),
-            cancel_label: "取消".into(),
-            destructive: false,
-        });
-        app.wait_for("重命名项目").expect("title renders");
-        app.press_key("enter").expect("press Enter");
-        assert_eq!(rx.try_recv().ok(), Some(DialogOutcome::Confirmed));
-    }
-
-    #[test]
     fn enter_keeps_a_destructive_confirm_safe_until_clicked() {
         let (mut app, mut rx) = start_windowed(DialogSpec::Confirm {
             title: "删除项目".into(),
             description: "此操作无法撤销。".into(),
             ok_label: "删除".into(),
-            cancel_label: "取消".into(),
-            destructive: true,
         });
         app.wait_for("删除项目").expect("title renders");
         app.press_key("enter").expect("press Enter");

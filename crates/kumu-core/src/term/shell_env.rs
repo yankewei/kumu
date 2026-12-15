@@ -61,19 +61,19 @@ static SHELL_ENV: Mutex<Cache> = Mutex::new(Cache {
 /// would silently start a shell in an agent pane during app startup.
 static CAPTURE_SETTLED: AtomicBool = AtomicBool::new(false);
 
-unsafe extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
-fn kill_process_group(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
-    const SIGKILL: i32 = 9;
-    if let Some(pid) = child.process_id()
-        && let Ok(pgid) = i32::try_from(pid)
+fn kill_pgid(pid: u32) {
+    if let Ok(pgid) = libc::pid_t::try_from(pid)
         && pgid > 0
     {
         unsafe {
-            kill(-pgid, SIGKILL);
+            libc::kill(-pgid, libc::SIGKILL);
         }
+    }
+}
+
+fn kill_process_group(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
+    if let Some(pid) = child.process_id() {
+        kill_pgid(pid);
     }
     let _ = child.kill();
 }
@@ -111,14 +111,7 @@ pub fn fill_process_path() {
 
 #[cfg(unix)]
 fn kill_std_process_group(child: &mut std::process::Child) {
-    const SIGKILL: i32 = 9;
-    if let Ok(pgid) = i32::try_from(child.id())
-        && pgid > 0
-    {
-        unsafe {
-            kill(-pgid, SIGKILL);
-        }
-    }
+    kill_pgid(child.id());
     let _ = child.kill();
 }
 

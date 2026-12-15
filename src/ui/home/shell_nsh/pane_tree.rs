@@ -15,63 +15,20 @@ use crate::app::layout::{PaneId, SplitAxis};
 use crate::nsh_ui::agent_picker::AgentPickerAnchor;
 use crate::nsh_ui::assets::icon_svg;
 use crate::nsh_ui::components::{
-    ControlTone, PillTone, kumu_icon_button, kumu_input, kumu_list_button, pill,
+    ControlTone, PillTone, agent_status_badge, kumu_icon_button, kumu_input, kumu_list_button, pill,
 };
-use crate::nsh_ui::theme::{link_color, success_color, text_xs_size, warning_color};
+use crate::nsh_ui::theme::{link_color, text_xs_size, warning_color};
 use crate::ui::home::terminal::PaneChromeSnapshot;
 
 pub(super) type PaneSignalMap = Rc<RefCell<HashMap<PaneId, Signal<Option<PaneChromeSnapshot>>>>>;
 
 fn render_agent_badge(state: AgentState, unseen: bool) -> AnyElement {
-    let color = move || match state {
-        AgentState::Running => link_color(),
-        AgentState::Waiting => warning_color(),
-        AgentState::Completed => success_color(),
-        AgentState::Failed => active_theme().destructive,
-    };
     let tint = if state == AgentState::Running {
         0.14
     } else {
         0.16
     };
-    let glyph: AnyElement = match state {
-        AgentState::Running => icon_svg("icons/loader-circle.svg", 12.0)
-            .app_class("animate-spin")
-            .text_color(color)
-            .into_element(),
-        AgentState::Waiting => view()
-            .w(px(7.0))
-            .h(px(7.0))
-            .rounded(px(3.5))
-            .bg(color)
-            .into_element(),
-        AgentState::Completed => icon_svg("icons/check.svg", 12.0)
-            .text_color(color)
-            .into_element(),
-        AgentState::Failed => icon_svg("icons/triangle-alert.svg", 12.0)
-            .text_color(color)
-            .into_element(),
-    };
-    let mut badge = view()
-        .flex_row()
-        .flex_shrink_0()
-        .h(px(20.0))
-        .gap_1()
-        .px_1p5()
-        .items_center()
-        .rounded(move || active_theme().radius)
-        .bg(move || color().opacity(tint))
-        .child(glyph)
-        .child(
-            text(state.label())
-                .text_size(text_xs_size)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color),
-        );
-    if unseen {
-        badge = badge.border_1().border_color(color);
-    }
-    badge.into_element()
+    agent_status_badge(state, 20.0, 12.0, tint, unseen)
 }
 
 pub(super) fn header_icon_button(

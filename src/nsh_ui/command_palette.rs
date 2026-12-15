@@ -4,13 +4,11 @@
 //! so closed palettes carry zero runtime cost and never interfere with live
 //! terminals.
 
-use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui::{AppContext, Context, Entity, Task, Window};
-use nsh_platform_gpui::{AppOptions, AppView, Root};
+use gpui::{Context, Window};
+use nsh_platform_gpui::Root;
 
-use super::mount::MountRegistry;
-use super::theme::{appearance, nsh_theme};
+use super::mount::{MountRegistry, NshOverlay};
 use crate::agent::AgentState;
 use crate::app::layout::PaneId;
 use crate::theme::KumuTheme;
@@ -183,7 +181,7 @@ fn subsequence_score(haystack: &str, needle: &str) -> Option<i32> {
     None
 }
 
-struct PaletteMount {
+pub(crate) struct PaletteMount {
     items: Vec<PaletteItem>,
     outcome_tx: UnboundedSender<PaletteOutcome>,
 }
@@ -202,8 +200,8 @@ mod view {
     use super::{MOUNTS, PaletteIcon, PaletteItem, PaletteOutcome, filter_items};
     use crate::agent::AgentState;
     use crate::nsh_ui::assets::{agent_logo, icon_svg};
-    use crate::nsh_ui::components::meta_text;
-    use crate::nsh_ui::theme::{link_color, success_color, text_xs_size, warning_color};
+    use crate::nsh_ui::components::{agent_status_badge, meta_text};
+    use crate::nsh_ui::theme::{sans_font, text_xs_size};
 
     #[derive(Clone, Debug, PartialEq, Props)]
     pub(super) struct PaletteRootProps {
@@ -211,47 +209,7 @@ mod view {
     }
 
     fn render_state_pill(state: AgentState) -> AnyElement {
-        let color = move || match state {
-            AgentState::Running => link_color(),
-            AgentState::Waiting => warning_color(),
-            AgentState::Completed => success_color(),
-            AgentState::Failed => active_theme().destructive,
-        };
-        let glyph: AnyElement = match state {
-            AgentState::Running => icon_svg("icons/loader-circle.svg", 11.0)
-                .app_class("animate-spin")
-                .text_color(color)
-                .into_element(),
-            AgentState::Waiting => view()
-                .w(px(6.0))
-                .h(px(6.0))
-                .rounded(px(3.0))
-                .bg(color)
-                .into_element(),
-            AgentState::Completed => icon_svg("icons/check.svg", 11.0)
-                .text_color(color)
-                .into_element(),
-            AgentState::Failed => icon_svg("icons/triangle-alert.svg", 11.0)
-                .text_color(color)
-                .into_element(),
-        };
-        view()
-            .flex_row()
-            .flex_shrink_0()
-            .h(px(18.0))
-            .gap_1()
-            .px_1p5()
-            .items_center()
-            .rounded(move || active_theme().radius)
-            .bg(move || color().opacity(0.14))
-            .child(glyph)
-            .child(
-                text(state.label())
-                    .text_size(text_xs_size)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color),
-            )
-            .into_element()
+        agent_status_badge(state, 18.0, 11.0, 0.14, false)
     }
 
     fn render_item_icon(icon: PaletteIcon) -> AnyElement {
@@ -520,12 +478,7 @@ mod view {
             .items_center()
             .justify_start()
             .on_key_down(on_root_key)
-            .font_family(move || {
-                active_theme()
-                    .font_sans
-                    .clone()
-                    .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-            })
+            .font_family(sans_font)
             .child(
                 view()
                     .absolute()
@@ -538,68 +491,32 @@ mod view {
 }
 
 /// Active `⌘K` command palette overlay owned by `KumuApp`.
-pub struct ActiveCommandPalette {
-    mount_id: u64,
-    pub app_view: Entity<AppView>,
-    _task: Task<()>,
-}
-
-impl Drop for ActiveCommandPalette {
-    fn drop(&mut self) {
-        let _ = MOUNTS.take(self.mount_id);
-    }
-}
+pub type ActiveCommandPalette = NshOverlay<PaletteMount>;
 
 impl ActiveCommandPalette {
-    pub fn open<V: 'static>(
+    pub fn open_palette<V: 'static>(
         items: Vec<PaletteItem>,
         theme: &KumuTheme,
         window: &mut Window,
         cx: &mut Context<V>,
         on_outcome: impl FnOnce(&mut V, PaletteOutcome, &mut Window, &mut Context<V>) + 'static,
     ) -> Self {
-        let (outcome_tx, mut outcome_rx) = unbounded::<PaletteOutcome>();
+        let (outcome_tx, outcome_rx) = unbounded::<PaletteOutcome>();
         let mount_id = MOUNTS.register(PaletteMount { items, outcome_tx });
-
-        let mapped = nsh_theme(theme);
-        let mode = appearance(theme.mode);
-        let app_view = cx.new(|cx| {
-            let options = AppOptions {
-                title: "Kumu Command Palette".to_owned(),
-                transparent: true,
-                ..Default::default()
-            };
-            let view = AppView::new(options, window, cx);
-            view.set_theme(Some(mapped), cx);
-            view.set_appearance(mode, cx);
-            view.load(nsh_platform_gpui::App::Rust(
-                Root::new::<view::PaletteRoot>(move || view::PaletteRootProps {
-                    mount_id: mount_id.into(),
-                }),
-            ));
-            view
-        });
-
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let outcome = outcome_rx.next().await.unwrap_or(PaletteOutcome::Dismissed);
-            let _ = this.update_in(cx, |host, window, cx| {
-                on_outcome(host, outcome, window, cx);
-            });
-        });
-
-        Self {
+        NshOverlay::open(
+            "Kumu Command Palette",
+            &MOUNTS,
             mount_id,
-            app_view,
-            _task: task,
-        }
-    }
-
-    pub fn sync_theme(&self, theme: &KumuTheme, cx: &mut gpui::App) {
-        let (mapped, mode) = (nsh_theme(theme), appearance(theme.mode));
-        self.app_view.update(cx, |view, cx| {
-            view.set_theme(Some(mapped), cx);
-            view.set_appearance(mode, cx);
-        });
+            Root::new::<view::PaletteRoot>(move || view::PaletteRootProps {
+                mount_id: mount_id.into(),
+            }),
+            outcome_rx,
+            PaletteOutcome::Dismissed,
+            theme,
+            window,
+            cx,
+            on_outcome,
+        )
     }
 }
 

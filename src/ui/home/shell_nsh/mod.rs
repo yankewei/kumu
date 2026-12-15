@@ -29,7 +29,7 @@ use super::tabs_nsh::{TabBarAction, TabBarSnapshot};
 use super::terminal::PaneChromeSnapshot;
 use super::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH};
 use crate::app::layout::{PaneId, SplitAxis};
-use crate::nsh_ui::mount::MountRegistry;
+use crate::nsh_ui::mount::{MountRegistry, sync_nsh_view_theme};
 use crate::nsh_ui::theme::{appearance, nsh_theme};
 use crate::theme::KumuTheme;
 
@@ -114,8 +114,6 @@ pub(super) struct PluginPanelSnapshot {
 pub(super) struct HomeShellSnapshot {
     pub(super) store_error: Option<String>,
     pub(super) sidebar_visible: bool,
-    pub(super) sidebar_width: f32,
-    pub(super) plugin_width: f32,
     pub(super) sidebar: SidebarSnapshot,
     pub(super) tab_bar: TabBarSnapshot,
     pub(super) center: CenterModeSnapshot,
@@ -128,8 +126,6 @@ impl Default for HomeShellSnapshot {
         Self {
             store_error: None,
             sidebar_visible: true,
-            sidebar_width: 0.0,
-            plugin_width: 0.0,
             sidebar: SidebarSnapshot::default(),
             tab_bar: TabBarSnapshot::default(),
             center: CenterModeSnapshot::default(),
@@ -198,6 +194,8 @@ pub(super) enum HomeShellAction {
 
 struct ShellMount {
     initial: HomeShellSnapshot,
+    sidebar_width: f32,
+    plugin_width: f32,
     events_rx: UnboundedReceiver<ShellHostEvent>,
     actions_tx: UnboundedSender<HomeShellAction>,
 }
@@ -301,23 +299,23 @@ mod view {
     #[component]
     pub(super) fn HomeShellRoot(props: HomeShellRootProps) -> impl IntoElement {
         let mount = MOUNTS.take(props.mount_id.get_untracked());
-        let (initial, events_rx, actions_tx) = match mount {
-            Some(m) => (m.initial, Some(m.events_rx), Some(m.actions_tx)),
-            None => (HomeShellSnapshot::default(), None, None),
-        };
+        let (initial, initial_sidebar_width, initial_plugin_width, events_rx, actions_tx) =
+            match mount {
+                Some(m) => (
+                    m.initial,
+                    m.sidebar_width,
+                    m.plugin_width,
+                    Some(m.events_rx),
+                    Some(m.actions_tx),
+                ),
+                None => (HomeShellSnapshot::default(), 0.0, 0.0, None, None),
+            };
 
         let store_error = signal(initial.store_error);
         let sidebar_visible = signal(initial.sidebar_visible);
-        let sidebar_width = signal(
-            initial
-                .sidebar_width
-                .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
-        );
-        let plugin_width = signal(
-            initial
-                .plugin_width
-                .clamp(PLUGIN_MIN_WIDTH, PLUGIN_MAX_WIDTH),
-        );
+        let sidebar_width =
+            signal(initial_sidebar_width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH));
+        let plugin_width = signal(initial_plugin_width.clamp(PLUGIN_MIN_WIDTH, PLUGIN_MAX_WIDTH));
         let sidebar_sig = signal(initial.sidebar);
         let tab_bar_sig = signal(initial.tab_bar);
         let center_sig = signal(initial.center);
@@ -361,30 +359,14 @@ mod view {
                         ShellHostEvent::StoreError(err) => store_error.set(err),
                         ShellHostEvent::SidebarVisible(visible) => {
                             if sidebar_visible.get_untracked() != visible {
-                                let generation = anim_gen.get().wrapping_add(1);
-                                anim_gen.replace(generation);
-                                if reduce_motion() {
-                                    sidebar_visible.set(visible);
-                                    send(&tx_ev, HomeShellAction::PanelAnimationSettled);
-                                } else {
-                                    let tr = panel_transition(visible);
-                                    left_ref.animate_layout(tr);
-                                    sidebar_visible.set(visible);
-                                    let tx_done = tx_ev.clone();
-                                    set_timeout(
-                                        Duration::from_millis(
-                                            tr.duration_ms as u64 + PANEL_SETTLE_PAD_MS,
-                                        ),
-                                        move || {
-                                            if anim_gen.get() == generation {
-                                                send(
-                                                    &tx_done,
-                                                    HomeShellAction::PanelAnimationSettled,
-                                                );
-                                            }
-                                        },
-                                    );
-                                }
+                                animate_panel_change(
+                                    &left_ref,
+                                    visible,
+                                    anim_gen,
+                                    &tx_ev,
+                                    move || sidebar_visible.set(visible),
+                                    || {},
+                                );
                             }
                         }
                         ShellHostEvent::Sidebar(s) => sidebar_sig.set(s),
@@ -415,36 +397,19 @@ mod view {
                                     (false, true) => {
                                         plugin_close_gen
                                             .replace(plugin_close_gen.get().wrapping_add(1));
-                                        let generation = anim_gen.get().wrapping_add(1);
-                                        anim_gen.replace(generation);
-                                        if reduce_motion() {
-                                            batch(move || {
-                                                rendered_plugin.set(next.clone());
-                                                open_plugin.set(next);
-                                            });
-                                            send(&tx_ev, HomeShellAction::PanelAnimationSettled);
-                                        } else {
-                                            let tr = panel_transition(true);
-                                            right_ref.animate_layout(tr);
-                                            batch(move || {
-                                                rendered_plugin.set(next.clone());
-                                                open_plugin.set(next);
-                                            });
-                                            let tx_done = tx_ev.clone();
-                                            set_timeout(
-                                                Duration::from_millis(
-                                                    tr.duration_ms as u64 + PANEL_SETTLE_PAD_MS,
-                                                ),
-                                                move || {
-                                                    if anim_gen.get() == generation {
-                                                        send(
-                                                            &tx_done,
-                                                            HomeShellAction::PanelAnimationSettled,
-                                                        );
-                                                    }
-                                                },
-                                            );
-                                        }
+                                        animate_panel_change(
+                                            &right_ref,
+                                            true,
+                                            anim_gen,
+                                            &tx_ev,
+                                            move || {
+                                                batch(move || {
+                                                    rendered_plugin.set(next.clone());
+                                                    open_plugin.set(next);
+                                                });
+                                            },
+                                            || {},
+                                        );
                                     }
                                     (true, true) => {
                                         plugin_close_gen
@@ -457,41 +422,23 @@ mod view {
                                     (true, false) => {
                                         let close_gen = plugin_close_gen.get().wrapping_add(1);
                                         plugin_close_gen.replace(close_gen);
-                                        let generation = anim_gen.get().wrapping_add(1);
-                                        anim_gen.replace(generation);
-                                        if reduce_motion() {
-                                            batch(move || {
-                                                open_plugin.set(None);
-                                                rendered_plugin.set(None);
-                                            });
-                                            send(&tx_ev, HomeShellAction::PluginCloseFinished);
-                                            send(&tx_ev, HomeShellAction::PanelAnimationSettled);
-                                        } else {
-                                            let tr = panel_transition(false);
-                                            right_ref.animate_layout(tr);
-                                            open_plugin.set(None);
-                                            let tx_done = tx_ev.clone();
-                                            set_timeout(
-                                                Duration::from_millis(
-                                                    tr.duration_ms as u64 + PANEL_SETTLE_PAD_MS,
-                                                ),
-                                                move || {
-                                                    if plugin_close_gen.get() == close_gen {
-                                                        rendered_plugin.set(None);
-                                                        send(
-                                                            &tx_done,
-                                                            HomeShellAction::PluginCloseFinished,
-                                                        );
-                                                    }
-                                                    if anim_gen.get() == generation {
-                                                        send(
-                                                            &tx_done,
-                                                            HomeShellAction::PanelAnimationSettled,
-                                                        );
-                                                    }
-                                                },
-                                            );
-                                        }
+                                        let tx_close = tx_ev.clone();
+                                        animate_panel_change(
+                                            &right_ref,
+                                            false,
+                                            anim_gen,
+                                            &tx_ev,
+                                            move || open_plugin.set(None),
+                                            move || {
+                                                if plugin_close_gen.get() == close_gen {
+                                                    rendered_plugin.set(None);
+                                                    send(
+                                                        &tx_close,
+                                                        HomeShellAction::PluginCloseFinished,
+                                                    );
+                                                }
+                                            },
+                                        );
                                     }
                                     (false, false) => {}
                                 }
@@ -784,14 +731,40 @@ mod view {
             .flex_col()
             .size_full()
             .bg(move || active_theme().background)
-            .font_family(move || {
-                active_theme()
-                    .font_sans
-                    .clone()
-                    .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-            })
+            .font_family(crate::nsh_ui::theme::sans_font)
             .child(error_banner)
             .child(view().flex_1().min_h_0().min_w_0().child(main_split))
+    }
+
+    fn animate_panel_change(
+        panel_ref: &ElementRef,
+        opening: bool,
+        anim_gen: Stored<u64>,
+        tx: &Option<UnboundedSender<HomeShellAction>>,
+        apply: impl FnOnce(),
+        on_finish: impl FnOnce() + 'static,
+    ) {
+        let generation = anim_gen.get().wrapping_add(1);
+        anim_gen.replace(generation);
+        if reduce_motion() {
+            apply();
+            on_finish();
+            send(tx, HomeShellAction::PanelAnimationSettled);
+        } else {
+            let tr = panel_transition(opening);
+            panel_ref.animate_layout(tr);
+            apply();
+            let tx_done = tx.clone();
+            set_timeout(
+                Duration::from_millis(tr.duration_ms as u64 + PANEL_SETTLE_PAD_MS),
+                move || {
+                    on_finish();
+                    if anim_gen.get() == generation {
+                        send(&tx_done, HomeShellAction::PanelAnimationSettled);
+                    }
+                },
+            );
+        }
     }
 }
 
@@ -817,8 +790,11 @@ impl Drop for NshHomeShell {
 }
 
 impl NshHomeShell {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new<V: 'static>(
         initial: HomeShellSnapshot,
+        sidebar_width: f32,
+        plugin_width: f32,
         registry: &NativeViewRegistry,
         theme: &KumuTheme,
         window: &mut Window,
@@ -837,6 +813,8 @@ impl NshHomeShell {
 
         let mount_id = MOUNTS.register(ShellMount {
             initial,
+            sidebar_width,
+            plugin_width,
             events_rx,
             actions_tx,
         });
@@ -939,11 +917,7 @@ impl NshHomeShell {
     }
 
     pub(super) fn sync_theme(&self, theme: &KumuTheme, cx: &mut App) {
-        let (mapped, mode) = (nsh_theme(theme), appearance(theme.mode));
-        self.app_view.update(cx, |view, cx| {
-            view.set_theme(Some(mapped), cx);
-            view.set_appearance(mode, cx);
-        });
+        sync_nsh_view_theme(&self.app_view, theme, cx);
     }
 }
 
@@ -961,7 +935,6 @@ mod tests {
         chrome.insert(
             PaneId(1),
             PaneChromeSnapshot {
-                id: PaneId(1),
                 name: "zsh".into(),
                 cwd: "~/kumu".into(),
                 note: None,
@@ -980,14 +953,14 @@ mod tests {
             },
         );
         let initial = HomeShellSnapshot {
-            sidebar_width: 256.0,
-            plugin_width: 300.0,
             center: CenterModeSnapshot::Panes(LayoutNodeSnapshot::Leaf(PaneId(1))),
             pane_chrome: chrome,
             ..Default::default()
         };
         let mount_id = MOUNTS.register(ShellMount {
             initial,
+            sidebar_width: 256.0,
+            plugin_width: 300.0,
             events_rx,
             actions_tx,
         });
@@ -1023,7 +996,6 @@ mod tests {
         updated_chrome.insert(
             PaneId(1),
             PaneChromeSnapshot {
-                id: PaneId(1),
                 name: "zsh".into(),
                 cwd: "~/kumu".into(),
                 note: None,
@@ -1106,13 +1078,13 @@ mod tests {
         let (actions_tx, mut actions_rx) = unbounded::<HomeShellAction>();
         let initial = HomeShellSnapshot {
             sidebar_visible: true,
-            sidebar_width: 256.0,
-            plugin_width: 300.0,
             center: CenterModeSnapshot::Panes(LayoutNodeSnapshot::Leaf(PaneId(1))),
             ..Default::default()
         };
         let mount_id = MOUNTS.register(ShellMount {
             initial,
+            sidebar_width: 256.0,
+            plugin_width: 300.0,
             events_rx,
             actions_tx,
         });

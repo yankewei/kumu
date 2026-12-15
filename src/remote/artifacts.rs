@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -150,19 +150,10 @@ pub(super) fn handle_list(
         .unwrap_or(DEFAULT_LIST_LIMIT);
 
     let project_path = resolve_project_path(commands, project_id)?;
-    let canonical_project = canonical_string(&project_path);
-
-    let all = artifacts::scan_all(store_root);
-    let mut matching_project = Vec::new();
-    for artifact in all {
-        let meta_path = &artifact.meta.project_path;
-        if meta_path == &canonical_project
-            || meta_path == project_path.to_string_lossy().as_ref()
-            || canonical_string(Path::new(meta_path)) == canonical_project
-        {
-            matching_project.push(artifact.meta);
-        }
-    }
+    let matching_project: Vec<_> = artifacts::scan(store_root, &project_path)
+        .into_iter()
+        .map(|artifact| artifact.meta)
+        .collect();
 
     let mut session_items = Vec::new();
     let mut session_ids = HashSet::new();
@@ -306,11 +297,4 @@ pub(super) fn handle_close(
         .map(|mut guard| guard.remove_for_owner(owner_id, handle_id))
         .unwrap_or(false);
     Ok(json!({ "closed": closed }))
-}
-
-fn canonical_string(path: &Path) -> String {
-    fs::canonicalize(path)
-        .unwrap_or_else(|_| PathBuf::from(path))
-        .to_string_lossy()
-        .into_owned()
 }

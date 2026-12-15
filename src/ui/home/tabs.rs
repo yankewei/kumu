@@ -321,8 +321,6 @@ impl KumuApp {
                 placeholder: "页签名称".into(),
                 initial_value: current,
                 ok_label: "保存".into(),
-                cancel_label: "取消".into(),
-                require_non_empty: true,
                 select_all: true,
             },
             window,
@@ -375,12 +373,7 @@ impl KumuApp {
             }
         }
         for pane in panes {
-            self.workspace
-                .update(cx, |workspace, _cx| workspace.drop_terminal(pane.0));
-            self.panes.remove(&pane);
-            self.native_registry.unregister_pane(pane.0);
-            self.launches.remove(&pane);
-            self.agent_status.remove(&pane);
+            self.teardown_pane(pane, cx);
         }
         if self.selected == Some(project) {
             if leaving_project {

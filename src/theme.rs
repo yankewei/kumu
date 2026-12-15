@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use gpui::{App, Global, Hsla, SharedString, hsla, rgba};
+use gpui::{App, Global, Hsla, SharedString, rgba};
 use serde::Deserialize;
 
 use crate::term::{Rgb, TermColors};
@@ -404,7 +404,6 @@ pub struct ThemeColors {
     pub blue_light: Hsla,
     pub magenta_light: Hsla,
     pub cyan_light: Hsla,
-    pub transparent: Hsla,
 }
 
 #[derive(Clone, Debug)]
@@ -438,7 +437,7 @@ impl KumuTheme {
         cx.global::<Self>()
     }
 
-    pub fn global_mut(cx: &mut App) -> &mut Self {
+    fn global_mut(cx: &mut App) -> &mut Self {
         cx.global_mut::<Self>()
     }
 
@@ -560,10 +559,7 @@ fn parse_theme_json(json: &str, name: &str, fallback_mode: ThemeMode) -> ThemePr
         &["accent.foreground"],
         if dark { 0xd7dadfff } else { 0x3f3e43ff },
     );
-    let link = pick(
-        &["link", "link.foreground"],
-        if dark { 0x62adefff } else { 0x5570e0ff },
-    );
+    let link = pick(&["link"], if dark { 0x62adefff } else { 0x5570e0ff });
     let ring = pick(&["ring"], if dark { 0x62adefff } else { 0x94a4f5ff });
     let selection = pick(
         &["selection.background"],
@@ -700,7 +696,6 @@ fn parse_theme_json(json: &str, name: &str, fallback_mode: ThemeMode) -> ThemePr
             blue_light,
             magenta_light,
             cyan_light,
-            transparent: hsla(0., 0., 0., 0.),
         },
         radius: entry.radius.unwrap_or(6.0),
         font_family: SharedString::from(
@@ -954,7 +949,7 @@ pub fn set_terminal_font_size(cx: &mut App, size: f32) {
 }
 
 /// Re-apply the persisted font choices on top of the current theme.
-pub fn apply_saved_font(cx: &mut App) {
+fn apply_saved_font(cx: &mut App) {
     let family = crate::db::get_setting(crate::db::SETTING_FONT);
     let size = crate::db::get_setting(crate::db::SETTING_FONT_SIZE)
         .and_then(|size| size.parse::<f32>().ok())

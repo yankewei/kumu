@@ -12,7 +12,7 @@ use gpui::{
     App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription,
     Task, Window, div,
 };
-use nsh_platform_gpui::{AppOptions, AppView, Root};
+use nsh_platform_gpui::{AppView, Root};
 
 use super::REFRESH_INTERVAL;
 use super::review::{
@@ -20,8 +20,7 @@ use super::review::{
     ReviewStore, SendNotice, SentReview, compose_comments, normalize_and_index_patch, patch_digest,
 };
 use crate::git::WorkingTreeDiffScope;
-use crate::nsh_ui::mount::MountRegistry;
-use crate::nsh_ui::theme::{appearance, nsh_theme};
+use crate::nsh_ui::mount::{MountRegistry, mount_nsh_view, sync_nsh_view_theme};
 use crate::plugins::{PaneTarget, PluginHost, SendOutcome};
 use crate::theme::KumuTheme;
 
@@ -99,12 +98,13 @@ mod nsh_view {
         ButtonVariant, kumu_button, kumu_tooltip, meta_text, section_title,
     };
     use crate::nsh_ui::theme::{
-        link_color, success_color, text_sm_size, text_xs_size, warning_color,
+        link_color, mono_font, sans_font, success_color, text_sm_size, text_xs_size, warning_color,
     };
     use crate::plugins::PaneTarget;
     use crate::plugins::git_log::review::{
         PatchFileSummary, PatchIndex, ReviewComment, SendNotice, SentReview, comment_location,
     };
+    use crate::plugins::git_log::view::status_color;
     use crate::plugins::git_log::{file_name, parent_dir};
 
     #[derive(Clone, Debug, PartialEq, Props)]
@@ -126,14 +126,136 @@ mod nsh_view {
         }
     }
 
-    fn status_badge_color(status: char) -> AdaptiveColor {
-        match status {
-            'M' | 'T' => warning_color(),
-            'A' | '?' => success_color(),
-            'D' | 'U' => active_theme().destructive,
-            'R' | 'C' => link_color(),
-            _ => active_theme().muted_foreground,
+    fn sync_signal<T: Clone + PartialEq + 'static>(sig: Signal<T>, next: &T) {
+        if sig.get_untracked() != *next {
+            sig.set(next.clone());
         }
+    }
+
+    fn segment_button(label: &'static str, active: bool, on_press: impl Fn() + 'static) -> View {
+        let mut btn = view()
+            .role(AccessibilityRole::Button)
+            .label(label)
+            .px_2()
+            .py_0p5()
+            .rounded(px(4.0))
+            .app_class("cursor-pointer")
+            .on_press(on_press);
+        if active {
+            btn = btn.bg(move || active_theme().background);
+        } else {
+            btn = btn.hover(|s| s.bg(move || active_theme().accent.opacity(0.45)));
+        }
+        btn.child(
+            text(label)
+                .text_size(text_xs_size)
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(move || {
+                    if active {
+                        active_theme().foreground
+                    } else {
+                        active_theme().muted_foreground
+                    }
+                }),
+        )
+    }
+
+    fn toggle_chip(
+        label: &'static str,
+        tooltip_label: &'static str,
+        active: bool,
+        on_press: impl Fn() + 'static,
+    ) -> View {
+        view()
+            .role(AccessibilityRole::Button)
+            .label(label)
+            .tooltip(kumu_tooltip(tooltip_label))
+            .px_2()
+            .py_1()
+            .rounded(move || active_theme().radius)
+            .border_1()
+            .border_color(move || {
+                if active {
+                    link_color().opacity(0.6)
+                } else {
+                    active_theme().border
+                }
+            })
+            .bg(move || {
+                if active {
+                    link_color().opacity(0.14)
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                }
+            })
+            .app_class("cursor-pointer")
+            .hover(|s| s.bg(move || active_theme().accent.opacity(0.5)))
+            .on_press(on_press)
+            .child(text(label).text_size(text_xs_size).text_color(move || {
+                if active {
+                    link_color()
+                } else {
+                    active_theme().muted_foreground
+                }
+            }))
+    }
+
+    fn icon_action_button(
+        label: &'static str,
+        tooltip_label: &'static str,
+        icon: &'static str,
+        size: f32,
+        on_press: impl Fn() + 'static,
+    ) -> View {
+        view()
+            .role(AccessibilityRole::Button)
+            .label(label)
+            .tooltip(kumu_tooltip(tooltip_label))
+            .p_1()
+            .rounded(move || active_theme().radius)
+            .app_class("cursor-pointer")
+            .hover(|s| s.bg(move || active_theme().accent.opacity(0.6)))
+            .on_press(on_press)
+            .child(icon_svg(icon, size).text_color(move || active_theme().muted_foreground))
+    }
+
+    fn file_status_badge(status: char) -> Text {
+        text(status.to_string())
+            .w(px(12.0))
+            .flex_shrink_0()
+            .font_family(mono_font)
+            .text_size(text_xs_size)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || status_color(status))
+    }
+
+    fn diff_counts(added: usize, deleted: usize, hide_zero: bool) -> View {
+        view()
+            .flex_row()
+            .flex_shrink_0()
+            .gap_1()
+            .when(!hide_zero || added > 0, |r| {
+                r.child(
+                    text(format!("+{added}"))
+                        .font_family(mono_font)
+                        .tabular_nums()
+                        .text_size(text_xs_size)
+                        .text_color(success_color),
+                )
+            })
+            .when(!hide_zero || deleted > 0, |r| {
+                r.child(
+                    text(format!("−{deleted}"))
+                        .font_family(mono_font)
+                        .tabular_nums()
+                        .text_size(text_xs_size)
+                        .text_color(move || active_theme().destructive),
+                )
+            })
     }
 
     fn diff_file_status_char(status: DiffFileStatus) -> char {
@@ -176,13 +298,6 @@ mod nsh_view {
                 .text_color(move || active_theme().muted_foreground)
                 .into_element()
         }
-    }
-
-    fn mono_font() -> SharedString {
-        active_theme()
-            .font_mono
-            .clone()
-            .unwrap_or_else(|| SharedString::from(crate::fonts::TERM_FONT))
     }
 
     #[component]
@@ -234,24 +349,12 @@ mod nsh_view {
                     match event {
                         PatchHostEvent::Snapshot(next) => {
                             let snap = *next;
-                            if title_sig.get_untracked() != snap.title {
-                                title_sig.set(snap.title);
-                            }
-                            if meta_sig.get_untracked() != snap.meta {
-                                meta_sig.set(snap.meta);
-                            }
-                            if message_sig.get_untracked() != snap.message {
-                                message_sig.set(snap.message);
-                            }
-                            if truncated_sig.get_untracked() != snap.truncated {
-                                truncated_sig.set(snap.truncated);
-                            }
-                            if stale_sig.get_untracked() != snap.stale {
-                                stale_sig.set(snap.stale);
-                            }
-                            if error_sig.get_untracked() != snap.error {
-                                error_sig.set(snap.error);
-                            }
+                            sync_signal(title_sig, &snap.title);
+                            sync_signal(meta_sig, &snap.meta);
+                            sync_signal(message_sig, &snap.message);
+                            sync_signal(truncated_sig, &snap.truncated);
+                            sync_signal(stale_sig, &snap.stale);
+                            sync_signal(error_sig, &snap.error);
                             if scope_sig.get_untracked() != snap.working_tree_scope {
                                 scope_sig.set(snap.working_tree_scope);
                                 // Clear per-file view state when switching scopes.
@@ -273,21 +376,11 @@ mod nsh_view {
                                 files_sig.set(snap.index.files.clone());
                                 index_sig.set(snap.index);
                             }
-                            if comments_sig.get_untracked() != snap.comments {
-                                comments_sig.set(snap.comments);
-                            }
-                            if targets_sig.get_untracked() != snap.targets {
-                                targets_sig.set(snap.targets);
-                            }
-                            if active_target_sig.get_untracked() != snap.active_target {
-                                active_target_sig.set(snap.active_target);
-                            }
-                            if sent_sig.get_untracked() != snap.sent {
-                                sent_sig.set(snap.sent);
-                            }
-                            if notice_sig.get_untracked() != snap.notice {
-                                notice_sig.set(snap.notice);
-                            }
+                            sync_signal(comments_sig, &snap.comments);
+                            sync_signal(targets_sig, &snap.targets);
+                            sync_signal(active_target_sig, &snap.active_target);
+                            sync_signal(sent_sig, &snap.sent);
+                            sync_signal(notice_sig, &snap.notice);
                         }
                         PatchHostEvent::Dismiss => open.set(false),
                     }
@@ -393,44 +486,14 @@ mod nsh_view {
                 );
 
             if let Some(active_scope) = scope {
-                let make_scope_btn = |label: &'static str, target: WorkingTreeDiffScope| {
-                    let active = active_scope == target;
-                    let tx = tx_scope.clone();
-                    let mut btn = view()
-                        .role(AccessibilityRole::Button)
-                        .label(label)
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(4.0))
-                        .app_class("cursor-pointer")
-                        .on_press(move || {
-                            if !active {
+                let scope_button =
+                    |label: &'static str, target: WorkingTreeDiffScope, tx: Option<_>| {
+                        segment_button(label, active_scope == target, move || {
+                            if active_scope != target {
                                 send(&tx, PatchAction::SetScope(target));
                             }
-                        });
-                    if active {
-                        btn = btn.bg(move || active_theme().background);
-                    } else {
-                        btn = btn.hover(|s| s.bg(move || active_theme().accent.opacity(0.45)));
-                    }
-                    btn.child(
-                        text(label)
-                            .text_size(text_xs_size)
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(move || {
-                                if active {
-                                    active_theme().foreground
-                                } else {
-                                    active_theme().muted_foreground
-                                }
-                            }),
-                    )
-                };
-
+                        })
+                    };
                 left = left.child(
                     view()
                         .flex_row()
@@ -439,9 +502,21 @@ mod nsh_view {
                         .gap_0p5()
                         .rounded(move || active_theme().radius)
                         .bg(move || active_theme().muted)
-                        .child(make_scope_btn("全部", WorkingTreeDiffScope::All))
-                        .child(make_scope_btn("已暂存", WorkingTreeDiffScope::Staged))
-                        .child(make_scope_btn("未暂存", WorkingTreeDiffScope::Unstaged)),
+                        .child(scope_button(
+                            "全部",
+                            WorkingTreeDiffScope::All,
+                            tx_scope.clone(),
+                        ))
+                        .child(scope_button(
+                            "已暂存",
+                            WorkingTreeDiffScope::Staged,
+                            tx_scope.clone(),
+                        ))
+                        .child(scope_button(
+                            "未暂存",
+                            WorkingTreeDiffScope::Unstaged,
+                            tx_scope.clone(),
+                        )),
                 );
             }
 
@@ -472,38 +547,6 @@ mod nsh_view {
             }
 
             // Unified / Split segmented switch
-            let make_layout_btn = |label: &'static str, target: DiffLayout| {
-                let active = cur_layout == target;
-                let mut btn = view()
-                    .role(AccessibilityRole::Button)
-                    .label(label)
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(4.0))
-                    .app_class("cursor-pointer")
-                    .on_press(move || layout.set(target));
-                if active {
-                    btn = btn.bg(move || active_theme().background);
-                } else {
-                    btn = btn.hover(|s| s.bg(move || active_theme().accent.opacity(0.45)));
-                }
-                btn.child(
-                    text(label)
-                        .text_size(text_xs_size)
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(move || {
-                            if active {
-                                active_theme().foreground
-                            } else {
-                                active_theme().muted_foreground
-                            }
-                        }),
-                )
-            };
             right = right.child(
                 view()
                     .flex_row()
@@ -512,96 +555,44 @@ mod nsh_view {
                     .gap_0p5()
                     .rounded(move || active_theme().radius)
                     .bg(move || active_theme().muted)
-                    .child(make_layout_btn("合并", DiffLayout::Unified))
-                    .child(make_layout_btn("分栏", DiffLayout::Split)),
+                    .child(segment_button(
+                        "合并",
+                        cur_layout == DiffLayout::Unified,
+                        move || layout.set(DiffLayout::Unified),
+                    ))
+                    .child(segment_button(
+                        "分栏",
+                        cur_layout == DiffLayout::Split,
+                        move || layout.set(DiffLayout::Split),
+                    )),
             );
 
             // Soft wrap toggle
-            right = right.child(
-                view()
-                    .role(AccessibilityRole::Button)
-                    .label("自动换行")
-                    .tooltip(kumu_tooltip(if cur_wrap {
-                        "关闭自动换行"
-                    } else {
-                        "开启自动换行"
-                    }))
-                    .px_2()
-                    .py_1()
-                    .rounded(move || active_theme().radius)
-                    .border_1()
-                    .border_color(move || {
-                        if cur_wrap {
-                            link_color().opacity(0.6)
-                        } else {
-                            active_theme().border
-                        }
-                    })
-                    .bg(move || {
-                        if cur_wrap {
-                            link_color().opacity(0.14)
-                        } else {
-                            AdaptiveColor::TRANSPARENT
-                        }
-                    })
-                    .app_class("cursor-pointer")
-                    .hover(|s| s.bg(move || active_theme().accent.opacity(0.5)))
-                    .on_press(move || soft_wrap.update(|w| *w = !*w))
-                    .child(text("换行").text_size(text_xs_size).text_color(move || {
-                        if cur_wrap {
-                            link_color()
-                        } else {
-                            active_theme().muted_foreground
-                        }
-                    })),
-            );
+            right = right.child(toggle_chip(
+                "换行",
+                if cur_wrap {
+                    "关闭自动换行"
+                } else {
+                    "开启自动换行"
+                },
+                cur_wrap,
+                move || soft_wrap.update(|w| *w = !*w),
+            ));
 
             // Ignore whitespace toggle
-            right = right.child(
-                view()
-                    .role(AccessibilityRole::Button)
-                    .label("忽略空白")
-                    .tooltip(kumu_tooltip(if cur_ignore_ws {
-                        "显示空白变更"
-                    } else {
-                        "忽略空白变更"
-                    }))
-                    .px_2()
-                    .py_1()
-                    .rounded(move || active_theme().radius)
-                    .border_1()
-                    .border_color(move || {
-                        if cur_ignore_ws {
-                            link_color().opacity(0.6)
-                        } else {
-                            active_theme().border
-                        }
-                    })
-                    .bg(move || {
-                        if cur_ignore_ws {
-                            link_color().opacity(0.14)
-                        } else {
-                            AdaptiveColor::TRANSPARENT
-                        }
-                    })
-                    .app_class("cursor-pointer")
-                    .hover(|s| s.bg(move || active_theme().accent.opacity(0.5)))
-                    .on_press(move || {
-                        ignore_whitespace.update(|w| *w = !*w);
-                        current_hunk.set(None);
-                    })
-                    .child(
-                        text("忽略空白")
-                            .text_size(text_xs_size)
-                            .text_color(move || {
-                                if cur_ignore_ws {
-                                    link_color()
-                                } else {
-                                    active_theme().muted_foreground
-                                }
-                            }),
-                    ),
-            );
+            right = right.child(toggle_chip(
+                "忽略空白",
+                if cur_ignore_ws {
+                    "显示空白变更"
+                } else {
+                    "忽略空白变更"
+                },
+                cur_ignore_ws,
+                move || {
+                    ignore_whitespace.update(|w| *w = !*w);
+                    current_hunk.set(None);
+                },
+            ));
 
             // Hunk navigation stepper
             if hunks_total > 0 {
@@ -618,24 +609,17 @@ mod nsh_view {
                         .rounded(move || active_theme().radius)
                         .border_1()
                         .border_color(move || active_theme().border)
-                        .child(
-                            view()
-                                .role(AccessibilityRole::Button)
-                                .label("上一处改动")
-                                .tooltip(kumu_tooltip("上一处改动"))
-                                .p_1()
-                                .app_class("cursor-pointer")
-                                .hover(|s| s.bg(move || active_theme().accent.opacity(0.5)))
-                                .on_press(move || {
-                                    if let Some(api) = dv_prev.api::<DiffViewApi>() {
-                                        current_hunk.set(api.previous_hunk());
-                                    }
-                                })
-                                .child(
-                                    icon_svg("icons/chevron-up.svg", 12.0)
-                                        .text_color(move || active_theme().muted_foreground),
-                                ),
-                        )
+                        .child(icon_action_button(
+                            "上一处改动",
+                            "上一处改动",
+                            "icons/chevron-up.svg",
+                            12.0,
+                            move || {
+                                if let Some(api) = dv_prev.api::<DiffViewApi>() {
+                                    current_hunk.set(api.previous_hunk());
+                                }
+                            },
+                        ))
                         .child(
                             text(counter)
                                 .px_1()
@@ -644,24 +628,17 @@ mod nsh_view {
                                 .text_size(text_xs_size)
                                 .text_color(move || active_theme().muted_foreground),
                         )
-                        .child(
-                            view()
-                                .role(AccessibilityRole::Button)
-                                .label("下一处改动")
-                                .tooltip(kumu_tooltip("下一处改动"))
-                                .p_1()
-                                .app_class("cursor-pointer")
-                                .hover(|s| s.bg(move || active_theme().accent.opacity(0.5)))
-                                .on_press(move || {
-                                    if let Some(api) = dv_next.api::<DiffViewApi>() {
-                                        current_hunk.set(api.next_hunk());
-                                    }
-                                })
-                                .child(
-                                    icon_svg("icons/chevron-down.svg", 12.0)
-                                        .text_color(move || active_theme().muted_foreground),
-                                ),
-                        ),
+                        .child(icon_action_button(
+                            "下一处改动",
+                            "下一处改动",
+                            "icons/chevron-down.svg",
+                            12.0,
+                            move || {
+                                if let Some(api) = dv_next.api::<DiffViewApi>() {
+                                    current_hunk.set(api.next_hunk());
+                                }
+                            },
+                        )),
                 );
             }
 
@@ -699,52 +676,32 @@ mod nsh_view {
             }
 
             // Wide mode toggle
-            right = right.child(
-                view()
-                    .role(AccessibilityRole::Button)
-                    .label("切换宽屏阅读")
-                    .tooltip(kumu_tooltip(if cur_wide {
-                        "恢复默认宽度"
-                    } else {
-                        "宽屏阅读"
-                    }))
-                    .p_1()
-                    .rounded(move || active_theme().radius)
-                    .app_class("cursor-pointer")
-                    .hover(|s| s.bg(move || active_theme().accent.opacity(0.6)))
-                    .on_press(move || wide_mode.update(|w| *w = !*w))
-                    .child(
-                        icon_svg(
-                            if cur_wide {
-                                "icons/minimize-2.svg"
-                            } else {
-                                "icons/maximize-2.svg"
-                            },
-                            13.0,
-                        )
-                        .text_color(move || active_theme().muted_foreground),
-                    ),
-            );
+            right = right.child(icon_action_button(
+                "切换宽屏阅读",
+                if cur_wide {
+                    "恢复默认宽度"
+                } else {
+                    "宽屏阅读"
+                },
+                if cur_wide {
+                    "icons/minimize-2.svg"
+                } else {
+                    "icons/maximize-2.svg"
+                },
+                13.0,
+                move || wide_mode.update(|w| *w = !*w),
+            ));
 
             // Close button
-            right = right.child(
-                view()
-                    .role(AccessibilityRole::Button)
-                    .label("关闭 Diff 面板")
-                    .tooltip(kumu_tooltip("关闭 (Esc)"))
-                    .flex_shrink_0()
-                    .p_1()
-                    .rounded(move || active_theme().radius)
-                    .app_class("cursor-pointer")
-                    .hover(|s| s.bg(move || active_theme().accent.opacity(0.6)))
-                    .on_press(move || {
-                        open.set(false);
-                    })
-                    .child(
-                        icon_svg("icons/x.svg", 14.0)
-                            .text_color(move || active_theme().muted_foreground),
-                    ),
-            );
+            right = right.child(icon_action_button(
+                "关闭 Diff 面板",
+                "关闭 (Esc)",
+                "icons/x.svg",
+                14.0,
+                move || {
+                    open.set(false);
+                },
+            ));
 
             view()
                 .app_class("@container/diff-hdr")
@@ -887,15 +844,7 @@ mod nsh_view {
                             .text_size(text_xs_size)
                             .text_color(move || active_theme().muted_foreground),
                     )
-                    .child(
-                        text(status.to_string())
-                            .w(px(12.0))
-                            .flex_shrink_0()
-                            .font_family(mono_font)
-                            .text_size(text_xs_size)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || status_badge_color(status)),
-                    )
+                    .child(file_status_badge(status))
                     .child(
                         view()
                             .flex_col()
@@ -924,30 +873,7 @@ mod nsh_view {
                     );
 
                 if added > 0 || deleted > 0 {
-                    row = row.child(
-                        view()
-                            .flex_row()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .when(added > 0, |r| {
-                                r.child(
-                                    text(format!("+{added}"))
-                                        .font_family(mono_font)
-                                        .tabular_nums()
-                                        .text_size(text_xs_size)
-                                        .text_color(success_color),
-                                )
-                            })
-                            .when(deleted > 0, |r| {
-                                r.child(
-                                    text(format!("−{deleted}"))
-                                        .font_family(mono_font)
-                                        .tabular_nums()
-                                        .text_size(text_xs_size)
-                                        .text_color(move || active_theme().destructive),
-                                )
-                            }),
-                    );
+                    row = row.child(diff_counts(added, deleted, true));
                 }
 
                 if is_viewed {
@@ -1142,15 +1068,7 @@ mod nsh_view {
                                             .text_size(text_xs_size)
                                             .text_color(move || active_theme().muted_foreground),
                                     )
-                                    .child(
-                                        text(status.to_string())
-                                            .w(px(12.0))
-                                            .flex_shrink_0()
-                                            .font_family(mono_font)
-                                            .text_size(text_xs_size)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || status_badge_color(status)),
-                                    )
+                                    .child(file_status_badge(status))
                                     .child(
                                         text(display_name)
                                             .flex_1()
@@ -1164,26 +1082,7 @@ mod nsh_view {
                             )
                             .when(binary, |r| r.child(meta_text("二进制文件")))
                             .when(!binary && (added > 0 || deleted > 0), |r| {
-                                r.child(
-                                    view()
-                                        .flex_row()
-                                        .flex_shrink_0()
-                                        .gap_1()
-                                        .child(
-                                            text(format!("+{added}"))
-                                                .font_family(mono_font)
-                                                .tabular_nums()
-                                                .text_size(text_xs_size)
-                                                .text_color(success_color),
-                                        )
-                                        .child(
-                                            text(format!("−{deleted}"))
-                                                .font_family(mono_font)
-                                                .tabular_nums()
-                                                .text_size(text_xs_size)
-                                                .text_color(move || active_theme().destructive),
-                                        ),
-                                )
+                                r.child(diff_counts(added as usize, deleted as usize, false))
                             })
                             .child(
                                 view()
@@ -1589,11 +1488,7 @@ mod nsh_view {
                         .border_color(move || active_theme().border)
                         .bg(move || active_theme().popover)
                         .shadow_lg()
-                        .font_family(move || {
-                            active_theme().font_sans.clone().unwrap_or_else(|| {
-                                SharedString::from(crate::theme::SYSTEM_FONT_FAMILY)
-                            })
-                        })
+                        .font_family(sans_font)
                         .child(
                             scroll()
                                 .smooth_wheel(true)
@@ -1658,12 +1553,7 @@ mod nsh_view {
             .bg(move || active_theme().background)
             .border_l_1()
             .border_l_color(move || active_theme().border)
-            .font_family(move || {
-                active_theme()
-                    .font_sans
-                    .clone()
-                    .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-            })
+            .font_family(sans_font)
             .child(header)
             .child(banners)
             .child(main_body)
@@ -1856,38 +1746,23 @@ impl PatchView {
         if self.app_view.is_some() {
             return;
         }
-        let kumu_theme = KumuTheme::global(cx);
-        let initial_theme = nsh_theme(kumu_theme);
-        let initial_appearance = appearance(kumu_theme.mode);
         let mount_id = self.mount_id;
 
-        let app_view = cx.new(|cx| {
-            let options = AppOptions {
-                title: "Kumu Diff Review".to_owned(),
-                // Keep the overlay surface transparent so the underlying Kumu
-                // workspace shows through the sheet's dimmed backdrop.
-                transparent: true,
-                ..Default::default()
-            };
-            let view = AppView::new(options, window, cx);
-            view.set_theme(Some(initial_theme), cx);
-            view.set_appearance(initial_appearance, cx);
-            view.load(nsh_platform_gpui::App::Rust(
-                Root::new::<nsh_view::PatchRoot>(move || nsh_view::PatchRootProps {
-                    mount_id: mount_id.into(),
-                }),
-            ));
-            view
-        });
+        let theme = KumuTheme::global(cx).clone();
+        let app_view = mount_nsh_view(
+            "Kumu Diff Review",
+            true,
+            Root::new::<nsh_view::PatchRoot>(move || nsh_view::PatchRootProps {
+                mount_id: mount_id.into(),
+            }),
+            &theme,
+            window,
+            cx,
+        );
 
         self._theme_sub = Some(cx.observe_global::<KumuTheme>(|this: &mut Self, cx| {
-            let kumu_theme = KumuTheme::global(cx);
-            let (mapped, mode) = (nsh_theme(kumu_theme), appearance(kumu_theme.mode));
             if let Some(app_view) = &this.app_view {
-                app_view.update(cx, |view, cx| {
-                    view.set_theme(Some(mapped), cx);
-                    view.set_appearance(mode, cx);
-                });
+                sync_nsh_view_theme(app_view, &KumuTheme::global(cx).clone(), cx);
             }
         }));
 

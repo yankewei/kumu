@@ -577,9 +577,6 @@ final class TerminalController {
         return TerminalKeyboardState.keyboardFrameAffectsLayout(localEndFrame, in: window.bounds)
     }
 
-    var isTerminalFirstResponder: Bool {
-        view?.isFirstResponder ?? false
-    }
 }
 
 /// `TerminalView` subclass that suppresses automatic VT query and host-state

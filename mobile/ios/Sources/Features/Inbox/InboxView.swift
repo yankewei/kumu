@@ -1,6 +1,6 @@
 import SwiftUI
 
-private enum InboxFilter: String, CaseIterable, Identifiable {
+private enum InboxFilter: String {
     case all
     case attention
     case running
@@ -392,41 +392,13 @@ struct InboxView: View {
 
     private func errorSection(_ error: String) -> some View {
         Section {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(KumuTheme.statusPermission)
-                    .padding(.top, 1)
-
-                Text(error)
-                    .font(.footnote)
-                    .foregroundStyle(KumuTheme.statusPermission)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                Button {
-                    Haptics.lightTap()
-                    appState.lastError = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(KumuTheme.statusPermission.opacity(0.75))
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭错误提示")
+            KumuErrorBanner(
+                message: error,
+                tint: KumuTheme.statusPermission
+            ) {
+                Haptics.lightTap()
+                appState.lastError = nil
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .background(
-                KumuTheme.statusPermission.opacity(0.1),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(KumuTheme.statusPermission.opacity(0.24), lineWidth: 1)
-            )
             .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 2, trailing: 16))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)

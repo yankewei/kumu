@@ -79,32 +79,26 @@ struct SettingsSheet: View {
             }
 
             if let lan = appState.lanEndpoint {
-                channelRow(icon: "wifi", title: "局域网", address: lan.displayAddress)
+                KumuChannelRow(icon: "wifi", title: "局域网", address: lan.displayAddress)
             }
 
             if let remote = appState.remoteEndpoint {
-                channelRow(icon: "icloud", title: "外网中继", address: remote.displayAddress)
+                KumuChannelRow(icon: "icloud", title: "外网中继", address: remote.displayAddress)
             }
 
             if !appState.isConnected {
-                Button {
-                    Haptics.lightTap()
+                KumuPrimaryButton(
+                    title: "立即重连",
+                    systemImage: "arrow.clockwise",
+                    isLoading: appState.isReconnecting,
+                    loadingTitle: "正在重连…",
+                    minHeight: 46,
+                    showsOverlay: false,
+                    shadowRadius: 12,
+                    shadowY: 6
+                ) {
                     Task { await appState.reconnectNow() }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.subheadline.weight(.semibold))
-                        Text(appState.isReconnecting ? "正在重连…" : "立即重连")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .foregroundStyle(KumuTheme.ctaForeground(for: colorScheme))
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: 46)
-                    .background(Capsule().fill(KumuTheme.ctaGradient))
-                    .shadow(color: KumuTheme.accent.opacity(0.22), radius: 12, y: 6)
                 }
-                .buttonStyle(PressableButtonStyle())
-                .disabled(appState.isReconnecting)
             }
         }
         .padding(18)
@@ -239,29 +233,6 @@ struct SettingsSheet: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
         }
-    }
-
-    private func channelRow(icon: String, title: String, address: String) -> some View {
-        HStack(spacing: 12) {
-            KumuIconBadge(systemName: icon, tint: .secondary, size: 34)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.primary)
-                Text(address)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            KumuTheme.secondarySurface.opacity(0.65),
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-        )
     }
 
     private var statusText: String {

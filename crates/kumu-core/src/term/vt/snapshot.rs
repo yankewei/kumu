@@ -352,83 +352,20 @@ impl Vt {
         let bottom = total.saturating_sub(view);
         let start_row = bottom.saturating_sub(want_history);
         let end_row = total - 1;
-        unsafe {
-            let mut start_ref = GhosttyGridRef::default();
-            let mut start_pt = GhosttyPoint {
-                tag: GHOSTTY_POINT_TAG_SCREEN,
-                ..Default::default()
-            };
-            start_pt.value.coordinate = GhosttyPointCoordinate {
-                x: 0,
-                y: start_row.min(u32::MAX as usize) as u32,
-            };
-            let mut end_ref = GhosttyGridRef::default();
-            let mut end_pt = GhosttyPoint {
-                tag: GHOSTTY_POINT_TAG_SCREEN,
-                ..Default::default()
-            };
-            end_pt.value.coordinate = GhosttyPointCoordinate {
-                x: self.cols.saturating_sub(1),
-                y: end_row.min(u32::MAX as usize) as u32,
-            };
-            if ghostty_terminal_grid_ref(self.term, start_pt, &mut start_ref) != GHOSTTY_SUCCESS
-                || ghostty_terminal_grid_ref(self.term, end_pt, &mut end_ref) != GHOSTTY_SUCCESS
-            {
-                return String::new();
-            }
-            let mut formatter = std::ptr::null_mut();
-            if ghostty_formatter_terminal_new(std::ptr::null(), &mut formatter, self.term)
-                != GHOSTTY_SUCCESS
-            {
-                return String::new();
-            }
-            let emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
-            let unwrap = false;
-            let trim = true;
-            let selection = GhosttySelection {
-                start: start_ref,
-                end: end_ref,
-                rectangle: false,
-            };
-            ghostty_formatter_set(
-                formatter,
-                GHOSTTY_FORMATTER_OPT_EMIT,
-                &emit as *const _ as *const c_void,
-            );
-            ghostty_formatter_set(
-                formatter,
-                GHOSTTY_FORMATTER_OPT_UNWRAP,
-                &unwrap as *const _ as *const c_void,
-            );
-            ghostty_formatter_set(
-                formatter,
-                GHOSTTY_FORMATTER_OPT_TRIM,
-                &trim as *const _ as *const c_void,
-            );
-            ghostty_formatter_set(
-                formatter,
-                GHOSTTY_FORMATTER_OPT_SELECTION,
-                &selection as *const _ as *const c_void,
-            );
-            let mut ptr: *mut u8 = std::ptr::null_mut();
-            let mut len = 0usize;
-            let status =
-                ghostty_formatter_format_alloc(formatter, std::ptr::null(), &mut ptr, &mut len);
-            let text = if status == GHOSTTY_SUCCESS && !ptr.is_null() && len > 0 {
-                let text =
-                    String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned();
-                ghostty_free(std::ptr::null(), ptr, len);
-                text
-            } else {
-                String::new()
-            };
-            ghostty_formatter_free(formatter);
-            let mut lines: Vec<&str> = text.lines().collect();
-            while lines.last().is_some_and(|l| l.is_empty()) {
-                lines.pop();
-            }
-            lines.join("\n")
+        let Some(selection) = self.screen_row_selection(start_row, end_row) else {
+            return String::new();
+        };
+        let Some(bytes) =
+            self.format_selection(selection, GHOSTTY_FORMATTER_FORMAT_PLAIN, false, true, None)
+        else {
+            return String::new();
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<&str> = text.lines().collect();
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
         }
+        lines.join("\n")
     }
 
     /// Encode the active primary screen preceded by up to `max_history_rows`
@@ -526,6 +463,21 @@ impl Vt {
     }
 
     fn format_vt_rows(&mut self, start_row: usize, end_row: usize) -> Option<Vec<u8>> {
+        let selection = self.screen_row_selection(start_row, end_row)?;
+        self.format_selection(
+            selection,
+            GHOSTTY_FORMATTER_FORMAT_VT,
+            false,
+            false,
+            Some(GHOSTTY_FORMATTER_EXTRAS_NONE),
+        )
+    }
+
+    pub(super) fn screen_row_selection(
+        &self,
+        start_row: usize,
+        end_row: usize,
+    ) -> Option<GhosttySelection> {
         unsafe {
             let mut start_ref = GhosttyGridRef::default();
             let mut start_pt = GhosttyPoint {
@@ -550,21 +502,29 @@ impl Vt {
             {
                 return None;
             }
+            Some(GhosttySelection {
+                start: start_ref,
+                end: end_ref,
+                rectangle: false,
+            })
+        }
+    }
+
+    pub(super) fn format_selection(
+        &self,
+        selection: GhosttySelection,
+        emit: GhosttyFormatterFormat,
+        unwrap: bool,
+        trim: bool,
+        extras: Option<GhosttyFormatterExtras>,
+    ) -> Option<Vec<u8>> {
+        unsafe {
             let mut formatter = std::ptr::null_mut();
             if ghostty_formatter_terminal_new(std::ptr::null(), &mut formatter, self.term)
                 != GHOSTTY_SUCCESS
             {
                 return None;
             }
-            let emit = GHOSTTY_FORMATTER_FORMAT_VT;
-            let unwrap = false;
-            let trim = false;
-            let extras: GhosttyFormatterExtras = GHOSTTY_FORMATTER_EXTRAS_NONE;
-            let selection = GhosttySelection {
-                start: start_ref,
-                end: end_ref,
-                rectangle: false,
-            };
             ghostty_formatter_set(
                 formatter,
                 GHOSTTY_FORMATTER_OPT_EMIT,
@@ -580,11 +540,13 @@ impl Vt {
                 GHOSTTY_FORMATTER_OPT_TRIM,
                 &trim as *const _ as *const c_void,
             );
-            ghostty_formatter_set(
-                formatter,
-                GHOSTTY_FORMATTER_OPT_EXTRAS,
-                &extras as *const _ as *const c_void,
-            );
+            if let Some(extras) = extras {
+                ghostty_formatter_set(
+                    formatter,
+                    GHOSTTY_FORMATTER_OPT_EXTRAS,
+                    &extras as *const _ as *const c_void,
+                );
+            }
             ghostty_formatter_set(
                 formatter,
                 GHOSTTY_FORMATTER_OPT_SELECTION,

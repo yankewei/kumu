@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use futures::channel::mpsc::UnboundedSender;
-use nsh_base::{SelectEntry, SelectItem, SelectValue, input, select, theme as active_theme};
+use nsh_base::{
+    SelectElement, SelectEntry, SelectItem, SelectValue, select, theme as active_theme,
+};
 use nsh_core::prelude::*;
 
 use super::{AgentStatusRow, SettingsAction, TerminalThemeSwatch, UpdateSnapshot};
@@ -10,10 +12,10 @@ use crate::agent::{AGENTS, integration};
 use crate::control::cli_install::CliInstallStatus;
 use crate::nsh_ui::assets::{agent_logo, icon_svg};
 use crate::nsh_ui::components::{
-    ButtonVariant, PillTone, kumu_button, kumu_switch_bare, meta_text, pill, row_title,
+    ButtonVariant, PillTone, kumu_button, kumu_input, kumu_switch_bare, meta_text, pill, row_title,
     section_card, section_title,
 };
-use crate::nsh_ui::theme::{TOKEN_ICON_TILE, kumu_color, text_xs_size};
+use crate::nsh_ui::theme::{icon_tile_color, text_xs_size};
 use crate::theme::TerminalTheme;
 
 pub(super) fn send_action(tx: &Option<UnboundedSender<SettingsAction>>, action: SettingsAction) {
@@ -151,7 +153,7 @@ fn render_agent_row(
         .h(px(30.0))
         .flex_shrink_0()
         .rounded(move || active_theme().radius)
-        .bg(move || kumu_color(TOKEN_ICON_TILE, |t| t.muted))
+        .bg(icon_tile_color)
         .items_center()
         .justify_center()
         .child(logo_wrap);
@@ -230,19 +232,11 @@ fn render_agent_row(
                 .pl(px(42.0))
                 .child(meta_text("启动参数").flex_shrink_0())
                 .child(
-                    input()
+                    kumu_input("可选，如 --model ...（新建窗格生效）")
                         .flex_1()
                         .min_w_0()
                         .px_2()
                         .py_1()
-                        .rounded(move || active_theme().radius)
-                        .border_1()
-                        .border_color(move || active_theme().input)
-                        .bg(move || active_theme().background)
-                        .text_size(text_xs_size)
-                        .text_color(move || active_theme().foreground)
-                        .placeholder("可选，如 --model ...（新建窗格生效）")
-                        .placeholder_color(crate::nsh_ui::theme::placeholder_color)
                         .value(move || arg_sig.get())
                         .on_change(move |val: &str| {
                             arg_sig.set(val.to_owned());
@@ -331,6 +325,44 @@ fn terminal_swatch_badge(
         )
 }
 
+fn settings_select_trigger(content: impl IntoElement) -> View {
+    view()
+        .w(px(192.0))
+        .h(px(28.0))
+        .px_2p5()
+        .rounded(move || active_theme().radius)
+        .border_1()
+        .border_color(move || active_theme().input)
+        .bg(move || active_theme().background)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(content)
+        .child(
+            icon_svg("icons/chevron-down.svg", 13.0)
+                .text_color(move || active_theme().muted_foreground),
+        )
+}
+
+fn settings_select_base(
+    items: Vec<SelectItem>,
+    placeholder: &'static str,
+    accessibility_label: &'static str,
+) -> SelectElement {
+    select()
+        .items(items)
+        .placeholder(placeholder)
+        .accessibility_label(accessibility_label)
+        .cover(false)
+        .offset(px(4.0))
+        .popup_class("bg-popover border border-border rounded-lg shadow-md overflow-hidden p-1")
+        .list_class("max-h-60")
+        .item_class(
+            "px-2.5 py-1.5 rounded text-xs text-popover-foreground focus:bg-accent selected:font-medium",
+        )
+}
+
 fn render_terminal_theme_picker(
     terminal_theme: Signal<TerminalTheme>,
     swatches: Rc<HashMap<TerminalTheme, TerminalThemeSwatch>>,
@@ -343,56 +375,30 @@ fn render_terminal_theme_picker(
 
     let trigger_swatches_bg = Rc::clone(&swatches);
     let trigger_swatches_fg = Rc::clone(&swatches);
-    let trigger = view()
-        .w(px(192.0))
-        .h(px(28.0))
-        .px_2p5()
-        .rounded(move || active_theme().radius)
-        .border_1()
-        .border_color(move || active_theme().input)
-        .bg(move || active_theme().background)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            view()
-                .flex_row()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .child(terminal_swatch_badge(
-                    move || terminal_swatch_colors(&trigger_swatches_bg, terminal_theme.get()).0,
-                    move || terminal_swatch_colors(&trigger_swatches_fg, terminal_theme.get()).1,
-                ))
-                .child(
-                    text(move || terminal_theme.get().label())
-                        .flex_1()
-                        .min_w_0()
-                        .app_class("truncate")
-                        .text_size(text_xs_size)
-                        .text_color(move || active_theme().foreground),
-                ),
-        )
-        .child(
-            icon_svg("icons/chevron-down.svg", 13.0)
-                .text_color(move || active_theme().muted_foreground),
-        );
+    let trigger = settings_select_trigger(
+        view()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .child(terminal_swatch_badge(
+                move || terminal_swatch_colors(&trigger_swatches_bg, terminal_theme.get()).0,
+                move || terminal_swatch_colors(&trigger_swatches_fg, terminal_theme.get()).1,
+            ))
+            .child(
+                text(move || terminal_theme.get().label())
+                    .flex_1()
+                    .min_w_0()
+                    .app_class("truncate")
+                    .text_size(text_xs_size)
+                    .text_color(move || active_theme().foreground),
+            ),
+    );
 
     let item_swatches = Rc::clone(&swatches);
-    select()
-        .items(items)
+    settings_select_base(items, "选择终端外观", "终端外观")
         .value(move || SelectValue::from(terminal_theme.get().id()))
-        .placeholder("选择终端外观")
-        .accessibility_label("终端外观")
-        .cover(false)
-        .offset(px(4.0))
-        .popup_class("bg-popover border border-border rounded-lg shadow-md overflow-hidden p-1")
-        .list_class("max-h-60")
-        .item_class(
-            "px-2.5 py-1.5 rounded text-xs text-popover-foreground focus:bg-accent selected:font-medium",
-        )
         .render_item(move |entry: &SelectEntry| {
             let preset = TerminalTheme::from_id(entry.value.as_ref()).unwrap_or_default();
             let (bg, fg) = terminal_swatch_colors(&item_swatches, preset);
@@ -427,50 +433,24 @@ fn render_font_picker(
     tx_font: Option<UnboundedSender<SettingsAction>>,
     build_action: fn(String) -> SettingsAction,
 ) -> AnyElement {
-    let trigger = view()
-        .w(px(192.0))
-        .h(px(28.0))
-        .px_2p5()
-        .rounded(move || active_theme().radius)
-        .border_1()
-        .border_color(move || active_theme().input)
-        .bg(move || active_theme().background)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            text(move || {
-                let fam = font_family.get();
-                labels.get(&fam).cloned().unwrap_or(fam)
-            })
-            .flex_1()
-            .min_w_0()
-            .app_class("truncate")
-            .text_size(text_xs_size)
-            .text_color(move || active_theme().foreground),
-        )
-        .child(
-            icon_svg("icons/chevron-down.svg", 13.0)
-                .text_color(move || active_theme().muted_foreground),
-        );
+    let trigger = settings_select_trigger(
+        text(move || {
+            let fam = font_family.get();
+            labels.get(&fam).cloned().unwrap_or(fam)
+        })
+        .flex_1()
+        .min_w_0()
+        .app_class("truncate")
+        .text_size(text_xs_size)
+        .text_color(move || active_theme().foreground),
+    );
 
-    select()
-        .items(font_items)
+    settings_select_base(font_items, "选择字体", accessibility_label)
         .value(move || SelectValue::from(font_family.get()))
         .searchable(true)
         .search_placeholder("搜索字体…")
-        .placeholder("选择字体")
-        .accessibility_label(accessibility_label)
-        .cover(false)
-        .offset(px(4.0))
-        .popup_class("bg-popover border border-border rounded-lg shadow-md overflow-hidden p-1")
         .search_class(
             "w-full px-2 py-1 mb-1 text-xs text-foreground bg-background border border-input rounded",
-        )
-        .list_class("max-h-60")
-        .item_class(
-            "px-2.5 py-1.5 rounded text-xs text-popover-foreground focus:bg-accent selected:font-medium",
         )
         .render_item(|entry: &SelectEntry| {
             text(entry.title.clone())
@@ -496,41 +476,15 @@ fn render_font_size_picker(
     tx_size: Option<UnboundedSender<SettingsAction>>,
     build_action: fn(u32) -> SettingsAction,
 ) -> AnyElement {
-    let trigger = view()
-        .w(px(192.0))
-        .h(px(28.0))
-        .px_2p5()
-        .rounded(move || active_theme().radius)
-        .border_1()
-        .border_color(move || active_theme().input)
-        .bg(move || active_theme().background)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            text(move || font_size.get().to_string())
-                .flex_1()
-                .text_size(text_xs_size)
-                .text_color(move || active_theme().foreground),
-        )
-        .child(
-            icon_svg("icons/chevron-down.svg", 13.0)
-                .text_color(move || active_theme().muted_foreground),
-        );
+    let trigger = settings_select_trigger(
+        text(move || font_size.get().to_string())
+            .flex_1()
+            .text_size(text_xs_size)
+            .text_color(move || active_theme().foreground),
+    );
 
-    select()
-        .items(font_size_items)
+    settings_select_base(font_size_items, "选择字号", accessibility_label)
         .value(move || SelectValue::from(font_size.get().to_string()))
-        .placeholder("选择字号")
-        .accessibility_label(accessibility_label)
-        .cover(false)
-        .offset(px(4.0))
-        .popup_class("bg-popover border border-border rounded-lg shadow-md overflow-hidden p-1")
-        .list_class("max-h-60")
-        .item_class(
-            "px-2.5 py-1.5 rounded text-xs text-popover-foreground focus:bg-accent selected:font-medium",
-        )
         .trigger(trigger)
         .on_change(move |chosen: &Option<SharedString>| {
             if let Some(raw) = chosen

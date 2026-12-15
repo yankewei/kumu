@@ -16,15 +16,6 @@ use crate::term::SESSION_TOKEN_ENV;
 
 const MAX_HOOK_PAYLOAD_BYTES: u64 = 1024 * 1024;
 
-#[cfg(target_os = "macos")]
-const O_NOCTTY: i32 = 0x20000;
-#[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 0x0004;
-#[cfg(target_os = "linux")]
-const O_NOCTTY: i32 = 0x0100;
-#[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0x0800;
-
 /// Called by persistent hooks; the CLI returns before GPUI is initialized.
 pub fn run_cli() -> Option<i32> {
     let mut args = std::env::args().skip(1);
@@ -139,7 +130,7 @@ pub(super) fn notification_status(
         "idle" => Some(StatusSignal::Idle),
         "exited" => Some(StatusSignal::Exited),
         "permission" => Some(StatusSignal::Waiting(AttentionKind::Permission)),
-        "input" | "ask" => Some(StatusSignal::Waiting(AttentionKind::Input)),
+        "input" => Some(StatusSignal::Waiting(AttentionKind::Input)),
         "complete" if agent == "agy" => match agy_termination(payload) {
             Some("USER_CANCELED") => Some(StatusSignal::Idle),
             Some("ERROR") => Some(StatusSignal::Active(AgentState::Failed)),
@@ -205,16 +196,15 @@ fn hook_payload() -> Option<Value> {
 /// travels the channel every hook already writes to.
 pub(super) fn session_sequence(agent: &str, session: &str, token: Option<&str>) -> Option<String> {
     let session = clean_session(session)?;
-    let body = match token.filter(|t| {
+    let token = token.filter(|t| {
         !t.is_empty()
             && t.len() <= 128
             && t.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    }) {
-        Some(token) => format!("{SESSION_PREFIX}{token}:{session}"),
-        None => format!("{SESSION_PREFIX}{session}"),
-    };
-    Some(format!("\x1b]777;notify;{agent};{body}\x07"))
+    })?;
+    Some(format!(
+        "\x1b]777;notify;{agent};{SESSION_PREFIX}{token}:{session}\x07"
+    ))
 }
 
 /// The conversation id in a hook payload. Every shape Kumu registers uses
@@ -243,7 +233,7 @@ fn open_notification_tty() -> Option<std::fs::File> {
     }
     let file = std::fs::OpenOptions::new()
         .write(true)
-        .custom_flags(O_NOCTTY | O_NONBLOCK)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
         .open(&path)
         .ok()?;
     file.is_terminal().then_some(file)

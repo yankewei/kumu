@@ -2,7 +2,6 @@
 //! [`Snapshot`], rendered by the unified Pure Rust NSH home shell (`shell_nsh/`).
 
 use crate::agent::AgentState;
-use crate::app::layout::PaneId;
 use crate::term::Snapshot;
 
 /// Immutable state of a pane's floating `⌘F` find bar.
@@ -18,7 +17,6 @@ pub(crate) struct FindBarSnapshot {
 /// Immutable state of one terminal pane's header + optional find bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PaneChromeSnapshot {
-    pub(crate) id: PaneId,
     pub(crate) name: String,
     pub(crate) cwd: String,
     pub(crate) note: Option<String>,

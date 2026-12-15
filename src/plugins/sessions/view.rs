@@ -20,11 +20,12 @@ use super::{
 use crate::agent::AgentState;
 use crate::nsh_ui::assets::icon_svg;
 use crate::nsh_ui::components::{
-    ButtonVariant, ControlTone, kumu_agent_logo, kumu_button, kumu_icon_button, kumu_input,
-    kumu_segmented_tab, kumu_segmented_tabs, meta_text,
+    ButtonVariant, ControlTone, kumu_agent_logo, kumu_button, kumu_icon_action, kumu_icon_button,
+    kumu_input, kumu_search_box, kumu_segmented_tab, kumu_segmented_tabs, meta_text,
 };
 use crate::nsh_ui::theme::{
-    MOTION_QUICK_MS, link_color, success_color, text_sm_size, text_xs_size, warning_color,
+    MOTION_QUICK_MS, link_color, mono_font, sans_font, success_color, text_sm_size, text_xs_size,
+    warning_color,
 };
 
 /// Width of the trailing slot that swaps the time for row actions.
@@ -60,22 +61,6 @@ fn state_text_color(state: Option<AgentState>) -> AdaptiveColor {
         Some(AgentState::Running) => link_color(),
         _ => active_theme().muted_foreground,
     }
-}
-
-fn icon_action(
-    label: &'static str,
-    icon: &'static str,
-    tinted: bool,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    let icon_el = icon_svg(icon, 12.0).text_color(move || {
-        if tinted {
-            active_theme().primary
-        } else {
-            active_theme().muted_foreground
-        }
-    });
-    kumu_icon_button(label, icon_el, ControlTone::Default, on_press)
 }
 
 /// What Escape unwinds first, so the keyboard never has two meanings for it.
@@ -209,7 +194,7 @@ fn confirm_remove_row(
 fn rename_row(
     key: String,
     tx: Option<UnboundedSender<SessionsAction>>,
-    renaming: Signal<Option<(String, String)>>,
+    renaming: Signal<Option<String>>,
     draft: Signal<String>,
     row_ref: ElementRef,
 ) -> AnyElement {
@@ -251,20 +236,30 @@ fn rename_row(
                     );
                 }),
         )
-        .child(icon_action("保存", "icons/check.svg", true, move || {
-            let value = draft.get_untracked();
-            renaming.set(None);
-            send(
-                &tx_save,
-                SessionsAction::Rename {
-                    key: key_save.clone(),
-                    title: value,
-                },
-            );
-        }))
-        .child(icon_action("取消", "icons/x.svg", false, move || {
-            renaming.set(None);
-        }))
+        .child(kumu_icon_action(
+            "保存",
+            "icons/check.svg",
+            true,
+            move || {
+                let value = draft.get_untracked();
+                renaming.set(None);
+                send(
+                    &tx_save,
+                    SessionsAction::Rename {
+                        key: key_save.clone(),
+                        title: value,
+                    },
+                );
+            },
+        ))
+        .child(kumu_icon_action(
+            "取消",
+            "icons/x.svg",
+            false,
+            move || {
+                renaming.set(None);
+            },
+        ))
         .into_element()
 }
 
@@ -272,7 +267,7 @@ fn session_context_menu(
     row: &SessionRow,
     installed_agents: &[InstalledAgentOption],
     tx: Option<UnboundedSender<SessionsAction>>,
-    renaming: Signal<Option<(String, String)>>,
+    renaming: Signal<Option<String>>,
     rename_draft: Signal<String>,
     pending_remove: Signal<Option<String>>,
 ) -> Vec<MenuItem> {
@@ -369,7 +364,7 @@ fn session_context_menu(
             items.push(MenuItem::new("重命名会话…").on_select(move || {
                 pending_remove.set(None);
                 rename_draft.set(current_title.clone());
-                renaming.set(Some((k.clone(), current_title.clone())));
+                renaming.set(Some(k.clone()));
             }));
         }
         if !row.resume_cmd.is_empty() {
@@ -431,7 +426,7 @@ fn row_element(
     row: SessionRow,
     installed_agents: Vec<InstalledAgentOption>,
     tx: Option<UnboundedSender<SessionsAction>>,
-    renaming: Signal<Option<(String, String)>>,
+    renaming: Signal<Option<String>>,
     rename_draft: Signal<String>,
     pending_remove: Signal<Option<String>>,
     focused_row: Signal<Option<String>>,
@@ -541,12 +536,7 @@ fn row_element(
                     .min_w_0()
                     .app_class("truncate")
                     .text_size(text_xs_size)
-                    .font_family(move || {
-                        active_theme()
-                            .font_mono
-                            .clone()
-                            .unwrap_or_else(|| SharedString::from(crate::fonts::TERM_FONT))
-                    })
+                    .font_family(mono_font)
                     .text_color(move || active_theme().muted_foreground),
             )
     });
@@ -562,12 +552,7 @@ fn row_element(
                 .min_w_0()
                 .app_class("truncate")
                 .text_size(text_xs_size)
-                .font_family(move || {
-                    active_theme()
-                        .font_mono
-                        .clone()
-                        .unwrap_or_else(|| SharedString::from(crate::fonts::TERM_FONT))
-                })
+                .font_family(mono_font)
                 .text_color(move || active_theme().muted_foreground),
         );
     }
@@ -614,7 +599,7 @@ fn row_element(
     if resumable {
         let tx_pin = tx.clone();
         let k = key.clone();
-        actions = actions.child(icon_action(
+        actions = actions.child(kumu_icon_action(
             if pinned {
                 "取消置顶"
             } else {
@@ -763,7 +748,7 @@ fn group_element(
     group: SessionGroup,
     installed_agents: Vec<InstalledAgentOption>,
     tx: Option<UnboundedSender<SessionsAction>>,
-    renaming: Signal<Option<(String, String)>>,
+    renaming: Signal<Option<String>>,
     rename_draft: Signal<String>,
     pending_remove: Signal<Option<String>>,
     focused_row: Signal<Option<String>>,
@@ -900,7 +885,7 @@ fn group_element(
                 renaming
                     .get()
                     .as_ref()
-                    .is_some_and(|(key, _)| key == row_key_r.as_str())
+                    .is_some_and(|key| key == row_key_r.as_str())
             });
             list = list.child(row_element(
                 row,
@@ -1049,7 +1034,7 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
     let state = signal(initial);
     let query_draft = signal(String::new());
     let pending_remove = signal(Option::<String>::None);
-    let renaming = signal(Option::<(String, String)>::None);
+    let renaming = signal(Option::<String>::None);
     let rename_draft = signal(String::new());
     let focused_row = signal(Option::<String>::None);
     let root_ref = element_ref();
@@ -1151,56 +1136,23 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
         view()
             .px_2()
             .pb_1p5()
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2()
-                    .h(px(26.0))
-                    .rounded(move || active_theme().radius)
-                    .border_1()
-                    .border_color(move || active_theme().input)
-                    .bg(move || active_theme().background)
-                    .child(
-                        icon_svg("icons/search.svg", 12.0)
-                            .text_color(move || active_theme().muted_foreground),
-                    )
-                    .child(
-                        input()
-                            .auto_focus(true)
-                            .flex_1()
-                            .on_focus(move || focused_row.set(None))
-                            .on_blur(move || root_ref.focus())
-                            .placeholder("搜索标题、Agent、分支或子目录…")
-                            .placeholder_color(crate::nsh_ui::theme::placeholder_color)
-                            .text_size(text_xs_size)
-                            .text_color(move || active_theme().foreground)
-                            .value(move || query_draft.get())
-                            .on_change(move |value: &str| {
-                                query_draft.set(value.to_owned());
-                                send(&tx_query, SessionsAction::SetQuery(value.to_owned()));
-                            }),
-                    )
-                    .child(when(
-                        move || !query_draft.get().is_empty(),
-                        move || {
-                            let tx = tx_clear.clone();
-                            view()
-                                .role(AccessibilityRole::Button)
-                                .label("清空搜索")
-                                .app_class("cursor-pointer")
-                                .on_press(move || {
-                                    query_draft.set(String::new());
-                                    send(&tx, SessionsAction::SetQuery(String::new()));
-                                })
-                                .child(
-                                    icon_svg("icons/x.svg", 11.0)
-                                        .text_color(move || active_theme().muted_foreground),
-                                )
-                        },
-                    )),
-            )
+            .child(kumu_search_box(
+                input()
+                    .auto_focus(true)
+                    .on_focus(move || focused_row.set(None))
+                    .on_blur(move || root_ref.focus())
+                    .placeholder("搜索标题、Agent、分支或子目录…")
+                    .value(move || query_draft.get())
+                    .on_change(move |value: &str| {
+                        query_draft.set(value.to_owned());
+                        send(&tx_query, SessionsAction::SetQuery(value.to_owned()));
+                    }),
+                move || query_draft.get().is_empty(),
+                move || {
+                    query_draft.set(String::new());
+                    send(&tx_clear, SessionsAction::SetQuery(String::new()));
+                },
+            ))
             .border_b_1()
             .border_b_color(move || active_theme().sidebar_border)
     };
@@ -1260,12 +1212,7 @@ pub(super) fn SessionsRoot(props: SessionsRootProps) -> impl IntoElement {
         .flex_col()
         .size_full()
         .bg(move || active_theme().sidebar)
-        .font_family(move || {
-            active_theme()
-                .font_sans
-                .clone()
-                .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-        })
+        .font_family(sans_font)
         .on_key_down(move |ev: &nsh_core::KeyEvent| {
             let cmd = ev.modifiers.cmd;
             if cmd && ev.key == "Backspace" {

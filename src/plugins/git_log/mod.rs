@@ -22,14 +22,13 @@ use gpui::{
     App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription,
     Task, Window, div,
 };
-use nsh_platform_gpui::{AppOptions, AppView, Root};
+use nsh_platform_gpui::{AppView, Root};
 
 use self::patch_view::PatchView;
 use self::review::{PatchRequest, PatchSheet, PatchSource, ReviewMarks, ReviewStore};
 use super::{Plugin, PluginHost, PluginProject};
 use crate::git::{BranchDiffSummary, Change, Changes, Commit, History, WorkingTreeDiffScope};
-use crate::nsh_ui::mount::MountRegistry;
-use crate::nsh_ui::theme::{appearance, nsh_theme};
+use crate::nsh_ui::mount::{MountRegistry, mount_nsh_view, sync_nsh_view_theme};
 use crate::theme::KumuTheme;
 
 /// How often an open panel checks whether the repository moved.
@@ -76,11 +75,6 @@ struct GitPanelSnapshot {
     marks: ReviewMarks,
 }
 
-#[derive(Clone)]
-enum GitHostEvent {
-    Snapshot(GitPanelSnapshot),
-}
-
 #[derive(Clone, Debug)]
 enum GitPanelAction {
     SelectTab(PanelTab),
@@ -96,7 +90,7 @@ enum GitPanelAction {
 
 struct GitPanelMount {
     initial: GitPanelSnapshot,
-    events_rx: UnboundedReceiver<GitHostEvent>,
+    events_rx: UnboundedReceiver<GitPanelSnapshot>,
     actions_tx: UnboundedSender<GitPanelAction>,
 }
 
@@ -139,7 +133,7 @@ pub struct GitLogPanel {
     reviews: Rc<RefCell<ReviewStore>>,
     host: PluginHost,
     app_view: Entity<AppView>,
-    events_tx: UnboundedSender<GitHostEvent>,
+    events_tx: UnboundedSender<GitPanelSnapshot>,
     _theme_sub: Subscription,
     _actions_task: Task<()>,
 }
@@ -168,7 +162,7 @@ impl Plugin for GitLogPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (events_tx, events_rx) = unbounded::<GitHostEvent>();
+        let (events_tx, events_rx) = unbounded::<GitPanelSnapshot>();
         let (actions_tx, mut actions_rx) = unbounded::<GitPanelAction>();
 
         let initial = GitPanelSnapshot {
@@ -182,33 +176,20 @@ impl Plugin for GitLogPanel {
             actions_tx,
         });
 
-        let kumu_theme = KumuTheme::global(cx);
-        let initial_nsh_theme = nsh_theme(kumu_theme);
-        let initial_appearance = appearance(kumu_theme.mode);
-
-        let app_view = cx.new(|cx| {
-            let options = AppOptions {
-                title: "Kumu Git".to_owned(),
-                ..Default::default()
-            };
-            let view = AppView::new(options, window, cx);
-            view.set_theme(Some(initial_nsh_theme), cx);
-            view.set_appearance(initial_appearance, cx);
-            view.load(nsh_platform_gpui::App::Rust(Root::new::<view::GitLogRoot>(
-                move || view::GitLogRootProps {
-                    mount_id: mount_id.into(),
-                },
-            )));
-            view
-        });
+        let theme = KumuTheme::global(cx).clone();
+        let app_view = mount_nsh_view(
+            "Kumu Git",
+            false,
+            Root::new::<view::GitLogRoot>(move || view::GitLogRootProps {
+                mount_id: mount_id.into(),
+            }),
+            &theme,
+            window,
+            cx,
+        );
 
         let theme_sub = cx.observe_global::<KumuTheme>(|panel: &mut Self, cx| {
-            let kumu_theme = KumuTheme::global(cx);
-            let (mapped, mode) = (nsh_theme(kumu_theme), appearance(kumu_theme.mode));
-            panel.app_view.update(cx, |view, cx| {
-                view.set_theme(Some(mapped), cx);
-                view.set_appearance(mode, cx);
-            });
+            sync_nsh_view_theme(&panel.app_view, &KumuTheme::global(cx).clone(), cx);
         });
 
         let actions_task = cx.spawn_in(window, async move |this, cx| {
@@ -357,9 +338,7 @@ impl GitLogPanel {
     }
 
     fn push_snapshot(&self) {
-        let _ = self
-            .events_tx
-            .unbounded_send(GitHostEvent::Snapshot(self.build_snapshot()));
+        let _ = self.events_tx.unbounded_send(self.build_snapshot());
     }
 
     fn clear_rows(&mut self) {

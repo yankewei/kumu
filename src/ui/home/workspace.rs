@@ -355,7 +355,6 @@ impl KumuApp {
                     .map(|(pane, launch)| (pane.0, launch.clone()))
                     .collect(),
             },
-            focused: self.focused.0,
         };
         let Ok(json) = serde_json::to_string(&state) else {
             return;

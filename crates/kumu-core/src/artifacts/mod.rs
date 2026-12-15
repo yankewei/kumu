@@ -21,20 +21,20 @@ mod serve;
 pub use serve::{ArtifactServer, canonicalize_entry, serve_prefixed_http};
 
 /// Directory below `~/.kumu` holding one directory per agent.
-pub const STORE_DIR: &str = "artifacts";
+const STORE_DIR: &str = "artifacts";
 /// Metadata file inside every artifact directory.
-pub const META_FILE: &str = "artifact.json";
+const META_FILE: &str = "artifact.json";
 /// Layout version this build writes. Older layouts are not read.
 pub const META_VERSION: u32 = 2;
 /// Largest session id that becomes a directory name.
 const MAX_SESSION_DIR: usize = 80;
 
 /// Largest single file an artifact may contain.
-pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Largest total payload of one artifact.
-pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 /// Most files one artifact may contain.
-pub const MAX_FILES: usize = 500;
+const MAX_FILES: usize = 500;
 
 #[derive(Debug)]
 pub struct ArtifactError(pub String);
@@ -140,12 +140,8 @@ impl Origin {
     }
 
     /// Whether the two fields that name the session are present.
-    pub fn is_complete(&self) -> bool {
+    fn is_complete(&self) -> bool {
         !self.agent.trim().is_empty() && !self.session_id.trim().is_empty()
-    }
-
-    pub fn session_dir(&self, store: &Path) -> PathBuf {
-        session_dir(store, &self.agent, &self.session_id)
     }
 }
 
@@ -257,7 +253,11 @@ pub fn publish(options: PublishOptions) -> Result<Artifact, ArtifactError> {
             "publishing needs a project: this pane is not attached to one",
         ));
     }
-    let session = options.origin.session_dir(&options.store);
+    let session = session_dir(
+        &options.store,
+        &options.origin.agent,
+        &options.origin.session_id,
+    );
     fs::create_dir_all(&session)?;
     let project_path = canonical_project(Path::new(&options.origin.project_path));
 
@@ -299,19 +299,8 @@ pub fn publish(options: PublishOptions) -> Result<Artifact, ArtifactError> {
             return Err(error);
         }
     };
-    let kind = options.kind.unwrap_or(staged.kind);
-    // A file or stdin is stored as `index.<extension>`. A directory keeps its
-    // own layout so relative assets next to the entry still resolve.
-    let mut entry = staged.entry.clone();
-    if kind != staged.kind && staged.rename_by_kind {
-        let from = staging.join(&staged.entry);
-        let to = staging.join(format!("index.{}", kind.extension()));
-        if from != to {
-            fs::rename(&from, &to)?;
-            remove_empty_parents(&from, &staging);
-        }
-        entry = format!("index.{}", kind.extension());
-    }
+    let kind = staged.kind;
+    let entry = staged.entry;
     let entry_path = staging.join(&entry);
     let title = options
         .title
@@ -507,9 +496,6 @@ struct Staged {
     kind: ArtifactKind,
     source: String,
     source_name: Option<String>,
-    /// Whether the entry lives at `index.<ext>` and may be renamed when an
-    /// explicit `--kind` disagrees with the source extension.
-    rename_by_kind: bool,
 }
 
 fn stage_input(options: &PublishOptions, staging: &Path) -> Result<Staged, ArtifactError> {
@@ -530,7 +516,6 @@ fn stage_input(options: &PublishOptions, staging: &Path) -> Result<Staged, Artif
                 kind,
                 source: "stdin".into(),
                 source_name: None,
-                rename_by_kind: true,
             })
         }
         PublishInput::File(source) => {
@@ -571,7 +556,6 @@ fn stage_input(options: &PublishOptions, staging: &Path) -> Result<Staged, Artif
                 source_name: source
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned()),
-                rename_by_kind: true,
             })
         }
         PublishInput::Directory(source) => {
@@ -613,7 +597,6 @@ fn stage_input(options: &PublishOptions, staging: &Path) -> Result<Staged, Artif
                     || "directory".to_string(),
                     |name| name.to_string_lossy().into_owned(),
                 )),
-                rename_by_kind: false,
             })
         }
     }

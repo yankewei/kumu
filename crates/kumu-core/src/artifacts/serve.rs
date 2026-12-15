@@ -315,16 +315,7 @@ fn request_authorized(raw_request: &str, auth: &CookieAuth) -> bool {
     false
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (left, right) in a.iter().zip(b) {
-        diff |= left ^ right;
-    }
-    diff == 0
-}
+use crate::constant_time_eq;
 
 fn respond(stream: &mut TcpStream, status: u16, mime: &str, body: &[u8], head: bool) {
     let reason = match status {

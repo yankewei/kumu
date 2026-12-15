@@ -28,11 +28,8 @@ export function notifySession(agent, session) {
   const id = String(session ?? "");
   if (!SESSION_ID.test(id) || id.includes("..")) return;
   const token = process.env.KUMU_SESSION_TOKEN || "";
-  if (token && TOKEN_RE.test(token)) {
-    notify(agent, `kumu-session:${token}:${id}`);
-  } else {
-    notify(agent, `kumu-session:${id}`);
-  }
+  if (!token || !TOKEN_RE.test(token)) return;
+  notify(agent, `kumu-session:${token}:${id}`);
 }
 
 // The sidebar's active state, on the same silent channel as session updates.

@@ -1,7 +1,6 @@
 //! Wire protocol shared by the desktop, the host, and the mobile client.
 
-use kumu_core::control::ScrollDirection;
-pub use kumu_core::control::{PaneContent, PaneSummary, PaneTarget, Request, SendResult};
+pub use kumu_core::control::{PaneSummary, PaneTarget, Request, SendResult};
 
 use serde::{Deserialize, Serialize};
 
@@ -69,16 +68,6 @@ pub struct RpcResponse {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ReadParams {
-    pane: PaneTarget,
-    #[serde(default)]
-    from: Option<u64>,
-    #[serde(default)]
-    history: usize,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SendParams {
     pane: PaneTarget,
     #[serde(default)]
@@ -99,32 +88,6 @@ struct KeyParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ScrollParams {
-    pane: PaneTarget,
-    #[serde(default)]
-    from: Option<u64>,
-    direction: ScrollDirection,
-    #[serde(default)]
-    lines: Option<u16>,
-    #[serde(default)]
-    col: Option<u16>,
-    #[serde(default)]
-    row: Option<u16>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SplitParams {
-    direction: String,
-    agent: String,
-    #[serde(default)]
-    from: Option<u64>,
-    #[serde(default)]
-    prompt: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct CloseParams {
     pane: PaneTarget,
     #[serde(default)]
@@ -133,24 +96,8 @@ struct CloseParams {
     allow_self: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WaitParams {
-    pane: PaneTarget,
-    #[serde(default)]
-    from: Option<u64>,
-    #[serde(default = "default_wait_secs")]
-    timeout_secs: u64,
-    #[serde(default)]
-    next: bool,
-}
-
 fn submit_by_default() -> bool {
     true
-}
-
-fn default_wait_secs() -> u64 {
-    110
 }
 
 fn parse<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, String> {
@@ -164,14 +111,6 @@ fn parse<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T, 
 pub fn request_from_rpc(method: &str, params: serde_json::Value) -> Result<Request, String> {
     match method {
         "pane.list" => Ok(Request::Panes),
-        "pane.read" => {
-            let p: ReadParams = parse(params)?;
-            Ok(Request::Read {
-                pane: p.pane,
-                from: p.from,
-                history: p.history,
-            })
-        }
         "pane.send" => {
             let p: SendParams = parse(params)?;
             Ok(Request::Send {
@@ -189,41 +128,12 @@ pub fn request_from_rpc(method: &str, params: serde_json::Value) -> Result<Reque
                 key: p.key,
             })
         }
-        "pane.scroll" => {
-            let p: ScrollParams = parse(params)?;
-            Ok(Request::Scroll {
-                pane: p.pane,
-                from: p.from,
-                direction: p.direction,
-                lines: p.lines,
-                col: p.col,
-                row: p.row,
-            })
-        }
-        "pane.split" => {
-            let p: SplitParams = parse(params)?;
-            Ok(Request::Split {
-                direction: p.direction,
-                agent: p.agent,
-                from: p.from,
-                prompt: p.prompt,
-            })
-        }
         "pane.close" => {
             let p: CloseParams = parse(params)?;
             Ok(Request::Close {
                 pane: p.pane,
                 from: p.from,
                 allow_self: p.allow_self,
-            })
-        }
-        "agent.wait" => {
-            let p: WaitParams = parse(params)?;
-            Ok(Request::Wait {
-                pane: p.pane,
-                from: p.from,
-                timeout_secs: p.timeout_secs,
-                next: p.next,
             })
         }
         other => Err(format!("unknown method '{other}'")),
@@ -242,10 +152,6 @@ mod tests {
             Ok(Request::Panes)
         ));
         assert!(matches!(
-            request_from_rpc("pane.read", json!({"pane": 7, "history": 40})),
-            Ok(Request::Read { history: 40, .. })
-        ));
-        assert!(matches!(
             request_from_rpc("pane.key", json!({"pane": 7, "key": "ctrl-c"})),
             Ok(Request::Key { ref key, .. }) if key == "ctrl-c"
         ));
@@ -254,9 +160,9 @@ mod tests {
             Ok(Request::Send { enter: true, .. })
         ));
         assert!(matches!(
-            request_from_rpc("agent.wait", json!({"pane": 7})),
-            Ok(Request::Wait {
-                timeout_secs: 110,
+            request_from_rpc("pane.close", json!({"pane": 7})),
+            Ok(Request::Close {
+                allow_self: false,
                 ..
             })
         ));

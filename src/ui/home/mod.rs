@@ -592,29 +592,23 @@ impl KumuApp {
         let shell_nsh = NshHomeShell::new(
             HomeShellSnapshot {
                 sidebar_visible,
-                sidebar_width,
-                plugin_width,
                 ..Default::default()
             },
+            sidebar_width,
+            plugin_width,
             &native_registry,
             &initial_theme,
             window,
             cx,
             |app, action, window, cx| app.handle_shell_action(action, window, cx),
         );
-        let toast_overlay = ToastOverlay::new(
-            nsh_base::Anchor::TopRight,
-            &initial_theme,
-            window,
-            cx,
-            |app, id, window, cx| {
-                if let Ok(terminal) = id.parse::<u64>() {
-                    app.reveal_terminal_by_id(terminal, window, cx);
-                } else {
-                    app.focus_terminal(window, cx);
-                }
-            },
-        );
+        let toast_overlay = ToastOverlay::new(&initial_theme, window, cx, |app, id, window, cx| {
+            if let Ok(terminal) = id.parse::<u64>() {
+                app.reveal_terminal_by_id(terminal, window, cx);
+            } else {
+                app.focus_terminal(window, cx);
+            }
+        });
         let nsh_theme_sub = cx.observe_global::<KumuTheme>(|app: &mut Self, cx| {
             let theme = KumuTheme::global(cx).clone();
             app.shell_nsh.sync_theme(&theme, cx);
@@ -709,10 +703,56 @@ impl KumuApp {
             app.focus_terminal(window, cx);
         }
         app.sync_pane_chrome(cx);
-        let shell_snap = app.build_shell_snapshot(cx);
-        app.shell_nsh.sync(shell_snap);
         app.persist_workspace(cx);
         app
+    }
+
+    /// Release all per-pane runtime state (PTY, GPUI view, native slot, launch
+    /// metadata, and agent status).
+    pub(super) fn teardown_pane(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, _cx| workspace.drop_terminal(pane.0));
+        self.panes.remove(&pane);
+        self.native_registry.unregister_pane(pane.0);
+        self.launches.remove(&pane);
+        self.agent_status.remove(&pane);
+    }
+
+    pub(super) fn stop_relay(&mut self) {
+        if let Some(old) = self.relay_handle.take() {
+            old.stop();
+        }
+    }
+
+    pub(super) fn sheet_close_callback(
+        cx: &Context<Self>,
+    ) -> std::rc::Rc<crate::plugins::artifacts::CloseFn> {
+        let home = cx.entity().downgrade();
+        std::rc::Rc::new(move |window, cx| {
+            let _ = home.update(cx, |app, cx| {
+                app.active_sheet = None;
+                app.focus_terminal(window, cx);
+                cx.notify();
+            });
+        })
+    }
+
+    /// Submit Enter after a short settle delay so a bracketed paste does not
+    /// swallow the trailing keystroke in interactive TUIs.
+    pub(super) fn schedule_submit_enter(term: crate::term::Term, cx: &Context<Self>) {
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            term.key(crate::term::KeyInput {
+                key: "enter".into(),
+                key_char: Some("\r".into()),
+                shift: false,
+                control: false,
+                alt: false,
+            });
+        })
+        .detach();
     }
 
     fn build_layout_snapshot(&self, node: &PaneNode) -> LayoutNodeSnapshot {
@@ -764,8 +804,6 @@ impl KumuApp {
         HomeShellSnapshot {
             store_error: self.store_error.clone(),
             sidebar_visible: self.sidebar_visible,
-            sidebar_width: self.sidebar_width,
-            plugin_width: self.plugin_width,
             sidebar: self.build_sidebar_snapshot(cx),
             tab_bar: self.build_tab_bar_snapshot(),
             center,

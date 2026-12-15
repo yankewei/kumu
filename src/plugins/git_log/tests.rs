@@ -13,8 +13,8 @@ use super::review::{
     normalize_and_index_patch,
 };
 use super::{
-    GitHostEvent, GitPanelAction, GitPanelMount, GitPanelSnapshot, PanelTab, PluginHost,
-    change_rows_from, register_panel_mount, view,
+    GitPanelAction, GitPanelMount, GitPanelSnapshot, PanelTab, PluginHost, change_rows_from,
+    register_panel_mount, view,
 };
 use crate::plugins::{PaneTarget, SendOutcome};
 
@@ -120,7 +120,7 @@ fn the_diff_view_parses_the_commits_patch(cx: &mut TestAppContext) {
 
     let (files, error, has_patch) = view.read_with(cx, |view, _| {
         (
-            view.index.file_count,
+            view.index.files.len(),
             view.error.clone(),
             view.patch_text.is_some(),
         )
@@ -155,7 +155,7 @@ fn the_diff_view_parses_combined_working_tree_changes(cx: &mut TestAppContext) {
 
     let (files, paths, error) = view.read_with(cx, |view, _| {
         (
-            view.index.file_count,
+            view.index.files.len(),
             view.index
                 .files
                 .iter()
@@ -208,7 +208,7 @@ diff --git a/src/b.rs b/src/b.rs
 +added21
 ";
     let (normalized, index) = normalize_and_index_patch(raw, true);
-    assert_eq!(index.file_count, 2);
+    assert_eq!(index.files.len(), 2);
     assert!(normalized.contains("@@ -20,1 +20,2 @@ fn b()"));
     // Joined new line 4 (0-based) is `added21` at `src/b.rs:21`.
     let mut range = nsh_base::DiffLineRange::default();
@@ -335,7 +335,7 @@ fn the_panel_draws_changes_switches_tabs_and_opens_commits() {
     let rows = change_rows_from(&changes);
     assert_eq!(rows.len(), 2);
 
-    let (events_tx, events_rx) = unbounded::<GitHostEvent>();
+    let (events_tx, events_rx) = unbounded::<GitPanelSnapshot>();
     let (actions_tx, mut actions_rx) = unbounded::<GitPanelAction>();
     let initial = GitPanelSnapshot {
         project_id: Some(1),
@@ -376,7 +376,7 @@ fn the_panel_draws_changes_switches_tabs_and_opens_commits() {
     let mut history_snap = initial;
     history_snap.tab = PanelTab::History;
     events_tx
-        .unbounded_send(GitHostEvent::Snapshot(history_snap))
+        .unbounded_send(history_snap)
         .expect("switch to history");
     app.wait_for("init").expect("shows initial commit");
     app.press("init").expect("click commit row");

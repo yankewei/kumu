@@ -81,19 +81,16 @@ impl ReviewRange {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PatchFileSummary {
     pub(super) path: String,
-    pub(super) old_path: Option<String>,
     /// `'M'`, `'A'`, `'D'`, `'R'`, or `'C'`.
     pub(super) status: char,
     pub(super) added: usize,
     pub(super) deleted: usize,
-    pub(super) binary: bool,
 }
 
 /// Exact mapping between `nsh_base::DiffView`'s joined 0-based line indices
 /// (across all files in a unified patch) and `(file_path, 1-based line)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PatchIndex {
-    pub(super) file_count: usize,
     pub(super) files: Vec<PatchFileSummary>,
     /// `old_lines[joined_0_based] = (file_path, 1_based_old_line)`
     pub(super) old_lines: Vec<(String, usize)>,
@@ -200,7 +197,6 @@ pub(super) fn normalize_and_index_patch(raw: &str, truncated: bool) -> (String, 
         let line = lines[i].strip_suffix('\r').unwrap_or(lines[i]);
         if let Some(names) = line.strip_prefix("diff --git ") {
             in_git = true;
-            index.file_count += 1;
             current_old_path = None;
             current_new_path = None;
             if let Some((a, b)) = names.split_once(" b/") {
@@ -213,11 +209,9 @@ pub(super) fn normalize_and_index_patch(raw: &str, truncated: bool) -> (String, 
                 .unwrap_or_default();
             index.files.push(PatchFileSummary {
                 path,
-                old_path: None,
                 status: 'M',
                 added: 0,
                 deleted: 0,
-                binary: false,
             });
             out_lines.push(line.to_string());
             i += 1;
@@ -228,20 +222,16 @@ pub(super) fn normalize_and_index_patch(raw: &str, truncated: bool) -> (String, 
                 file.status = 'A';
             } else if line.starts_with("deleted file mode ") {
                 file.status = 'D';
-            } else if let Some(from) = line.strip_prefix("rename from ") {
+            } else if line.starts_with("rename from ") {
                 file.status = 'R';
-                file.old_path = Some(from.trim().to_string());
             } else if let Some(to) = line.strip_prefix("rename to ") {
                 file.status = 'R';
                 file.path = to.trim().to_string();
-            } else if let Some(from) = line.strip_prefix("copy from ") {
+            } else if line.starts_with("copy from ") {
                 file.status = 'C';
-                file.old_path = Some(from.trim().to_string());
             } else if let Some(to) = line.strip_prefix("copy to ") {
                 file.status = 'C';
                 file.path = to.trim().to_string();
-            } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
-                file.binary = true;
             }
         }
         if line.starts_with("--- ")
@@ -253,7 +243,6 @@ pub(super) fn normalize_and_index_patch(raw: &str, truncated: bool) -> (String, 
             current_old_path = strip_git_prefix(&line[4..], if in_git { "a/" } else { "" });
             current_new_path = strip_git_prefix(&next[4..], if in_git { "b/" } else { "" });
             if !in_git {
-                index.file_count += 1;
                 let path = current_new_path
                     .clone()
                     .or_else(|| current_old_path.clone())
@@ -265,11 +254,9 @@ pub(super) fn normalize_and_index_patch(raw: &str, truncated: bool) -> (String, 
                 };
                 index.files.push(PatchFileSummary {
                     path,
-                    old_path: None,
                     status,
                     added: 0,
                     deleted: 0,
-                    binary: false,
                 });
             } else if let Some(file) = index.files.last_mut() {
                 if let Some(p) = current_new_path
@@ -293,18 +280,15 @@ pub(super) fn normalize_and_index_patch(raw: &str, truncated: bool) -> (String, 
             && let Some((old_start, old_count, new_start, new_count, suffix)) =
                 parse_hunk_coords(line)
         {
-            if index.file_count == 0 {
-                index.file_count = 1;
+            if index.files.is_empty() {
                 index.files.push(PatchFileSummary {
                     path: current_new_path
                         .clone()
                         .or_else(|| current_old_path.clone())
                         .unwrap_or_default(),
-                    old_path: None,
                     status: 'M',
                     added: 0,
                     deleted: 0,
-                    binary: false,
                 });
             }
             let path = current_new_path

@@ -246,7 +246,6 @@ impl TerminalView {
 
     pub fn chrome_snapshot(&self) -> PaneChromeSnapshot {
         PaneChromeSnapshot {
-            id: self.pane,
             name: header_name(&self.snapshot),
             cwd: short_cwd(&self.snapshot.cwd),
             note: header_note(&self.snapshot),

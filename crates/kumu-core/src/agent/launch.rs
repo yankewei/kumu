@@ -297,17 +297,9 @@ pub fn authenticated_session<'a>(rest: &'a str, expected_token: &str) -> Option<
         return None;
     }
     let (token, session) = rest.split_once(':')?;
-    if token.len() != expected_token.len() {
-        return None;
-    }
-    let mut diff = 0u8;
-    for (a, b) in token.bytes().zip(expected_token.bytes()) {
-        diff |= a ^ b;
-    }
-    if diff != 0 {
-        return None;
-    }
-    clean_session(session)
+    crate::constant_time_eq(token.as_bytes(), expected_token.as_bytes())
+        .then(|| clean_session(session))
+        .flatten()
 }
 
 fn well_formed(id: &str) -> bool {

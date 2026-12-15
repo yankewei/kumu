@@ -971,11 +971,7 @@ pub fn branch_diff(dir: &Path, base: &str) -> Result<Patch, String> {
 /// the worktree has uncommitted or untracked files.
 pub fn remove_worktree(dir: &Path, force: bool) -> Result<(), String> {
     let wt_root = repo_root(dir)?;
-    let common_raw = git(
-        &wt_root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .or_else(|_| git(&wt_root, &["rev-parse", "--git-common-dir"]))?;
+    let common_raw = git(&wt_root, &["rev-parse", "--git-common-dir"])?;
     let common_path = {
         let p = PathBuf::from(&common_raw);
         if p.is_absolute() { p } else { wt_root.join(p) }

@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum GitSubTab: String, CaseIterable, Identifiable {
+enum GitSubTab: String {
     case changes
     case commits
 

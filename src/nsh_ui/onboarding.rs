@@ -7,11 +7,10 @@
 
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use gpui::{AppContext, Context, Entity, Task, Window};
-use nsh_platform_gpui::{AppOptions, AppView, Root};
+use gpui::{Context, Entity, Task, Window};
+use nsh_platform_gpui::{AppView, Root};
 
-use super::mount::MountRegistry;
-use super::theme::{appearance, nsh_theme};
+use super::mount::{MountRegistry, mount_nsh_view, sync_nsh_view_theme};
 use crate::agent::AGENTS;
 use crate::agent::integration::{ComponentOutcome, IntegrationDetail, Status};
 use crate::theme::KumuTheme;
@@ -408,7 +407,7 @@ mod view {
         kumu_switch_bare, meta_text, pill, row_title, section_title,
     };
     use crate::nsh_ui::theme::{
-        MOTION_QUICK_MS, TOKEN_ACCENT_PILL_BG, kumu_color, link_color, success_color, text_xs_size,
+        MOTION_QUICK_MS, accent_pill_bg, link_color, sans_font, success_color, text_xs_size,
         warning_color,
     };
 
@@ -557,7 +556,7 @@ mod view {
             })
             .bg(move || {
                 if selected {
-                    kumu_color(TOKEN_ACCENT_PILL_BG, |t| t.accent)
+                    accent_pill_bg()
                 } else {
                     active_theme().background
                 }
@@ -573,7 +572,7 @@ mod view {
             .hover(move |s| {
                 s.bg(move || {
                     if selected {
-                        kumu_color(TOKEN_ACCENT_PILL_BG, |t| t.accent)
+                        accent_pill_bg()
                     } else {
                         active_theme().accent
                     }
@@ -972,12 +971,7 @@ mod view {
             .h_full()
             .items_center()
             .justify_center()
-            .font_family(move || {
-                active_theme()
-                    .font_sans
-                    .clone()
-                    .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-            })
+            .font_family(sans_font)
             .child(
                 view()
                     .absolute()
@@ -1474,7 +1468,7 @@ mod view {
                             .w(px(30.0))
                             .h(px(30.0))
                             .rounded(px(7.0))
-                            .bg(move || kumu_color(TOKEN_ACCENT_PILL_BG, |t| t.accent))
+                            .bg(accent_pill_bg)
                             .items_center()
                             .justify_center()
                             .child(icon_svg("icons/artifact.svg", 15.0).text_color(link_color)),
@@ -1565,26 +1559,16 @@ impl ActiveOnboarding {
             actions_tx,
         });
 
-        let mapped = nsh_theme(theme);
-        let mode = appearance(theme.mode);
-        let view = cx.new(|cx| {
-            let options = AppOptions {
-                title: "Kumu 新手引导".to_owned(),
-                transparent: true,
-                ..Default::default()
-            };
-            let app_view = AppView::new(options, window, cx);
-            app_view.set_theme(Some(mapped), cx);
-            app_view.set_appearance(mode, cx);
-            app_view.load(nsh_platform_gpui::App::Rust(Root::new::<
-                view::OnboardingRoot,
-            >(move || {
-                view::OnboardingRootProps {
-                    mount_id: mount_id.into(),
-                }
-            })));
-            app_view
-        });
+        let view = mount_nsh_view(
+            "Kumu 新手引导",
+            true,
+            Root::new::<view::OnboardingRoot>(move || view::OnboardingRootProps {
+                mount_id: mount_id.into(),
+            }),
+            theme,
+            window,
+            cx,
+        );
 
         let task = cx.spawn_in(window, async move |this, cx| {
             while let Some(action) = actions_rx.next().await {
@@ -1612,12 +1596,7 @@ impl ActiveOnboarding {
     }
 
     pub fn sync_theme(&self, theme: &KumuTheme, cx: &mut gpui::App) {
-        let mapped = nsh_theme(theme);
-        let mode = appearance(theme.mode);
-        self.view.update(cx, |v, cx| {
-            v.set_theme(Some(mapped), cx);
-            v.set_appearance(mode, cx);
-        });
+        sync_nsh_view_theme(&self.view, theme, cx);
     }
 
     pub fn view(&self) -> &Entity<AppView> {

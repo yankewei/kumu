@@ -32,8 +32,6 @@ struct MarkdownWebView: UIViewRepresentable {
         let key = "\(markdown.hashValue)-\(Int(fontSize))-\(isDark)-\(baseOrigin?.url.absoluteString ?? "")-\(baseOrigin?.cookieToken ?? "")"
         guard context.coordinator.lastRenderKey != key else { return }
         context.coordinator.lastRenderKey = key
-        context.coordinator.allowedOriginHost = baseOrigin?.url.host
-        context.coordinator.allowedOriginPort = baseOrigin?.url.port
 
         let html = Self.buildHtml(markdown: markdown, fontSize: fontSize, isDark: isDark)
 
@@ -65,8 +63,6 @@ struct MarkdownWebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         let onCopyCode: (String) -> Void
         var lastRenderKey: String?
-        var allowedOriginHost: String?
-        var allowedOriginPort: Int?
 
         init(onCopyCode: @escaping (String) -> Void) {
             self.onCopyCode = onCopyCode

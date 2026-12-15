@@ -11,13 +11,17 @@ use nsh_core::prelude::*;
 
 use super::review::{PatchKey, ReviewMark, ReviewMarks};
 use super::{
-    CHANGE_ROW_HEIGHT, ChangeRow, GitHostEvent, GitPanelAction, GitPanelSnapshot, PanelTab,
-    ROW_HEIGHT, file_name, parent_dir, take_panel_mount,
+    CHANGE_ROW_HEIGHT, ChangeRow, GitPanelAction, GitPanelSnapshot, PanelTab, ROW_HEIGHT,
+    file_name, parent_dir, take_panel_mount,
 };
 use crate::git::{Commit, WorkingTreeDiffScope};
 use crate::nsh_ui::assets::icon_svg;
-use crate::nsh_ui::components::{kumu_segmented_tab, kumu_segmented_tabs, meta_text};
-use crate::nsh_ui::theme::{link_color, success_color, text_xs_size, warning_color};
+use crate::nsh_ui::components::{
+    kumu_search_box, kumu_segmented_tab, kumu_segmented_tabs, meta_text,
+};
+use crate::nsh_ui::theme::{
+    link_color, mono_font, sans_font, success_color, text_xs_size, warning_color,
+};
 
 #[derive(Clone, Debug, PartialEq, Props)]
 pub(super) struct GitLogRootProps {
@@ -30,7 +34,7 @@ fn send_action(tx: &Option<UnboundedSender<GitPanelAction>>, action: GitPanelAct
     }
 }
 
-fn status_color(status: char) -> AdaptiveColor {
+pub(super) fn status_color(status: char) -> AdaptiveColor {
     match status {
         'M' | 'T' => warning_color(),
         'A' | '?' => success_color(),
@@ -38,6 +42,52 @@ fn status_color(status: char) -> AdaptiveColor {
         'R' | 'C' => link_color(),
         _ => active_theme().muted_foreground,
     }
+}
+
+fn overview_card(
+    icon: &'static str,
+    title: String,
+    subtitle: String,
+    mark: Option<ReviewMark>,
+    on_press: impl Fn() + 'static,
+) -> View {
+    let mut card = view()
+        .role(AccessibilityRole::Button)
+        .flex_row()
+        .w_full()
+        .px_2p5()
+        .py_2()
+        .gap_2()
+        .items_center()
+        .rounded(move || active_theme().radius)
+        .border_1()
+        .border_color(move || active_theme().sidebar_border)
+        .bg(move || active_theme().background)
+        .app_class("cursor-pointer")
+        .hover(|s| s.bg(move || active_theme().accent.opacity(0.45)))
+        .on_press(on_press)
+        .child(icon_svg(icon, 13.0).text_color(link_color))
+        .child(
+            view()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    text(title)
+                        .app_class("truncate")
+                        .text_size(text_xs_size)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || active_theme().foreground),
+                )
+                .child(meta_text(subtitle).app_class("truncate")),
+        );
+    if let Some(mark_el) = render_mark(mark) {
+        card = card.child(mark_el);
+    }
+    card.child(
+        icon_svg("icons/chevron-right.svg", 12.0)
+            .text_color(move || active_theme().muted_foreground),
+    )
 }
 
 fn render_mark(mark: Option<ReviewMark>) -> Option<AnyElement> {
@@ -137,12 +187,8 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
 
     if let Some(mut rx) = events_rx {
         spawn(async move {
-            while let Some(event) = rx.next().await {
-                match event {
-                    GitHostEvent::Snapshot(next) => {
-                        state.set(next);
-                    }
-                }
+            while let Some(next) = rx.next().await {
+                state.set(next);
             }
         });
     }
@@ -230,58 +276,20 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
                         .py_1p5()
                         .border_b_1()
                         .border_b_color(move || active_theme().sidebar_border)
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .px_2()
-                                .h(px(26.0))
-                                .rounded(move || active_theme().radius)
-                                .border_1()
-                                .border_color(move || active_theme().input)
-                                .bg(move || active_theme().background)
-                                .child(
-                                    icon_svg("icons/search.svg", 12.0)
-                                        .text_color(move || active_theme().muted_foreground),
-                                )
-                                .child(
-                                    input()
-                                        .flex_1()
-                                        .placeholder("搜索提交信息")
-                                        .placeholder_color(crate::nsh_ui::theme::placeholder_color)
-                                        .text_size(text_xs_size)
-                                        .text_color(move || active_theme().foreground)
-                                        .value(move || search_draft.get())
-                                        .on_change(move |v: &str| {
-                                            search_draft.set(v.to_owned());
-                                            send_action(
-                                                &tx_q,
-                                                GitPanelAction::SetQuery(v.to_owned()),
-                                            );
-                                        }),
-                                )
-                                .child(when(
-                                    move || !search_draft.get().is_empty(),
-                                    move || {
-                                        let tx_clr = tx_clr.clone();
-                                        view()
-                                            .role(AccessibilityRole::Button)
-                                            .label("清空搜索")
-                                            .app_class("cursor-pointer")
-                                            .on_press(move || {
-                                                search_draft.set(String::new());
-                                                send_action(
-                                                    &tx_clr,
-                                                    GitPanelAction::SetQuery(String::new()),
-                                                );
-                                            })
-                                            .child(icon_svg("icons/x.svg", 11.0).text_color(
-                                                move || active_theme().muted_foreground,
-                                            ))
-                                    },
-                                )),
-                        )
+                        .child(kumu_search_box(
+                            input()
+                                .placeholder("搜索提交信息")
+                                .value(move || search_draft.get())
+                                .on_change(move |v: &str| {
+                                    search_draft.set(v.to_owned());
+                                    send_action(&tx_q, GitPanelAction::SetQuery(v.to_owned()));
+                                }),
+                            move || search_draft.get().is_empty(),
+                            move || {
+                                search_draft.set(String::new());
+                                send_action(&tx_clr, GitPanelAction::SetQuery(String::new()));
+                            },
+                        ))
                 },
             );
 
@@ -315,44 +323,12 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
                     &summary.head,
                 ));
                 let tx_branch = tx_body.clone();
-                let title = format!("分支改动 vs {}", summary.base);
-                let subtitle = format!("{} 提交 · {} 文件", summary.commits, summary.files);
-                let mut card = view()
-                    .role(AccessibilityRole::Button)
-                    .flex_row()
-                    .w_full()
-                    .px_2p5()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .rounded(move || active_theme().radius)
-                    .border_1()
-                    .border_color(move || active_theme().sidebar_border)
-                    .bg(move || active_theme().background)
-                    .app_class("cursor-pointer")
-                    .hover(|s| s.bg(move || active_theme().accent.opacity(0.45)))
-                    .on_press(move || send_action(&tx_branch, GitPanelAction::OpenBranchDiff))
-                    .child(icon_svg("icons/git-branch.svg", 13.0).text_color(link_color))
-                    .child(
-                        view()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                text(title)
-                                    .app_class("truncate")
-                                    .text_size(text_xs_size)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || active_theme().foreground),
-                            )
-                            .child(meta_text(subtitle).app_class("truncate")),
-                    );
-                if let Some(mark_el) = render_mark(mark) {
-                    card = card.child(mark_el);
-                }
-                card = card.child(
-                    icon_svg("icons/chevron-right.svg", 12.0)
-                        .text_color(move || active_theme().muted_foreground),
+                let card = overview_card(
+                    "icons/git-branch.svg",
+                    format!("分支改动 vs {}", summary.base),
+                    format!("{} 提交 · {} 文件", summary.commits, summary.files),
+                    mark,
+                    move || send_action(&tx_branch, GitPanelAction::OpenBranchDiff),
                 );
                 view()
                     .flex_shrink_0()
@@ -379,7 +355,6 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
             let rows = Arc::new(snap.change_rows);
             let rows_len = rows.len();
             let tx = tx_body.clone();
-            let list_marks = marks.clone();
             let list = list(rows_len, move |pos| {
                 let Some(row) = rows.get(pos.index()) else {
                     return view().h(px(CHANGE_ROW_HEIGHT)).into_element();
@@ -424,11 +399,7 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
                                 text(status.to_string())
                                     .w(px(12.0))
                                     .flex_shrink_0()
-                                    .font_family(move || {
-                                        active_theme().font_mono.clone().unwrap_or_else(|| {
-                                            SharedString::from(crate::fonts::TERM_FONT)
-                                        })
-                                    })
+                                    .font_family(mono_font)
                                     .text_size(text_xs_size)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(move || status_color(status)),
@@ -462,23 +433,12 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
                     WorkingTreeDiffScope::All,
                 ));
                 let tx_all = tx_body.clone();
-                let title = "查看全部未提交改动".to_string();
-                let subtitle = format!("{} 个文件 · 聚合折叠浏览", snap.change_count);
-                let mut card = view()
-                    .role(AccessibilityRole::Button)
-                    .flex_row()
-                    .w_full()
-                    .px_2p5()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .rounded(move || active_theme().radius)
-                    .border_1()
-                    .border_color(move || active_theme().sidebar_border)
-                    .bg(move || active_theme().background)
-                    .app_class("cursor-pointer")
-                    .hover(|s| s.bg(move || active_theme().accent.opacity(0.45)))
-                    .on_press(move || {
+                let card = overview_card(
+                    "icons/file.svg",
+                    "查看全部未提交改动".to_string(),
+                    format!("{} 个文件 · 聚合折叠浏览", snap.change_count),
+                    mark,
+                    move || {
                         send_action(
                             &tx_all,
                             GitPanelAction::OpenWorkingTree {
@@ -486,28 +446,7 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
                                 focus_file: None,
                             },
                         );
-                    })
-                    .child(icon_svg("icons/file.svg", 13.0).text_color(link_color))
-                    .child(
-                        view()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                text(title)
-                                    .app_class("truncate")
-                                    .text_size(text_xs_size)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || active_theme().foreground),
-                            )
-                            .child(meta_text(subtitle).app_class("truncate")),
-                    );
-                if let Some(mark_el) = render_mark(mark) {
-                    card = card.child(mark_el);
-                }
-                card = card.child(
-                    icon_svg("icons/chevron-right.svg", 12.0)
-                        .text_color(move || active_theme().muted_foreground),
+                    },
                 );
                 view()
                     .flex_shrink_0()
@@ -602,12 +541,7 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
                 .child(
                     text(commit.short.clone())
                         .flex_shrink_0()
-                        .font_family(move || {
-                            active_theme()
-                                .font_mono
-                                .clone()
-                                .unwrap_or_else(|| SharedString::from(crate::fonts::TERM_FONT))
-                        })
+                        .font_family(mono_font)
                         .tabular_nums()
                         .text_size(text_xs_size)
                         .font_weight(FontWeight::MEDIUM)
@@ -642,12 +576,7 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
         .w_full()
         .h_full()
         .bg(move || active_theme().sidebar)
-        .font_family(move || {
-            active_theme()
-                .font_sans
-                .clone()
-                .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-        })
+        .font_family(sans_font)
         .child(toolbar)
         .child(body)
 }

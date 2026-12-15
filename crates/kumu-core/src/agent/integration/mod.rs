@@ -5,8 +5,8 @@ mod hooks;
 mod permissions;
 mod skills;
 
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, symlink};
+use std::io;
+use std::os::unix::fs::symlink;
 use std::path::{Component, Path, PathBuf};
 
 use jsonc_parser::ParseOptions;
@@ -15,9 +15,7 @@ use serde_json::Value;
 
 pub use cli::{is_hook_notification_body, run_cli};
 pub(crate) use hooks::temporary_path;
-use hooks::{
-    agy_hooks_status, cursor_events, cursor_hook, hook_groups, hooks_status, update_hook_file,
-};
+use hooks::update_hook_file;
 pub use permissions::permissions_supported;
 use permissions::{install_permissions, permissions_status, uninstall_permissions};
 use skills::{install_skills, skills_status, uninstall_skills};
@@ -106,12 +104,7 @@ struct Paths {
 }
 
 fn paths(agent: &str) -> io::Result<Paths> {
-    let home = crate::db::db_path()
-        .parent()
-        .and_then(Path::parent)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| io::Error::other("无法确定用户主目录（HOME 未设置）"))?
-        .to_path_buf();
+    let home = crate::require_home_dir()?;
     // Pi and Oh My Pi load the same extension API. They share one installed
     // module so a common `PI_CODING_AGENT_DIR` cannot make the two
     // registrations fight over a single symlink.
@@ -210,18 +203,7 @@ pub(super) fn notify_status(agent: &str) -> io::Result<Status> {
         let value = root
             .to_serde_value()
             .ok_or_else(|| io::Error::other("无效的 Agent 配置"))?;
-        let hook_state = if agent == "cursor" {
-            let install: Vec<(&'static str, Value)> = cursor_events()
-                .into_iter()
-                .map(|(event, kind)| (event, cursor_hook(kind)))
-                .collect();
-            hooks_status(&value, &install, false)
-        } else if agent == "agy" {
-            agy_hooks_status(&value)
-        } else {
-            hooks_status(&value, &hook_groups(agent), true)
-        };
-        return Ok(hook_state);
+        return Ok(hooks::status(agent, &value));
     }
     let target = paths.assets.join("extension");
     match std::fs::symlink_metadata(&paths.registration) {
@@ -361,34 +343,12 @@ pub fn install(agent: &str) -> io::Result<()> {
 /// Copy this build's extension files atomically into Kumu's managed directory.
 fn write_assets(paths: &Paths, agent: &str) -> io::Result<()> {
     for (relative, contents) in asset_files(agent) {
-        let file = paths.assets.join(relative);
-        let parent = file.parent().expect("asset directory");
-        std::fs::create_dir_all(parent)?;
-        if std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(io::Error::other(format!(
-                "托管扩展文件不应为符号链接：{}",
-                file.display()
-            )));
-        }
-        if std::fs::read_to_string(&file).ok().as_deref() == Some(contents.as_str()) {
-            continue;
-        }
-        let temporary = temporary_path(&file);
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&temporary)?;
-        let result = (|| {
-            out.write_all(contents.as_bytes())?;
-            out.sync_all()?;
-            drop(out);
-            std::fs::rename(&temporary, &file)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result?;
+        crate::write_file_atomic(
+            &paths.assets.join(relative),
+            &contents,
+            0o644,
+            "托管扩展文件不应为符号链接",
+        )?;
     }
     Ok(())
 }
@@ -413,7 +373,7 @@ pub fn refresh_installed() {
 
 /// Bring Kumu's own extension files up to date at startup, for an agent whose
 /// registration already points at them.
-pub fn refresh_native() {
+fn refresh_native() {
     for agent in ["opencode", "pi", "omp"] {
         let Ok(paths) = paths(agent) else {
             continue;
@@ -514,22 +474,19 @@ mod tests {
         notification_message, notification_status, session_id, session_sequence, status_sequence,
         title_sequence,
     };
-    use super::hooks::{MARKER, agy_hook, edit_hooks};
+    use super::hooks::{MARKER, agy_hook, cursor_hook, edit_hooks, hook_groups};
     use super::*;
     use crate::agent::status::{AgentState, AttentionKind, StatusSignal};
 
     #[test]
     fn a_conversation_id_travels_as_a_silent_osc() {
-        assert_eq!(
-            session_sequence("codex", "abc-1", None).as_deref(),
-            Some("\x1b]777;notify;codex;kumu-session:abc-1\x07")
-        );
+        assert_eq!(session_sequence("codex", "abc-1", None), None);
         assert_eq!(
             session_sequence("codex", "abc-1", Some("tok99")).as_deref(),
             Some("\x1b]777;notify;codex;kumu-session:tok99:abc-1\x07")
         );
-        assert!(session_sequence("codex", "a;b", None).is_none());
-        assert!(session_sequence("codex", "a\x07b", None).is_none());
+        assert!(session_sequence("codex", "a;b", Some("tok99")).is_none());
+        assert!(session_sequence("codex", "a\x07b", Some("tok99")).is_none());
         assert!(session_sequence("codex", "--yolo", Some("tok99")).is_none());
     }
 
@@ -576,10 +533,6 @@ mod tests {
         );
         assert_eq!(
             notification_status("claude", "input", None),
-            Some(StatusSignal::Waiting(AttentionKind::Input))
-        );
-        assert_eq!(
-            notification_status("claude", "ask", None),
             Some(StatusSignal::Waiting(AttentionKind::Input))
         );
         assert_eq!(notification_status("claude", "session", None), None);
@@ -792,7 +745,7 @@ mod tests {
             .expect("valid jsonc")
             .to_serde_value()
             .expect("value");
-        assert_eq!(agy_hooks_status(&parsed), Status::Registered);
+        assert_eq!(hooks::status("agy", &parsed), Status::Registered);
 
         let removed = edit_hooks(&registered, "agy", true).expect("remove");
         assert!(!removed.contains(MARKER), "{removed}");
@@ -803,7 +756,7 @@ mod tests {
             .expect("valid jsonc")
             .to_serde_value()
             .expect("value");
-        assert_eq!(agy_hooks_status(&parsed_removed), Status::Missing);
+        assert_eq!(hooks::status("agy", &parsed_removed), Status::Missing);
     }
 
     #[test]
@@ -815,14 +768,14 @@ mod tests {
                 "Stop": [agy_hook("complete")],
             }
         });
-        assert_eq!(agy_hooks_status(&disabled), Status::NeedsRepair);
+        assert_eq!(hooks::status("agy", &disabled), Status::NeedsRepair);
 
         let repaired = edit_hooks(&disabled.to_string(), "agy", false).expect("repair");
         let parsed = CstRootNode::parse(&repaired, &ParseOptions::default())
             .expect("valid json")
             .to_serde_value()
             .expect("value");
-        assert_eq!(agy_hooks_status(&parsed), Status::Registered);
+        assert_eq!(hooks::status("agy", &parsed), Status::Registered);
         assert!(parsed["kumu-notifications"].get("enabled").is_none());
     }
 
@@ -868,15 +821,11 @@ mod tests {
             "Stop": [install[0].1.clone()],
             "Notification": [install[1].1.clone()],
         }});
-        assert_eq!(hooks_status(&value, &install, true), Status::Registered);
+        assert_eq!(hooks::status("grok", &value), Status::Registered);
 
-        let install: Vec<(&'static str, Value)> = cursor_events()
-            .into_iter()
-            .map(|(event, kind)| (event, cursor_hook(kind)))
-            .collect();
         let value = json!({"version": 1, "hooks": {"stop": [cursor_hook("complete")]}});
-        assert_eq!(hooks_status(&value, &install, false), Status::Registered);
-        assert_eq!(hooks_status(&json!({}), &install, false), Status::Missing);
+        assert_eq!(hooks::status("cursor", &value), Status::Registered);
+        assert_eq!(hooks::status("cursor", &json!({})), Status::Missing);
     }
 
     #[test]

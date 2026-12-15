@@ -29,7 +29,7 @@
         "danger.background": "#e06c75",
         "foreground": "#d7dadf",
         "input.border": "#3f4450",
-        "link.foreground": "#62adef",
+        "link": "#62adef",
         "muted.background": "#2f333d",
         "muted.foreground": "#7c828c",
         "popover.background": "#262931",

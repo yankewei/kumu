@@ -91,12 +91,6 @@ pub(super) mod view {
                     .bg(move || warning_color().opacity(0.12))
                     .border_b_1()
                     .border_b_color(move || active_theme().border)
-                    .font_family(move || {
-                        active_theme()
-                            .font_sans
-                            .clone()
-                            .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-                    })
                     .child(
                         text(format!("关闭「{name}」会结束 {pane_count} 个终端。"))
                             .flex_1()
@@ -225,12 +219,6 @@ pub(super) mod view {
                     .bg(move || active_theme().secondary.opacity(0.45))
                     .border_b_1()
                     .border_b_color(move || active_theme().border)
-                    .font_family(move || {
-                        active_theme()
-                            .font_sans
-                            .clone()
-                            .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-                    })
                     .child(scroll().horizontal().flex_1().min_w_0().child(strip))
                     .child(kumu_icon_button(
                         "新建页签 ⌘T",

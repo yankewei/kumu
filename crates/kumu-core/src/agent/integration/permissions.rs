@@ -9,7 +9,7 @@
 //! Only Claude Code is managed: Codex and friends gate the whole shell channel
 //! rather than individual commands, so there is nothing per-command to write.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::CstRootNode;
@@ -41,7 +41,7 @@ pub fn permissions_supported(agent: &str) -> bool {
 }
 
 /// The `Bash(...)` rules Kumu owns, in the order they are written.
-pub fn rules() -> Vec<String> {
+fn rules() -> Vec<String> {
     let mut rules: Vec<String> = ALLOW_EXACT
         .iter()
         .map(|command| format!("Bash({command})"))
@@ -54,27 +54,19 @@ pub fn rules() -> Vec<String> {
     rules
 }
 
-fn settings_path(agent: &str) -> PathBuf {
-    let db = crate::db::db_path();
-    let home = db
-        .parent()
-        .and_then(Path::parent)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| Path::new("/"));
-    let dir = match agent {
-        "claude" => {
-            super::non_empty_env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"))
-        }
-        _ => home.join(".claude"),
+fn settings_path() -> std::io::Result<PathBuf> {
+    let dir = match super::non_empty_env_path("CLAUDE_CONFIG_DIR") {
+        Some(dir) => dir,
+        None => crate::require_home_dir()?.join(".claude"),
     };
-    dir.join("settings.json")
+    Ok(dir.join("settings.json"))
 }
 
-pub fn permissions_status(agent: &str) -> std::io::Result<Status> {
+pub(super) fn permissions_status(agent: &str) -> std::io::Result<Status> {
     if !permissions_supported(agent) {
         return Ok(Status::Missing);
     }
-    let path = settings_path(agent);
+    let path = settings_path()?;
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Status::Missing),
@@ -95,22 +87,22 @@ pub fn permissions_status(agent: &str) -> std::io::Result<Status> {
     Ok(Status::Missing)
 }
 
-pub fn install_permissions(agent: &str) -> std::io::Result<()> {
+pub(super) fn install_permissions(agent: &str) -> std::io::Result<()> {
     if !permissions_supported(agent) {
         return Ok(());
     }
-    edit(agent, false)
+    edit(false)
 }
 
-pub fn uninstall_permissions(agent: &str) -> std::io::Result<()> {
+pub(super) fn uninstall_permissions(agent: &str) -> std::io::Result<()> {
     if !permissions_supported(agent) {
         return Ok(());
     }
-    edit(agent, true)
+    edit(true)
 }
 
-fn edit(agent: &str, remove: bool) -> std::io::Result<()> {
-    let path = settings_path(agent);
+fn edit(remove: bool) -> std::io::Result<()> {
+    let path = settings_path()?;
     edit_config_file(&path, |original| {
         if remove && original.is_none() {
             return Ok(None);

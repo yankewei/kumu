@@ -10,12 +10,11 @@ use super::{
     ArtifactFilter, ArtifactGroup, ArtifactRow, ArtifactsAction, ArtifactsSnapshot, take_mount,
 };
 use crate::artifacts::ArtifactKind;
-use crate::nsh_ui::assets::icon_svg;
 use crate::nsh_ui::components::{
-    ButtonVariant, ControlTone, kumu_button, kumu_icon_button, kumu_segmented_tab,
+    ButtonVariant, kumu_button, kumu_icon_action, kumu_search_box, kumu_segmented_tab,
     kumu_segmented_tabs, meta_text,
 };
-use crate::nsh_ui::theme::{text_sm_size, text_xs_size};
+use crate::nsh_ui::theme::{mono_font, sans_font, text_sm_size, text_xs_size};
 
 #[derive(Clone, Debug, PartialEq, Props)]
 pub(super) struct ArtifactsRootProps {
@@ -42,19 +41,6 @@ fn kind_color(kind: ArtifactKind) -> AdaptiveColor {
         ArtifactKind::Html => active_theme().primary,
         ArtifactKind::Text => active_theme().muted_foreground,
     }
-}
-
-fn icon_action(
-    label: &'static str,
-    icon: &'static str,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    kumu_icon_button(
-        label,
-        icon_svg(icon, 12.0).text_color(move || active_theme().muted_foreground),
-        ControlTone::Default,
-        on_press,
-    )
 }
 
 fn confirm_row(
@@ -145,9 +131,12 @@ fn row_element(
         let tx = tx_external;
         let entry = entry.clone();
         trailing.push(
-            icon_action("在浏览器打开", "icons/external-link.svg", move || {
-                send(&tx, ArtifactsAction::OpenExternal(entry.clone()))
-            })
+            kumu_icon_action(
+                "在浏览器打开",
+                "icons/external-link.svg",
+                false,
+                move || send(&tx, ArtifactsAction::OpenExternal(entry.clone())),
+            )
             .into_element(),
         );
     }
@@ -155,9 +144,12 @@ fn row_element(
         let tx = tx_reveal;
         let dir = dir.clone();
         trailing.push(
-            icon_action("在 Finder 中显示", "icons/folder-open.svg", move || {
-                send(&tx, ArtifactsAction::Reveal(dir.clone()))
-            })
+            kumu_icon_action(
+                "在 Finder 中显示",
+                "icons/folder-open.svg",
+                false,
+                move || send(&tx, ArtifactsAction::Reveal(dir.clone())),
+            )
             .into_element(),
         );
     }
@@ -165,7 +157,7 @@ fn row_element(
         let tx = tx_copy;
         let entry = entry.clone();
         trailing.push(
-            icon_action("复制路径", "icons/copy.svg", move || {
+            kumu_icon_action("复制路径", "icons/copy.svg", false, move || {
                 send(&tx, ArtifactsAction::CopyPath(entry.clone()))
             })
             .into_element(),
@@ -174,7 +166,7 @@ fn row_element(
     {
         let id = id.clone();
         trailing.push(
-            icon_action("移入废纸篓", "icons/trash.svg", move || {
+            kumu_icon_action("移入废纸篓", "icons/trash.svg", false, move || {
                 remove.set(Some(id.clone()))
             })
             .into_element(),
@@ -355,17 +347,17 @@ fn empty_state(loaded: bool, tx: Option<UnboundedSender<ArtifactsAction>>) -> An
                         .flex_1()
                         .min_w_0()
                         .text_size(text_xs_size)
-                        .font_family(move || {
-                            active_theme()
-                                .font_mono
-                                .clone()
-                                .unwrap_or_else(|| SharedString::from(crate::fonts::TERM_FONT))
-                        })
+                        .font_family(mono_font)
                         .text_color(move || active_theme().foreground),
                 )
-                .child(icon_action("复制命令", "icons/copy.svg", move || {
-                    send(&tx, ArtifactsAction::CopyText(EXAMPLE_CMD.to_string()));
-                })),
+                .child(kumu_icon_action(
+                    "复制命令",
+                    "icons/copy.svg",
+                    false,
+                    move || {
+                        send(&tx, ArtifactsAction::CopyText(EXAMPLE_CMD.to_string()));
+                    },
+                )),
         )
         .into_element()
 }
@@ -425,53 +417,20 @@ pub(super) fn ArtifactsRoot(props: ArtifactsRootProps) -> impl IntoElement {
                     )
                 }),
             );
-        let search = view().px_2().pb_1p5().child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .px_2()
-                .h(px(26.0))
-                .rounded(move || active_theme().radius)
-                .border_1()
-                .border_color(move || active_theme().input)
-                .bg(move || active_theme().background)
-                .child(
-                    icon_svg("icons/search.svg", 12.0)
-                        .text_color(move || active_theme().muted_foreground),
-                )
-                .child(
-                    input()
-                        .flex_1()
-                        .placeholder("搜索 artifacts")
-                        .placeholder_color(crate::nsh_ui::theme::placeholder_color)
-                        .text_size(text_xs_size)
-                        .text_color(move || active_theme().foreground)
-                        .value(move || query_draft.get())
-                        .on_change(move |value: &str| {
-                            query_draft.set(value.to_owned());
-                            send(&tx_query, ArtifactsAction::SetQuery(value.to_owned()));
-                        }),
-                )
-                .child(when(
-                    move || !query_draft.get().is_empty(),
-                    move || {
-                        let tx = tx_clear.clone();
-                        view()
-                            .role(AccessibilityRole::Button)
-                            .label("清空搜索")
-                            .app_class("cursor-pointer")
-                            .on_press(move || {
-                                query_draft.set(String::new());
-                                send(&tx, ArtifactsAction::SetQuery(String::new()));
-                            })
-                            .child(
-                                icon_svg("icons/x.svg", 11.0)
-                                    .text_color(move || active_theme().muted_foreground),
-                            )
-                    },
-                )),
-        );
+        let search = view().px_2().pb_1p5().child(kumu_search_box(
+            input()
+                .placeholder("搜索 artifacts")
+                .value(move || query_draft.get())
+                .on_change(move |value: &str| {
+                    query_draft.set(value.to_owned());
+                    send(&tx_query, ArtifactsAction::SetQuery(value.to_owned()));
+                }),
+            move || query_draft.get().is_empty(),
+            move || {
+                query_draft.set(String::new());
+                send(&tx_clear, ArtifactsAction::SetQuery(String::new()));
+            },
+        ));
         let error_banner = dynamic(move || match state.get().error {
             Some(error) => view()
                 .mx_2()
@@ -570,12 +529,7 @@ pub(super) fn ArtifactsRoot(props: ArtifactsRootProps) -> impl IntoElement {
         .w_full()
         .h_full()
         .bg(move || active_theme().sidebar)
-        .font_family(move || {
-            active_theme()
-                .font_sans
-                .clone()
-                .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-        })
+        .font_family(sans_font)
         .child(toolbar)
         .child(body)
 }

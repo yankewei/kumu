@@ -35,15 +35,6 @@ pub(super) fn dispatch_cli(first: &str, rest: &[String]) -> Option<i32> {
         "pane" => Some(pane_cli(rest)),
         "artifact" => Some(super::cli_artifact::artifact_cli(rest)),
         "integration" => Some(super::cli_integration::integration_cli(rest)),
-        // Old agent configs still call `kumu mcp serve`. Answer here instead
-        // of falling through to the GUI, which would open a window during an
-        // agent session.
-        "mcp" => {
-            eprintln!(
-                "kumu: MCP support was removed; run `kumu integration install` to set up the kumu CLI and skills"
-            );
-            Some(2)
-        }
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Some(0)
@@ -285,13 +276,3 @@ pub(super) fn last_lines(text: &str, count: usize) -> String {
 }
 
 const _: () = assert!(crate::control::protocol::DEFAULT_WAIT_TIMEOUT_SECS < 120);
-
-#[cfg(test)]
-mod tests {
-    use super::dispatch_cli;
-
-    #[test]
-    fn retired_mcp_subcommand_exits_with_usage_code_instead_of_launching_gui() {
-        assert_eq!(dispatch_cli("mcp", &["serve".into()]), Some(2));
-    }
-}

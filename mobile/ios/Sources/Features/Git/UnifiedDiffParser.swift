@@ -3,7 +3,6 @@ import Foundation
 public struct DiffFile: Identifiable, Sendable, Equatable {
     public let id: Int
     public let path: String
-    public let oldPath: String?
     public let isBinary: Bool
     public let hunks: [DiffHunk]
 }
@@ -78,7 +77,6 @@ public enum UnifiedDiffParser {
                 files.append(DiffFile(
                     id: files.count,
                     path: path,
-                    oldPath: currentOldPath,
                     isBinary: currentBinary,
                     hunks: currentHunks
                 ))
@@ -151,6 +149,25 @@ public enum UnifiedDiffParser {
 
             if line.hasPrefix("Binary files ") || line == "GIT binary patch" {
                 currentBinary = true
+                continue
+            }
+
+            if line.hasPrefix("--- ") {
+                let raw = String(line.dropFirst(4))
+                if raw != "/dev/null" {
+                    let cleaned = stripPrefix(unquoteGitPath(raw), prefix: "a/")
+                    if currentOldPath == nil { currentOldPath = cleaned }
+                }
+                continue
+            }
+
+            if line.hasPrefix("+++ ") {
+                let raw = String(line.dropFirst(4))
+                if raw != "/dev/null" {
+                    currentPath = stripPrefix(unquoteGitPath(raw), prefix: "b/")
+                } else if currentPath == nil {
+                    currentPath = currentOldPath ?? fallbackPath ?? "unknown"
+                }
                 continue
             }
 

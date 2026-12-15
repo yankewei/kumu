@@ -186,6 +186,29 @@ unsafe extern "C" fn on_write_pty(
 }
 
 // Ghostty invokes effects synchronously on the terminal's owning thread.
+/// Decode a borrowed Ghostty string capped at 4 KiB without splitting UTF-8.
+unsafe fn ghostty_string_lossy(value: GhosttyString) -> String {
+    if value.ptr.is_null() || value.len == 0 {
+        return String::new();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(value.ptr, value.len.min(4096)) };
+    let bytes = if value.len > 4096 {
+        utf8_prefix(bytes)
+    } else {
+        bytes
+    };
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+unsafe fn set_terminal_callback<F>(term: GhosttyTerminal, opt: GhosttyTerminalOption, cb: F) {
+    assert_eq!(
+        std::mem::size_of::<F>(),
+        std::mem::size_of::<*const c_void>()
+    );
+    let ptr = unsafe { std::mem::transmute_copy::<F, *const c_void>(&cb) };
+    unsafe { ghostty_terminal_set(term, opt, ptr) };
+}
+
 unsafe extern "C" fn on_desktop_notification(
     _term: GhosttyTerminal,
     userdata: *mut c_void,
@@ -198,22 +221,11 @@ unsafe extern "C" fn on_desktop_notification(
     let Some(notification) = (unsafe { notification.as_ref() }) else {
         return;
     };
-    let text = |value: GhosttyString| {
-        if value.ptr.is_null() || value.len == 0 {
-            String::new()
-        } else {
-            // Limit untrusted terminal content without splitting a UTF-8 sequence.
-            let bytes = unsafe { std::slice::from_raw_parts(value.ptr, value.len.min(4096)) };
-            let bytes = if value.len > 4096 {
-                utf8_prefix(bytes)
-            } else {
-                bytes
-            };
-            String::from_utf8_lossy(bytes)
-                .chars()
-                .filter(|ch| !ch.is_control() || *ch == '\n')
-                .collect()
-        }
+    let text = |value: GhosttyString| -> String {
+        unsafe { ghostty_string_lossy(value) }
+            .chars()
+            .filter(|ch| !ch.is_control() || *ch == '\n')
+            .collect()
     };
     let shared = unsafe { &mut *(userdata as *mut Shared) };
     if shared.notifications.len() == MAX_NOTIFICATIONS {
@@ -254,22 +266,10 @@ unsafe extern "C" fn on_program_status(
         _ => None,
     };
     let progress = u8::try_from(report.progress).ok().filter(|&p| p <= 100);
-    let borrowed = |value: GhosttyString| -> String {
-        if value.ptr.is_null() || value.len == 0 {
-            return String::new();
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(value.ptr, value.len.min(4096)) };
-        let bytes = if value.len > 4096 {
-            utf8_prefix(bytes)
-        } else {
-            bytes
-        };
-        String::from_utf8_lossy(bytes).into_owned()
-    };
-    let id = borrowed(report.id);
-    let app = borrowed(report.app);
-    let title = borrowed(report.title);
-    let message = borrowed(report.message);
+    let id = unsafe { ghostty_string_lossy(report.id) };
+    let app = unsafe { ghostty_string_lossy(report.app) };
+    let title = unsafe { ghostty_string_lossy(report.title) };
+    let message = unsafe { ghostty_string_lossy(report.message) };
     let shared = unsafe { &mut *(userdata as *mut Shared) };
     let updates = shared
         .program_status_table
@@ -601,49 +601,35 @@ impl Vt {
             .expect("Box::into_raw returned null");
             let userdata = shared.as_ptr() as *const c_void;
             ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_USERDATA, userdata);
-            let hold: GhosttyTerminalRenderHoldFn = Some(on_render_hold);
-            ghostty_terminal_set(
+            set_terminal_callback::<GhosttyTerminalRenderHoldFn>(
                 term,
                 GHOSTTY_TERMINAL_OPT_RENDER_HOLD,
-                std::mem::transmute::<GhosttyTerminalRenderHoldFn, *const c_void>(hold),
+                Some(on_render_hold),
             );
-            let size: GhosttyTerminalSizeFn = Some(on_size);
-            ghostty_terminal_set(
+            set_terminal_callback::<GhosttyTerminalSizeFn>(
                 term,
                 GHOSTTY_TERMINAL_OPT_SIZE,
-                std::mem::transmute::<GhosttyTerminalSizeFn, *const c_void>(size),
+                Some(on_size),
             );
-            let notification: GhosttyTerminalDesktopNotificationFn = Some(on_desktop_notification);
-            ghostty_terminal_set(
+            set_terminal_callback::<GhosttyTerminalDesktopNotificationFn>(
                 term,
                 GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
-                std::mem::transmute::<GhosttyTerminalDesktopNotificationFn, *const c_void>(
-                    notification,
-                ),
+                Some(on_desktop_notification),
             );
-            let program_status: GhosttyTerminalProgramStatusFn = Some(on_program_status);
-            ghostty_terminal_set(
+            set_terminal_callback::<GhosttyTerminalProgramStatusFn>(
                 term,
                 GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS,
-                std::mem::transmute::<GhosttyTerminalProgramStatusFn, *const c_void>(
-                    program_status,
-                ),
+                Some(on_program_status),
             );
-            let semantic_prompt: GhosttyTerminalSemanticPromptFn = Some(on_semantic_prompt);
-            ghostty_terminal_set(
+            set_terminal_callback::<GhosttyTerminalSemanticPromptFn>(
                 term,
                 GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
-                std::mem::transmute::<GhosttyTerminalSemanticPromptFn, *const c_void>(
-                    semantic_prompt,
-                ),
+                Some(on_semantic_prompt),
             );
-            let clipboard_write: GhosttyTerminalClipboardWriteFn = Some(on_clipboard_write);
-            ghostty_terminal_set(
+            set_terminal_callback::<GhosttyTerminalClipboardWriteFn>(
                 term,
                 GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
-                std::mem::transmute::<GhosttyTerminalClipboardWriteFn, *const c_void>(
-                    clipboard_write,
-                ),
+                Some(on_clipboard_write),
             );
             ok(
                 ghostty_terminal_set(
@@ -653,19 +639,15 @@ impl Vt {
                 ),
                 "clipboard_write_max_bytes",
             );
-            let device_attributes: GhosttyTerminalDeviceAttributesFn = Some(on_device_attributes);
-            ghostty_terminal_set(
+            set_terminal_callback::<GhosttyTerminalDeviceAttributesFn>(
                 term,
                 GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
-                std::mem::transmute::<GhosttyTerminalDeviceAttributesFn, *const c_void>(
-                    device_attributes,
-                ),
+                Some(on_device_attributes),
             );
-            let write: GhosttyTerminalWritePtyFn = Some(on_write_pty);
-            ghostty_terminal_set(
+            set_terminal_callback::<GhosttyTerminalWritePtyFn>(
                 term,
                 GHOSTTY_TERMINAL_OPT_WRITE_PTY,
-                std::mem::transmute::<GhosttyTerminalWritePtyFn, *const c_void>(write),
+                Some(on_write_pty),
             );
             ok(
                 ghostty_terminal_set(

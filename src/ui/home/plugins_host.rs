@@ -11,7 +11,6 @@ use crate::plugins::{
     PaneTarget, PluginHost, PluginProject, PluginSpec, SendOutcome, SessionHostTools,
     SessionMutation, SessionOpenRequest,
 };
-use crate::term::KeyInput;
 use crate::theme::KumuTheme;
 
 /// The plugin panel's opening width and the range its divider allows.
@@ -514,21 +513,7 @@ impl KumuApp {
         if !submits_after_paste(shell) {
             return Ok(SendOutcome::Pasted);
         }
-        // A large bracketed paste can keep the TUI busy long enough to swallow
-        // an Enter that arrives in the same read, so submit after it settles.
-        cx.spawn(async move |_, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(120))
-                .await;
-            term.key(KeyInput {
-                key: "enter".into(),
-                key_char: Some("\r".into()),
-                shift: false,
-                control: false,
-                alt: false,
-            });
-        })
-        .detach();
+        Self::schedule_submit_enter(term, cx);
         Ok(SendOutcome::Submitted)
     }
 
@@ -651,40 +636,23 @@ impl KumuApp {
     /// highlighted.
     pub(super) fn render_plugin_button(&self, spec: PluginSpec, cx: &Context<Self>) -> AnyElement {
         let theme = KumuTheme::global(cx);
-        let colors = &theme.colors;
         let active = self.open_plugin == Some(spec.id);
         let hovered = self.hovered_plugin_tooltip == Some(spec.id);
-        let background = if active {
-            colors.accent
-        } else {
-            colors.transparent
-        };
-        let hover_bg = colors.accent.opacity(0.5);
-        let foreground = if active {
-            colors.link
-        } else {
-            colors.muted_foreground
-        };
-        let icon = spec.icon;
         let plugin_id = spec.id;
-        let plugin_title = spec.title;
         let unread = spec.id == crate::plugins::artifacts::ID
             && self
                 .plugin_project(cx)
                 .is_some_and(|project| self.artifact_unread.contains(&project.id));
-        let mut button = div()
-            .id(SharedString::from(format!("plugin-toggle-{}", spec.id)))
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(24.))
-            .h(px(24.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .bg(background)
-            .hover(move |style| style.bg(hover_bg))
-            .on_hover(cx.listener(move |this, is_hovered: &bool, _, cx| {
+        crate::ui::titlebar::titlebar_icon_button(
+            format!("plugin-toggle-{}", spec.id),
+            spec.icon,
+            active,
+            hovered,
+            spec.title,
+            true,
+            (unread && !active).then_some((3.0, 5.0)),
+            theme,
+            cx.listener(move |this, is_hovered: &bool, _, cx| {
                 let next = if *is_hovered {
                     Some(plugin_id)
                 } else if this.hovered_plugin_tooltip == Some(plugin_id) {
@@ -696,49 +664,12 @@ impl KumuApp {
                     this.hovered_plugin_tooltip = next;
                     cx.notify();
                 }
-            }))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, window, cx| {
+            }),
+            cx.listener(move |this, _, window, cx| {
                 this.hovered_plugin_tooltip = None;
                 this.toggle_plugin(spec.clone(), window, cx);
-            }))
-            .child(svg().path(icon).size(px(14.)).text_color(foreground));
-        if unread && !active {
-            button = button.child(
-                div()
-                    .absolute()
-                    .top(px(3.))
-                    .right(px(3.))
-                    .size(px(5.))
-                    .rounded(px(3.))
-                    .bg(colors.link),
-            );
-        }
-
-        let mut wrapper = div().relative().child(button);
-        if hovered {
-            wrapper = wrapper.child(
-                deferred(
-                    div()
-                        .absolute()
-                        .top(px(28.))
-                        .right_0()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(theme.radius))
-                        .bg(colors.popover)
-                        .border_1()
-                        .border_color(colors.border)
-                        .shadow_md()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(colors.popover_foreground)
-                        .child(plugin_title),
-                )
-                .with_priority(1),
-            );
-        }
-        wrapper.into_any_element()
+            }),
+        )
     }
 
     /// Other worktrees of the repository `project` belongs to, so the sessions

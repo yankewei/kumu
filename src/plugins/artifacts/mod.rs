@@ -23,13 +23,12 @@ use gpui::{
     App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription,
     Task, Window, div,
 };
-use nsh_platform_gpui::{AppOptions, AppView, Root};
+use nsh_platform_gpui::{AppView, Root};
 
 use self::sheet::ArtifactSheet;
 use super::{ActiveSheet, PaneTarget, Plugin, PluginHost, PluginProject};
 use crate::artifacts::{self, Artifact, ArtifactKind};
-use crate::nsh_ui::mount::MountRegistry;
-use crate::nsh_ui::theme::{appearance, nsh_theme};
+use crate::nsh_ui::mount::{MountRegistry, mount_nsh_view, sync_nsh_view_theme};
 use crate::theme::KumuTheme;
 
 /// Plugin registry id and the key the title-bar button uses.
@@ -66,7 +65,6 @@ pub(super) struct ArtifactRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ArtifactGroup {
-    pub(super) key: String,
     pub(super) title: String,
     pub(super) meta: String,
     pub(super) current: bool,
@@ -171,32 +169,20 @@ impl Plugin for ArtifactsPanel {
             actions_tx,
         });
 
-        let kumu_theme = KumuTheme::global(cx);
-        let initial_theme = nsh_theme(kumu_theme);
-        let initial_appearance = appearance(kumu_theme.mode);
-        let app_view = cx.new(|cx| {
-            let options = AppOptions {
-                title: "Kumu Artifacts".to_owned(),
-                ..Default::default()
-            };
-            let view = AppView::new(options, window, cx);
-            view.set_theme(Some(initial_theme), cx);
-            view.set_appearance(initial_appearance, cx);
-            view.load(nsh_platform_gpui::App::Rust(
-                Root::new::<view::ArtifactsRoot>(move || view::ArtifactsRootProps {
-                    mount_id: mount_id.into(),
-                }),
-            ));
-            view
-        });
+        let theme = KumuTheme::global(cx).clone();
+        let app_view = mount_nsh_view(
+            "Kumu Artifacts",
+            false,
+            Root::new::<view::ArtifactsRoot>(move || view::ArtifactsRootProps {
+                mount_id: mount_id.into(),
+            }),
+            &theme,
+            window,
+            cx,
+        );
 
         let theme_sub = cx.observe_global::<KumuTheme>(|panel: &mut Self, cx| {
-            let kumu_theme = KumuTheme::global(cx);
-            let (mapped, mode) = (nsh_theme(kumu_theme), appearance(kumu_theme.mode));
-            panel.app_view.update(cx, |view, cx| {
-                view.set_theme(Some(mapped), cx);
-                view.set_appearance(mode, cx);
-            });
+            sync_nsh_view_theme(&panel.app_view, &KumuTheme::global(cx).clone(), cx);
         });
 
         let actions_task = cx.spawn_in(window, async move |this, cx| {
@@ -455,13 +441,7 @@ impl Render for ArtifactsPanel {
 
 /// Build the full-window reading sheet for `artifact`. Shared by the drawer
 /// and by `kumu artifact open` control requests, which have no panel mounted.
-pub fn reading_sheet(
-    artifact: Artifact,
-    on_close: std::rc::Rc<CloseFn>,
-    window: &mut Window,
-    cx: &mut App,
-) -> ActiveSheet {
-    let view = cx.new(|cx| ArtifactSheet::new(artifact, on_close, cx));
+fn activate_sheet(view: Entity<ArtifactSheet>, window: &mut Window, cx: &mut App) -> ActiveSheet {
     view.update(cx, |sheet, cx| sheet.ensure_nsh_mounted(window, cx));
     let dismiss = {
         let weak = view.downgrade();
@@ -470,6 +450,16 @@ pub fn reading_sheet(
         }
     };
     ActiveSheet::new(view.into(), dismiss)
+}
+
+pub fn reading_sheet(
+    artifact: Artifact,
+    on_close: std::rc::Rc<CloseFn>,
+    window: &mut Window,
+    cx: &mut App,
+) -> ActiveSheet {
+    let view = cx.new(|cx| ArtifactSheet::new(artifact, on_close, cx));
+    activate_sheet(view, window, cx)
 }
 
 /// Build an in-memory Markdown reading sheet without writing to disk.
@@ -481,14 +471,7 @@ pub fn inline_markdown_sheet(
     cx: &mut App,
 ) -> ActiveSheet {
     let view = cx.new(|cx| ArtifactSheet::new_inline_markdown(title, body, on_close, cx));
-    view.update(cx, |sheet, cx| sheet.ensure_nsh_mounted(window, cx));
-    let dismiss = {
-        let weak = view.downgrade();
-        move |cx: &mut App| {
-            let _ = weak.update(cx, |sheet, _| sheet.request_close());
-        }
-    };
-    ActiveSheet::new(view.into(), dismiss)
+    activate_sheet(view, window, cx)
 }
 
 fn pane_key(pane: &PaneTarget) -> Option<String> {
@@ -565,7 +548,6 @@ pub(super) fn group_artifacts(
             parts.push("已结束".to_string());
         }
         let group = by_key.entry(key.clone()).or_insert_with(|| ArtifactGroup {
-            key,
             title,
             meta: parts.join(" · "),
             current,

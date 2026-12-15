@@ -921,21 +921,13 @@ impl KumuApp {
                 }
             }
         }
-        if !switched_panes.is_empty() {
+        let reset_panes: Vec<PaneId> = switched_panes.into_iter().chain(removed_panes).collect();
+        if !reset_panes.is_empty() {
             let workspace = self.workspace.read(cx);
-            for pane in &switched_panes {
+            for pane in &reset_panes {
                 workspace.reset_terminal_program_status(pane.0);
             }
-            for pane in switched_panes {
-                self.sync_pane_agent_status(pane, cx);
-            }
-        }
-        if !removed_panes.is_empty() {
-            let workspace = self.workspace.read(cx);
-            for pane in &removed_panes {
-                workspace.reset_terminal_program_status(pane.0);
-            }
-            for pane in removed_panes {
+            for pane in reset_panes {
                 self.sync_pane_agent_status(pane, cx);
             }
         }
@@ -945,10 +937,6 @@ impl KumuApp {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "agents_formal_verify.rs"]
-mod formal_verify;
 
 #[cfg(test)]
 mod tests {

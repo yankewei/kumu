@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use gpui::{AppContext, Context, Entity, Subscription, Task, Window};
+use gpui::{Context, Entity, Subscription, Task, Window};
 use nsh_base::{
     Anchor, ToastManager, ToastMotion, ToastOptions, ToastTransitionStatus, theme as active_theme,
     toast, toast_stack,
@@ -21,11 +21,11 @@ use nsh_base::{
 use nsh_core::element::AccessibilityRole;
 use nsh_core::prelude::*;
 use nsh_core::time::now;
-use nsh_platform_gpui::{AppOptions, AppView, Root};
+use nsh_platform_gpui::{AppView, Root};
 
 use super::assets::icon_svg;
-use super::mount::MountRegistry;
-use super::theme::{TOKEN_LINK, TOKEN_SUCCESS, appearance, kumu_color, nsh_theme, text_xs_size};
+use super::mount::{MountRegistry, mount_nsh_view, sync_nsh_view_theme};
+use super::theme::{link_color, sans_font, success_color, text_xs_size};
 use crate::theme::KumuTheme;
 
 const TOAST_STACK_WIDTH: f32 = 336.0;
@@ -106,8 +106,8 @@ pub enum ToastHostEvent {
 
 fn tone_color(tone: ToastTone) -> AdaptiveColor {
     match tone {
-        ToastTone::Info => kumu_color(TOKEN_LINK, |t| t.primary),
-        ToastTone::Success => kumu_color(TOKEN_SUCCESS, |t| t.primary),
+        ToastTone::Info => link_color(),
+        ToastTone::Success => success_color(),
         ToastTone::Error => active_theme().destructive,
     }
 }
@@ -121,21 +121,16 @@ fn tone_icon(tone: ToastTone) -> &'static str {
 }
 
 /// Mount an NSH `toast_stack` inside any NSH component, fed by `cmd_rx`.
-pub fn render_toast_stack(
-    cmd_rx: Option<UnboundedReceiver<ToastCommand>>,
-    placement: Anchor,
-    on_event: Option<UnboundedSender<ToastHostEvent>>,
-) -> impl IntoElement {
+pub fn render_toast_stack(cmd_rx: Option<UnboundedReceiver<ToastCommand>>) -> impl IntoElement {
     view()
         .absolute()
         .top_3()
         .right_3()
-        .child(render_toast_stack_content(cmd_rx, placement, on_event))
+        .child(render_toast_stack_content(cmd_rx, None))
 }
 
 fn render_toast_stack_content(
     cmd_rx: Option<UnboundedReceiver<ToastCommand>>,
-    placement: Anchor,
     on_event: Option<UnboundedSender<ToastHostEvent>>,
 ) -> impl IntoElement {
     let manager = stored(ToastManager::<String, ToastItem>::new(ToastMotion::sonner()));
@@ -235,7 +230,7 @@ fn render_toast_stack_content(
     }
 
     toast_stack()
-        .placement(placement)
+        .placement(Anchor::TopRight)
         .on_expanded_change(move |is_expanded: &bool| expanded.set(*is_expanded))
         .w(px(TOAST_STACK_WIDTH))
         .child(each(
@@ -285,12 +280,7 @@ fn render_toast_stack_content(
                     .border_1()
                     .border_color(move || active_theme().border)
                     .shadow_lg()
-                    .font_family(move || {
-                        active_theme()
-                            .font_sans
-                            .clone()
-                            .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-                    })
+                    .font_family(sans_font)
                     .child(view().pt_0p5().flex_shrink_0().child(
                         icon_svg(tone_icon(tone), 14.0).text_color(move || tone_color(tone)),
                     ))
@@ -355,7 +345,6 @@ fn render_toast_stack_content(
 struct ToastOverlayMount {
     cmd_rx: UnboundedReceiver<ToastCommand>,
     event_tx: UnboundedSender<ToastHostEvent>,
-    placement: Anchor,
 }
 
 static OVERLAY_MOUNTS: MountRegistry<ToastOverlayMount> = MountRegistry::new();
@@ -368,14 +357,14 @@ struct ToastOverlayRootProps {
 #[component]
 fn ToastOverlayRoot(props: ToastOverlayRootProps) -> impl IntoElement {
     let mount = OVERLAY_MOUNTS.take(props.mount_id.get_untracked());
-    let (cmd_rx, event_tx, placement) = match mount {
-        Some(m) => (Some(m.cmd_rx), Some(m.event_tx), m.placement),
-        None => (None, None, Anchor::TopRight),
+    let (cmd_rx, event_tx) = match mount {
+        Some(m) => (Some(m.cmd_rx), Some(m.event_tx)),
+        None => (None, None),
     };
     view()
         .w_full()
         .p(px(TOAST_OVERLAY_PAD))
-        .child(render_toast_stack_content(cmd_rx, placement, event_tx))
+        .child(render_toast_stack_content(cmd_rx, event_tx))
 }
 
 /// GPUI-level foreground toast overlay owned by `KumuApp`.
@@ -402,7 +391,6 @@ impl Drop for ToastOverlay {
 
 impl ToastOverlay {
     pub fn new<V: 'static>(
-        placement: Anchor,
         theme: &KumuTheme,
         window: &mut Window,
         cx: &mut Context<V>,
@@ -410,30 +398,18 @@ impl ToastOverlay {
     ) -> Self {
         let (cmd_tx, cmd_rx) = unbounded::<ToastCommand>();
         let (event_tx, mut event_rx) = unbounded::<ToastHostEvent>();
-        let mount_id = OVERLAY_MOUNTS.register(ToastOverlayMount {
-            cmd_rx,
-            event_tx,
-            placement,
-        });
+        let mount_id = OVERLAY_MOUNTS.register(ToastOverlayMount { cmd_rx, event_tx });
 
-        let mapped = nsh_theme(theme);
-        let mode = appearance(theme.mode);
-        let app_view = cx.new(|cx| {
-            let options = AppOptions {
-                title: "Kumu Toasts".to_owned(),
-                transparent: true,
-                ..Default::default()
-            };
-            let view = AppView::new(options, window, cx);
-            view.set_theme(Some(mapped), cx);
-            view.set_appearance(mode, cx);
-            view.load(nsh_platform_gpui::App::Rust(Root::new::<ToastOverlayRoot>(
-                move || ToastOverlayRootProps {
-                    mount_id: mount_id.into(),
-                },
-            )));
-            view
-        });
+        let app_view = mount_nsh_view(
+            "Kumu Toasts",
+            true,
+            Root::new::<ToastOverlayRoot>(move || ToastOverlayRootProps {
+                mount_id: mount_id.into(),
+            }),
+            theme,
+            window,
+            cx,
+        );
 
         let visible = Rc::new(Cell::new(false));
         let overlay_height = Rc::new(Cell::new(0.0_f32));
@@ -504,11 +480,7 @@ impl ToastOverlay {
     }
 
     pub fn sync_theme(&self, theme: &KumuTheme, cx: &mut gpui::App) {
-        let (mapped, mode) = (nsh_theme(theme), appearance(theme.mode));
-        self.app_view.update(cx, |view, cx| {
-            view.set_theme(Some(mapped), cx);
-            view.set_appearance(mode, cx);
-        });
+        sync_nsh_view_theme(&self.app_view, theme, cx);
     }
 
     /// Overlay `(width, height)` in pixels while at least one toast is active.
@@ -537,11 +509,7 @@ mod tests {
     fn toast_overlay_emits_visibility_clicks_and_dismisses_headlessly() {
         let (cmd_tx, cmd_rx) = unbounded::<ToastCommand>();
         let (event_tx, mut event_rx) = unbounded::<ToastHostEvent>();
-        let mount_id = OVERLAY_MOUNTS.register(ToastOverlayMount {
-            cmd_rx,
-            event_tx,
-            placement: Anchor::TopRight,
-        });
+        let mount_id = OVERLAY_MOUNTS.register(ToastOverlayMount { cmd_rx, event_tx });
         let root =
             nsh_core::element::Root::new::<ToastOverlayRoot>(move || ToastOverlayRootProps {
                 mount_id: mount_id.into(),

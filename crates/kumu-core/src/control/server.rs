@@ -20,12 +20,6 @@ use super::{
     socket_owner,
 };
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-    #[cfg(target_os = "macos")]
-    fn getpeereid(fd: i32, euid: *mut u32, egid: *mut u32) -> i32;
-}
-
 /// Keeps the control socket alive. Dropping it stops the accept loop and
 /// removes the socket, so a closed window leaves nothing for a client to
 /// connect to.
@@ -118,7 +112,7 @@ pub(super) fn start_at(path: PathBuf, commands: UnboundedSender<Command>) -> Opt
         .create(dir)
         .ok()?;
     let dir_meta = std::fs::symlink_metadata(dir).ok()?;
-    let my_uid = unsafe { geteuid() };
+    let my_uid = unsafe { libc::geteuid() };
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() || dir_meta.uid() != my_uid {
         eprintln!(
             "[control] refusing unsafe socket directory {}",
@@ -237,10 +231,10 @@ fn accept_loop(listener: UnixListener, commands: UnboundedSender<Command>, stop:
 fn peer_is_same_user(stream: &UnixStream) -> bool {
     #[cfg(target_os = "macos")]
     {
-        let mut euid: u32 = u32::MAX;
-        let mut egid: u32 = u32::MAX;
-        let ok = unsafe { getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) == 0 };
-        ok && euid == unsafe { geteuid() }
+        let mut euid: libc::uid_t = libc::uid_t::MAX;
+        let mut egid: libc::gid_t = libc::gid_t::MAX;
+        let ok = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) == 0 };
+        ok && euid == unsafe { libc::geteuid() }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -338,17 +332,8 @@ fn failure(error: &ControlError) -> Value {
 
 pub fn ask(commands: &UnboundedSender<Command>, request: Request) -> Result<Value, ControlError> {
     match request {
-        Request::Panes => {
-            let (reply, answer) = mpsc::channel();
-            commands
-                .unbounded_send(Command::Panes { reply })
-                .map_err(|_| unavailable())?;
-            match answer.recv_timeout(REPLY_TIMEOUT) {
-                Ok(Ok(panes)) => Ok(json!({ "panes": panes })),
-                Ok(Err(error)) => Err(error),
-                Err(_) => Err(ControlError::new("timeout", "kumu did not answer")),
-            }
-        }
+        Request::Panes => exchange(commands, |reply| Command::Panes { reply })
+            .map(|panes| json!({ "panes": panes })),
         Request::Read {
             pane,
             from,
@@ -390,22 +375,14 @@ pub fn ask(commands: &UnboundedSender<Command>, request: Request) -> Result<Valu
             agent,
             from,
             prompt,
-        } => {
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let cancel_flag = Arc::clone(&cancelled);
-            let result = exchange(commands, |reply| Command::Split {
-                direction,
-                agent,
-                from,
-                prompt,
-                cancelled: cancel_flag,
-                reply,
-            });
-            if result.is_err() {
-                cancelled.store(true, Ordering::Release);
-            }
-            result
-        }
+        } => exchange_cancellable(commands, REPLY_TIMEOUT, |cancelled, reply| Command::Split {
+            direction,
+            agent,
+            from,
+            prompt,
+            cancelled,
+            reply,
+        }),
         Request::Send {
             pane,
             from,
@@ -443,23 +420,18 @@ pub fn ask(commands: &UnboundedSender<Command>, request: Request) -> Result<Valu
             next,
         } => {
             let clamped = timeout_secs.clamp(1, MAX_WAIT_TIMEOUT_SECS);
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let cancel_flag = Arc::clone(&cancelled);
-            let result =
-                exchange_with_timeout(commands, Duration::from_secs(clamped + 5), |reply| {
-                    Command::Wait {
-                        target: pane,
-                        from,
-                        timeout_secs: clamped,
-                        next,
-                        cancelled: cancel_flag,
-                        reply,
-                    }
-                });
-            if result.is_err() {
-                cancelled.store(true, Ordering::Release);
-            }
-            result
+            exchange_cancellable(
+                commands,
+                Duration::from_secs(clamped + 5),
+                |cancelled, reply| Command::Wait {
+                    target: pane,
+                    from,
+                    timeout_secs: clamped,
+                    next,
+                    cancelled,
+                    reply,
+                },
+            )
         }
         Request::ArtifactPublished {
             from,
@@ -491,6 +463,21 @@ fn exchange<T: Serialize>(
     command: impl FnOnce(Sender<Result<T, ControlError>>) -> Command,
 ) -> Result<Value, ControlError> {
     exchange_with_timeout(commands, REPLY_TIMEOUT, command)
+}
+
+fn exchange_cancellable<T: Serialize>(
+    commands: &UnboundedSender<Command>,
+    timeout: Duration,
+    command: impl FnOnce(Arc<AtomicBool>, Sender<Result<T, ControlError>>) -> Command,
+) -> Result<Value, ControlError> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let result = exchange_with_timeout(commands, timeout, |reply| {
+        command(Arc::clone(&cancelled), reply)
+    });
+    if result.is_err() {
+        cancelled.store(true, Ordering::Release);
+    }
+    result
 }
 
 fn exchange_with_timeout<T: Serialize>(

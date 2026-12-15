@@ -15,13 +15,13 @@ const TEXT_SM: Points = Points(14.0);
 const TEXT_XS: Points = Points(12.0);
 
 /// Custom token names layered on top of shadcn's standard NSH theme tokens.
-pub const TOKEN_ICON_TILE: &str = "kumu-tile";
-pub const TOKEN_LINK: &str = "kumu-link";
-pub const TOKEN_WARNING: &str = "kumu-warning";
-pub const TOKEN_SUCCESS: &str = "kumu-success";
-pub const TOKEN_ACCENT_PILL_BG: &str = "kumu-accent-pill-bg";
-pub const TOKEN_QR_SURFACE: &str = "kumu-qr-surface";
-pub const TOKEN_UI_SCALE: &str = "kumu-ui-scale";
+const TOKEN_ICON_TILE: &str = "kumu-tile";
+const TOKEN_LINK: &str = "kumu-link";
+const TOKEN_WARNING: &str = "kumu-warning";
+const TOKEN_SUCCESS: &str = "kumu-success";
+const TOKEN_ACCENT_PILL_BG: &str = "kumu-accent-pill-bg";
+const TOKEN_QR_SURFACE: &str = "kumu-qr-surface";
+const TOKEN_UI_SCALE: &str = "kumu-ui-scale";
 
 /// Quick desktop color transition used for hover and selection feedback.
 pub const MOTION_QUICK_MS: f32 = 120.0;
@@ -48,9 +48,25 @@ pub fn text_xs_size() -> Points {
 }
 
 /// Reactive lookup of a Kumu custom color token with a fallback semantic token.
-pub fn kumu_color(name: &str, fallback: fn(&nsh_base::Theme) -> AdaptiveColor) -> AdaptiveColor {
+fn kumu_color(name: &str, fallback: fn(&nsh_base::Theme) -> AdaptiveColor) -> AdaptiveColor {
     let t = active_nsh_theme();
     t.color(name).unwrap_or_else(|| fallback(&t))
+}
+
+/// Reactive UI sans font family with system fallback.
+pub fn sans_font() -> nsh_core::prelude::SharedString {
+    active_nsh_theme()
+        .font_sans
+        .clone()
+        .unwrap_or_else(|| nsh_core::prelude::SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
+}
+
+/// Reactive UI monospace font family with terminal font fallback.
+pub fn mono_font() -> nsh_core::prelude::SharedString {
+    active_nsh_theme()
+        .font_mono
+        .clone()
+        .unwrap_or_else(|| nsh_core::prelude::SharedString::from(crate::fonts::TERM_FONT))
 }
 
 /// Reactive semantic link color token.
@@ -75,6 +91,16 @@ pub fn placeholder_color() -> nsh_platform_gpui::Hsla {
 /// Reactive semantic success color token.
 pub fn success_color() -> AdaptiveColor {
     kumu_color(TOKEN_SUCCESS, |t| t.primary)
+}
+
+/// Reactive subtle accent pill background token.
+pub fn accent_pill_bg() -> AdaptiveColor {
+    kumu_color(TOKEN_ACCENT_PILL_BG, |t| t.accent)
+}
+
+/// Reactive icon tile surface token.
+pub fn icon_tile_color() -> AdaptiveColor {
+    kumu_color(TOKEN_ICON_TILE, |t| t.muted)
 }
 
 /// High-contrast white quiet-zone surface reserved for scannable QR codes in

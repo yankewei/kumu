@@ -202,7 +202,7 @@ public struct ArtifactContentResult: Codable, Sendable, Equatable {
 
 public struct ArtifactOpenResult: Codable, Sendable, Equatable {
     public let handleId: String
-    public let port: UInt16
+    public let port: UInt16?
     public let entryPath: String
     public let pathPrefix: String?
     public let cookieName: String

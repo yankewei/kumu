@@ -183,7 +183,7 @@ impl KumuApp {
             .map(|pid| self.recent_closed_picker_items(pid, 3, cx))
             .unwrap_or_default();
         let theme = KumuTheme::global(cx).clone();
-        self.active_agent_picker = Some(ActiveAgentPicker::open(
+        self.active_agent_picker = Some(ActiveAgentPicker::open_picker(
             anchor,
             items,
             recent_sessions,
@@ -404,12 +404,7 @@ impl KumuApp {
             self.focused = focused;
             self.pending_focus = Some(focused);
         }
-        self.workspace
-            .update(cx, |workspace, _cx| workspace.drop_terminal(pane.0));
-        self.panes.remove(&pane);
-        self.native_registry.unregister_pane(pane.0);
-        self.launches.remove(&pane);
-        self.agent_status.remove(&pane);
+        self.teardown_pane(pane, cx);
         if self.zoomed_pane == Some(pane)
             || self
                 .selected

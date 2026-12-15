@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-private enum PaneMode: String, CaseIterable, Identifiable {
+private enum PaneMode: String {
     case terminal
     case artifacts
     case git
@@ -787,34 +787,26 @@ struct TerminalPaneView: View {
     }
 
     private func keyButton(_ label: String, key: String, tint: Color = .primary) -> some View {
-        Button {
+        keyCapsule(label, tint: tint) {
             Haptics.lightTap()
             sendKey(key)
-        } label: {
-            Text(label)
-                .font(.caption.monospaced().weight(.semibold))
-                .foregroundStyle(tint)
-                .frame(minWidth: 30, minHeight: 30)
-                .padding(.horizontal, 8)
-                .background(
-                    KumuTheme.secondarySurface,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(KumuTheme.border, lineWidth: 1)
-                )
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
     }
 
     private func rawKeyButton(_ label: String, bytes: Data, tint: Color = .primary) -> some View {
-        Button {
+        keyCapsule(label, tint: tint) {
             Haptics.lightTap()
             controller.scrollToBottom()
             sendRawBytes(bytes)
-        } label: {
+        }
+    }
+
+    private func keyCapsule(
+        _ label: String,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
             Text(label)
                 .font(.caption.monospaced().weight(.semibold))
                 .foregroundStyle(tint)

@@ -247,14 +247,10 @@ fn dir_is_writable(dir: &Path) -> bool {
     }
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    unsafe extern "C" {
-        fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
-    }
-    const W_OK: std::ffi::c_int = 2;
     let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
         return false;
     };
-    unsafe { access(cpath.as_ptr(), W_OK) == 0 }
+    unsafe { libc::access(cpath.as_ptr(), libc::W_OK) == 0 }
 }
 
 fn resolve_symlink_target(link_path: &Path) -> PathBuf {

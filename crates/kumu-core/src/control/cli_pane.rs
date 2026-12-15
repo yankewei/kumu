@@ -100,18 +100,14 @@ fn pane_wait(args: &[String]) -> i32 {
     let Some(target) = target else {
         return usage_error("name the target pane");
     };
-    let value = match call(&Request::Wait {
+    let result: WaitResult = match call_typed(&Request::Wait {
         pane: pane_target(Some(target)),
         from: caller_pane(),
         timeout_secs,
         next,
     }) {
-        Ok(value) => value,
-        Err(error) => return fail(error),
-    };
-    let result: WaitResult = match serde_json::from_value(value) {
         Ok(result) => result,
-        Err(error) => return runtime_error(&format!("unexpected reply: {error}")),
+        Err(code) => return code,
     };
     if json {
         return print_json(&result);
@@ -147,17 +143,13 @@ fn pane_close(args: &[String]) -> i32 {
     let Some(target) = target else {
         return usage_error("name the target pane");
     };
-    let value = match call(&Request::Close {
+    let result: CloseResult = match call_typed(&Request::Close {
         pane: pane_target(Some(target)),
         from: caller_pane(),
         allow_self,
     }) {
-        Ok(value) => value,
-        Err(error) => return fail(error),
-    };
-    let result: CloseResult = match serde_json::from_value(value) {
         Ok(result) => result,
-        Err(error) => return runtime_error(&format!("unexpected reply: {error}")),
+        Err(code) => return code,
     };
     if json {
         return print_json(&result);
@@ -199,17 +191,13 @@ fn pane_read(args: &[String]) -> i32 {
         }
     }
     let target = pane_target(target);
-    let value = match call(&Request::Read {
+    let mut content: PaneContent = match call_typed(&Request::Read {
         pane: target,
         from: caller_pane(),
         history,
     }) {
-        Ok(value) => value,
-        Err(error) => return fail(error),
-    };
-    let mut content: PaneContent = match serde_json::from_value(value) {
         Ok(content) => content,
-        Err(error) => return runtime_error(&format!("unexpected reply: {error}")),
+        Err(code) => return code,
     };
     if let Some(tail) = tail {
         content.text = last_lines(&content.text, tail);
@@ -303,7 +291,7 @@ fn pane_scroll(args: &[String]) -> i32 {
         ScrollParse::Error(msg) => return usage_error(&msg),
         ScrollParse::Parsed(parsed) => parsed,
     };
-    let value = match call(&Request::Scroll {
+    let result: ScrollResult = match call_typed(&Request::Scroll {
         pane: pane_target(parsed.target),
         from: caller_pane(),
         direction: parsed.direction,
@@ -311,12 +299,8 @@ fn pane_scroll(args: &[String]) -> i32 {
         col: parsed.col,
         row: parsed.row,
     }) {
-        Ok(value) => value,
-        Err(error) => return fail(error),
-    };
-    let result: ScrollResult = match serde_json::from_value(value) {
         Ok(result) => result,
-        Err(error) => return runtime_error(&format!("unexpected reply: {error}")),
+        Err(code) => return code,
     };
     if parsed.json {
         return print_json(&result);
@@ -386,18 +370,14 @@ fn pane_split(args: &[String]) -> i32 {
     {
         return usage_error("--prompt needs text");
     }
-    let value = match call(&Request::Split {
+    let split: SplitResult = match call_typed(&Request::Split {
         direction,
         agent,
         from: caller_pane(),
         prompt,
     }) {
-        Ok(value) => value,
-        Err(error) => return fail(error),
-    };
-    let split: SplitResult = match serde_json::from_value(value) {
         Ok(split) => split,
-        Err(error) => return runtime_error(&format!("unexpected reply: {error}")),
+        Err(code) => return code,
     };
     if json {
         return print_json(&split);
@@ -459,18 +439,14 @@ fn pane_send(args: &[String]) -> i32 {
         }
         words.join(" ")
     };
-    let value = match call(&Request::Send {
+    let send: SendResult = match call_typed(&Request::Send {
         pane: pane_target(Some(target)),
         from: caller_pane(),
         text,
         enter,
     }) {
-        Ok(value) => value,
-        Err(error) => return fail(error),
-    };
-    let send: SendResult = match serde_json::from_value(value) {
         Ok(send) => send,
-        Err(error) => return runtime_error(&format!("unexpected reply: {error}")),
+        Err(code) => return code,
     };
     if json {
         return print_json(&send);
@@ -505,17 +481,13 @@ fn pane_key(args: &[String]) -> i32 {
     let Some(key) = key else {
         return usage_error("give the key to press");
     };
-    let value = match call(&Request::Key {
+    let pane: PaneSummary = match call_typed(&Request::Key {
         pane: pane_target(Some(target)),
         from: caller_pane(),
         key,
     }) {
-        Ok(value) => value,
-        Err(error) => return fail(error),
-    };
-    let pane: PaneSummary = match serde_json::from_value(value) {
         Ok(pane) => pane,
-        Err(error) => return runtime_error(&format!("unexpected reply: {error}")),
+        Err(code) => return code,
     };
     if json {
         return print_json(&pane);
@@ -523,6 +495,12 @@ fn pane_key(args: &[String]) -> i32 {
     println!("{}", summary_line(&pane));
     println!("pressed");
     0
+}
+
+fn call_typed<T: serde::de::DeserializeOwned>(request: &Request) -> Result<T, i32> {
+    let value = call(request).map_err(fail)?;
+    serde_json::from_value(value)
+        .map_err(|error| runtime_error(&format!("unexpected reply: {error}")))
 }
 
 /// The text a heredoc hands to `pane send`.

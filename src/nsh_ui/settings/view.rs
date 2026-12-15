@@ -10,10 +10,7 @@ use nsh_core::prelude::*;
 use super::pages::{
     GeneralPageState, ProvidersPageState, render_general_cards, render_providers_card, send_action,
 };
-use super::{
-    AgentStatusRow, HostEvent, InitialSettingsState, MOUNTS, SettingsAction, SettingsPage,
-    UpdateSnapshot,
-};
+use super::{AgentStatusRow, HostEvent, MOUNTS, SettingsAction, SettingsPage};
 use crate::agent::AGENTS;
 use crate::control::cli_install::CliInstallStatus;
 use crate::nsh_ui::assets::icon_svg;
@@ -203,39 +200,11 @@ fn render_restart_dialog(
 
 #[component]
 pub fn SettingsRoot(props: SettingsRootProps) -> impl IntoElement {
-    let mount = MOUNTS.take(props.mount_id.get_untracked());
-
-    let (initial, events_rx, actions_tx) = match mount {
-        Some(m) => (m.initial, Some(m.events_rx), Some(m.actions_tx)),
-        None => (
-            InitialSettingsState {
-                dark: false,
-                terminal_theme: crate::theme::TerminalTheme::FollowApp,
-                terminal_swatches: super::build_terminal_swatches(
-                    &crate::theme::KumuTheme::load_bundled(),
-                ),
-                font_family: crate::theme::SYSTEM_FONT_FAMILY.to_string(),
-                font_size: crate::theme::DEFAULT_FONT_SIZE as u32,
-                system_fonts: vec![(
-                    crate::theme::SYSTEM_FONT_LABEL.to_string(),
-                    crate::theme::SYSTEM_FONT_FAMILY.to_string(),
-                )],
-                term_font_family: crate::fonts::TERM_FONT.to_string(),
-                term_font_size: crate::theme::DEFAULT_TERM_FONT_SIZE as u32,
-                terminal_fonts: vec![(
-                    format!("{}（内置）", crate::fonts::TERM_FONT),
-                    crate::fonts::TERM_FONT.to_string(),
-                )],
-                notifications_enabled: true,
-                notification_sound: true,
-                auto_resume: true,
-                agent_args: HashMap::new(),
-                updater: UpdateSnapshot::from_status(&crate::updates::UpdateStatus::Idle),
-            },
-            None,
-            None,
-        ),
+    let Some(mount) = MOUNTS.take(props.mount_id.get_untracked()) else {
+        return view().into_element();
     };
+    let (initial, events_rx, actions_tx) =
+        (mount.initial, Some(mount.events_rx), Some(mount.actions_tx));
 
     let page = signal(SettingsPage::Providers);
     let search_query = signal(String::new());
@@ -460,18 +429,10 @@ pub fn SettingsRoot(props: SettingsRootProps) -> impl IntoElement {
         .w_full()
         .h_full()
         .bg(move || active_theme().background)
-        .font_family(move || {
-            active_theme()
-                .font_sans
-                .clone()
-                .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-        })
+        .font_family(crate::nsh_ui::theme::sans_font)
         .child(sidebar)
         .child(right_pane)
         .child(restart_dialog)
-        .child(crate::nsh_ui::toast::render_toast_stack(
-            Some(toast_rx),
-            nsh_base::Anchor::TopRight,
-            None,
-        ))
+        .child(crate::nsh_ui::toast::render_toast_stack(Some(toast_rx)))
+        .into_element()
 }

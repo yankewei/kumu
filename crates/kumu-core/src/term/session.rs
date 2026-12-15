@@ -40,19 +40,13 @@ const MAX_BATCH_TIME: Duration = Duration::from_millis(4);
 /// Bounded capacity of the asynchronous PTY writer queue.
 const PTY_WRITE_QUEUE: usize = 64;
 
-unsafe extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
 fn terminate_process_group(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
-    const SIGHUP: i32 = 1;
-    const SIGKILL: i32 = 9;
     if let Some(pid) = child.process_id()
-        && let Ok(pgid) = i32::try_from(pid)
+        && let Ok(pgid) = libc::pid_t::try_from(pid)
         && pgid > 0
     {
         unsafe {
-            kill(-pgid, SIGHUP);
+            libc::kill(-pgid, libc::SIGHUP);
         }
         // Give the process group a brief window to react to SIGHUP before SIGKILL.
         let deadline = Instant::now() + Duration::from_millis(40);
@@ -63,7 +57,7 @@ fn terminate_process_group(child: &mut Box<dyn portable_pty::Child + Send + Sync
             std::thread::sleep(Duration::from_millis(5));
         }
         unsafe {
-            kill(-pgid, SIGKILL);
+            libc::kill(-pgid, libc::SIGKILL);
         }
     }
     let _ = child.kill();
@@ -1403,6 +1397,36 @@ impl Running {
         }
     }
 
+    fn encode_wheel_mouse(
+        &mut self,
+        lines: isize,
+        x: f32,
+        y: f32,
+        cell_w: f32,
+        cell_h: f32,
+        mods: MouseMods,
+    ) -> Vec<u8> {
+        let button = if lines < 0 {
+            super::vt::MouseButton::WheelUp
+        } else {
+            super::vt::MouseButton::WheelDown
+        };
+        let mut out = Vec::new();
+        for _ in 0..lines.unsigned_abs() {
+            out.extend(self.vt.encode_mouse(MouseInput {
+                action: super::vt::MouseAction::Press,
+                button: Some(button),
+                x,
+                y,
+                cell_w,
+                cell_h,
+                any_pressed: false,
+                mods,
+            }));
+        }
+        out
+    }
+
     fn autoscroll_wait(&self) -> Option<Duration> {
         self.autoscroll
             .map(|state| state.due.saturating_duration_since(Instant::now()))
@@ -1636,24 +1660,7 @@ impl Running {
                     mods,
                 }) => {
                     if self.vt.mouse_tracking() {
-                        let button = if lines < 0 {
-                            super::vt::MouseButton::WheelUp
-                        } else {
-                            super::vt::MouseButton::WheelDown
-                        };
-                        let mut out = Vec::new();
-                        for _ in 0..lines.unsigned_abs() {
-                            out.extend(self.vt.encode_mouse(MouseInput {
-                                action: super::vt::MouseAction::Press,
-                                button: Some(button),
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                any_pressed: false,
-                                mods,
-                            }));
-                        }
+                        let out = self.encode_wheel_mouse(lines, x, y, cell_w, cell_h, mods);
                         self.write_pty(out);
                     } else if self.vt.alt_screen() {
                         let bytes = self.vt.encode_scroll_keys(lines < 0, lines.unsigned_abs());
@@ -1677,24 +1684,8 @@ impl Running {
                         let (cw, ch) = self.vt.cell_pixel_size();
                         let x = f32::from(cell_col) * cw + cw * 0.5;
                         let y = f32::from(cell_row) * ch + ch * 0.5;
-                        let button = if lines < 0 {
-                            super::vt::MouseButton::WheelUp
-                        } else {
-                            super::vt::MouseButton::WheelDown
-                        };
-                        let mut out = Vec::new();
-                        for _ in 0..lines.unsigned_abs() {
-                            out.extend(self.vt.encode_mouse(MouseInput {
-                                action: super::vt::MouseAction::Press,
-                                button: Some(button),
-                                x,
-                                y,
-                                cell_w: cw,
-                                cell_h: ch,
-                                any_pressed: false,
-                                mods: MouseMods::default(),
-                            }));
-                        }
+                        let out =
+                            self.encode_wheel_mouse(lines, x, y, cw, ch, MouseMods::default());
                         self.write_pty(out);
                         ScrollOutcome {
                             moved: None,

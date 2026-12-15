@@ -160,7 +160,6 @@ pub struct SavedProjectTab {
 pub struct SavedWorkspace {
     pub version: u32,
     pub layout: SavedNode,
-    pub focused: u64,
 }
 
 /// Persisted layouts that passed validation.
@@ -973,7 +972,6 @@ mod tests {
                 ],
                 launches: BTreeMap::new(),
             },
-            focused: 4,
         }
     }
 
@@ -1104,7 +1102,6 @@ mod tests {
                     (99, PaneLaunch::new_agent("opencode")),
                 ]),
             },
-            focused: 7,
         };
         let json = serde_json::to_string(&saved).unwrap();
         let restored = SavedWorkspace::restore(&json, |_| true).unwrap();

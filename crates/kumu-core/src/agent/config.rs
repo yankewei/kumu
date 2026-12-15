@@ -23,14 +23,22 @@ pub fn installed(id: &str) -> bool {
 /// not one kumu knows.
 pub fn executable(agent: &str) -> Option<String> {
     Some(match agent {
-        "opencode" => opencode_bin(),
-        "omp" => omp_bin(),
-        "codex" => codex_bin(),
-        "claude" => claude_bin(),
-        "pi" => pi_bin(),
+        "opencode" => resolve_bin(
+            "OPENCODE_BIN",
+            "opencode",
+            &[".opencode/bin/opencode", ".local/bin/opencode"],
+        ),
+        "omp" => resolve_bin("OMP_BIN", "omp", &[".local/bin/omp"]),
+        "codex" => resolve_bin(
+            "CODEX_BIN",
+            "codex",
+            &[".local/bin/codex", ".codex/bin/codex"],
+        ),
+        "claude" => resolve_bin("CLAUDE_BIN", "claude", &[".local/bin/claude"]),
+        "pi" => resolve_bin("PI_BIN", "pi", &[".local/bin/pi", ".npm-global/bin/pi"]),
         "cursor" => cursor_bin(),
-        "grok" => grok_bin(),
-        "agy" => agy_bin(),
+        "grok" => resolve_bin("GROK_BIN", "grok", &[".grok/bin/grok", ".local/bin/grok"]),
+        "agy" => resolve_bin("AGY_BIN", "agy", &[".local/bin/agy"]),
         _ => return None,
     })
 }
@@ -101,72 +109,15 @@ fn first_executable(candidates: &[PathBuf]) -> Option<String> {
         .map(|candidate| candidate.to_string_lossy().into_owned())
 }
 
-fn omp_bin() -> String {
-    non_empty_env("OMP_BIN").unwrap_or_else(|| {
+fn resolve_bin(env_key: &str, name: &str, home_relatives: &[&str]) -> String {
+    non_empty_env(env_key).unwrap_or_else(|| {
         let mut candidates = Vec::new();
         if let Some(home) = non_empty_home() {
-            candidates.push(home.join(".local/bin/omp"));
+            candidates.extend(home_relatives.iter().map(|rel| home.join(rel)));
         }
-        candidates.push(PathBuf::from("/opt/homebrew/bin/omp"));
-        candidates.push(PathBuf::from("/usr/local/bin/omp"));
-        first_executable(&candidates).unwrap_or_else(|| "omp".to_string())
-    })
-}
-
-fn opencode_bin() -> String {
-    non_empty_env("OPENCODE_BIN").unwrap_or_else(|| {
-        let mut candidates = Vec::new();
-        if let Some(home) = non_empty_home() {
-            candidates.push(home.join(".opencode/bin/opencode"));
-            candidates.push(home.join(".local/bin/opencode"));
-        }
-        candidates.push(PathBuf::from("/opt/homebrew/bin/opencode"));
-        candidates.push(PathBuf::from("/usr/local/bin/opencode"));
-        first_executable(&candidates).unwrap_or_else(|| "opencode".to_string())
-    })
-}
-
-/// Resolve the codex executable: env override, then the usual install
-/// locations, then PATH.
-fn codex_bin() -> String {
-    non_empty_env("CODEX_BIN").unwrap_or_else(|| {
-        let mut candidates = Vec::new();
-        if let Some(home) = non_empty_home() {
-            candidates.push(home.join(".local/bin/codex"));
-            candidates.push(home.join(".codex/bin/codex"));
-        }
-        candidates.push(PathBuf::from("/opt/homebrew/bin/codex"));
-        candidates.push(PathBuf::from("/usr/local/bin/codex"));
-        first_executable(&candidates).unwrap_or_else(|| "codex".to_string())
-    })
-}
-
-/// Resolve the `claude` executable: env override, then the usual install
-/// locations, then PATH.
-fn claude_bin() -> String {
-    non_empty_env("CLAUDE_BIN").unwrap_or_else(|| {
-        let mut candidates = Vec::new();
-        if let Some(home) = non_empty_home() {
-            candidates.push(home.join(".local/bin/claude"));
-        }
-        candidates.push(PathBuf::from("/opt/homebrew/bin/claude"));
-        candidates.push(PathBuf::from("/usr/local/bin/claude"));
-        first_executable(&candidates).unwrap_or_else(|| "claude".to_string())
-    })
-}
-
-/// Resolve the `pi` executable: env override, then the usual install
-/// locations, then PATH.
-fn pi_bin() -> String {
-    non_empty_env("PI_BIN").unwrap_or_else(|| {
-        let mut candidates = Vec::new();
-        if let Some(home) = non_empty_home() {
-            candidates.push(home.join(".local/bin/pi"));
-            candidates.push(home.join(".npm-global/bin/pi"));
-        }
-        candidates.push(PathBuf::from("/opt/homebrew/bin/pi"));
-        candidates.push(PathBuf::from("/usr/local/bin/pi"));
-        first_executable(&candidates).unwrap_or_else(|| "pi".to_string())
+        candidates.push(PathBuf::from(format!("/opt/homebrew/bin/{name}")));
+        candidates.push(PathBuf::from(format!("/usr/local/bin/{name}")));
+        first_executable(&candidates).unwrap_or_else(|| name.to_string())
     })
 }
 
@@ -195,38 +146,6 @@ fn cursor_bin() -> String {
         candidates.push(PathBuf::from("/opt/homebrew/bin/cursor-agent"));
         candidates.push(PathBuf::from("/usr/local/bin/cursor-agent"));
         first_executable(&candidates).unwrap_or_else(|| "cursor-agent".to_string())
-    })
-}
-
-/// Resolve the Grok Build executable: env override, then its install
-/// locations, then PATH.
-fn grok_bin() -> String {
-    non_empty_env("GROK_BIN").unwrap_or_else(|| {
-        let mut candidates = Vec::new();
-        if let Some(home) = non_empty_home() {
-            candidates.push(home.join(".grok/bin/grok"));
-            candidates.push(home.join(".local/bin/grok"));
-        }
-        candidates.push(PathBuf::from("/opt/homebrew/bin/grok"));
-        candidates.push(PathBuf::from("/usr/local/bin/grok"));
-        first_executable(&candidates).unwrap_or_else(|| "grok".to_string())
-    })
-}
-
-/// Resolve the Antigravity CLI executable: env override, then its install
-/// locations, then PATH.
-///
-/// The official installer puts `agy` in `~/.local/bin/agy`, and Homebrew
-/// casks land in `/opt/homebrew/bin` or `/usr/local/bin`.
-fn agy_bin() -> String {
-    non_empty_env("AGY_BIN").unwrap_or_else(|| {
-        let mut candidates = Vec::new();
-        if let Some(home) = non_empty_home() {
-            candidates.push(home.join(".local/bin/agy"));
-        }
-        candidates.push(PathBuf::from("/opt/homebrew/bin/agy"));
-        candidates.push(PathBuf::from("/usr/local/bin/agy"));
-        first_executable(&candidates).unwrap_or_else(|| "agy".to_string())
     })
 }
 

@@ -15,26 +15,17 @@
 //! touching `/etc/paths.d` (which requires root); `~/.kumu/bin` still resolves
 //! whenever no system `kumu` binary shadows it.
 
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Where the installed app bundle lives when Kumu is not started from one.
 const INSTALLED_APP_BINARY: &str = "/Applications/Kumu.app/Contents/MacOS/kumu";
 
-pub fn home_dir() -> Option<PathBuf> {
-    crate::db::db_path()
-        .parent()
-        .and_then(Path::parent)
-        .filter(|path| path.is_absolute())
-        .map(Path::to_path_buf)
-}
-
 pub fn bin_dir() -> Option<PathBuf> {
-    home_dir().map(|home| home.join(".kumu/bin"))
+    crate::home_dir().map(|home| home.join(".kumu/bin"))
 }
 
-pub fn cli_path() -> Option<PathBuf> {
+fn cli_path() -> Option<PathBuf> {
     bin_dir().map(|dir| dir.join("kumu"))
 }
 
@@ -86,37 +77,11 @@ pub fn ensure() -> io::Result<PathBuf> {
 }
 
 fn write_shim(path: &Path, script: &str) -> io::Result<()> {
-    if std::fs::read_to_string(path).ok().as_deref() == Some(script) {
-        if !is_executable(path) {
-            set_executable(path)?;
-        }
-        return Ok(());
+    let written = crate::write_file_atomic(path, script, 0o755, "目标路径是符号链接，未覆盖")?;
+    if !written && !is_executable(path) {
+        set_executable(path)?;
     }
-    let parent = path.parent().expect("shim directory");
-    std::fs::create_dir_all(parent)?;
-    // Never write through a symlink someone else may own.
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(io::Error::other(format!(
-            "{} 是符号链接，未覆盖",
-            path.display()
-        )));
-    }
-    let temporary = crate::agent::integration::temporary_path(path);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o755)
-        .open(&temporary)?;
-    let result: io::Result<()> = (|| {
-        file.write_all(script.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    Ok(())
 }
 
 fn is_executable(path: &Path) -> bool {

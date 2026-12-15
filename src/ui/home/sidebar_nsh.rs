@@ -95,7 +95,7 @@ pub(super) mod view {
     use crate::agent::AgentState;
     use crate::nsh_ui::assets::icon_svg;
     use crate::nsh_ui::components::{
-        ControlTone, kumu_icon_button, kumu_list_button, kumu_tooltip, meta_text,
+        ControlTone, agent_state_color, kumu_icon_button, kumu_list_button, kumu_tooltip, meta_text,
     };
     use crate::nsh_ui::theme::{link_color, success_color, text_xs_size, warning_color};
 
@@ -105,50 +105,14 @@ pub(super) mod view {
         }
     }
 
-    fn agent_state_color(state: Option<AgentState>) -> AdaptiveColor {
-        match state {
-            Some(AgentState::Running) => link_color(),
-            Some(AgentState::Waiting) => warning_color(),
-            Some(AgentState::Completed) => success_color(),
-            Some(AgentState::Failed) => active_theme().destructive,
-            None => active_theme().muted_foreground,
-        }
-    }
-
     fn agent_status_glyph(state: Option<AgentState>) -> AnyElement {
-        let color = move || agent_state_color(state);
-        let glyph: AnyElement = match state {
-            Some(AgentState::Running) => icon_svg("icons/loader-circle.svg", 12.0)
-                .app_class("animate-spin")
-                .text_color(color)
-                .into_element(),
-            Some(AgentState::Waiting) => view()
-                .w(px(7.0))
-                .h(px(7.0))
-                .rounded(px(3.5))
-                .bg(color)
-                .into_element(),
-            Some(AgentState::Completed) => icon_svg("icons/check.svg", 12.0)
-                .text_color(color)
-                .into_element(),
-            Some(AgentState::Failed) => icon_svg("icons/triangle-alert.svg", 12.0)
-                .text_color(color)
-                .into_element(),
-            None => view()
-                .w(px(7.0))
-                .h(px(7.0))
-                .rounded(px(3.5))
-                .border(px(1.5))
-                .border_color(color)
-                .into_element(),
-        };
         view()
             .w(px(12.0))
             .h(px(12.0))
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .child(glyph)
+            .child(crate::nsh_ui::components::agent_status_glyph(state, 12.0))
             .into_element()
     }
 
@@ -840,12 +804,6 @@ pub(super) mod view {
             .w_full()
             .h_full()
             .bg(move || active_theme().sidebar)
-            .font_family(move || {
-                active_theme()
-                    .font_sans
-                    .clone()
-                    .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-            })
             .child(middle)
             .child(footer)
     }

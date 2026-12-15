@@ -1409,11 +1409,9 @@ fn resolve_project_pick(projects: &[Project], path: &str) -> ProjectPick {
     if let Some(id) = project_for_path(projects, Path::new(path)) {
         return ProjectPick::Existing(id);
     }
-    let name = std::path::Path::new(path)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string());
-    ProjectPick::New { name }
+    ProjectPick::New {
+        name: directory_name(Path::new(path)),
+    }
 }
 
 /// The project that already points at `path`, comparing canonical paths so a

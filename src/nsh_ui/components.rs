@@ -15,9 +15,10 @@ use nsh_core::prelude::*;
 
 use super::assets::{asset_src, icon_svg};
 use super::theme::{
-    MOTION_QUICK_MS, TOKEN_ACCENT_PILL_BG, TOKEN_LINK, kumu_color, placeholder_color, text_sm_size,
-    text_xs_size,
+    MOTION_QUICK_MS, accent_pill_bg, link_color, placeholder_color, success_color, text_sm_size,
+    text_xs_size, warning_color,
 };
+use crate::agent::AgentState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -189,14 +190,38 @@ pub fn kumu_icon_button(
         .on_press(on_press);
 
     let button = match tone {
-        ControlTone::Default => button.hover(|s| s.bg(move || theme().accent.opacity(0.5))),
+        ControlTone::Default | ControlTone::Pane => {
+            button.hover(|s| s.bg(move || theme().accent.opacity(0.5)))
+        }
         ControlTone::Sidebar => button.hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.5))),
-        ControlTone::Pane => button.hover(|s| s.bg(move || theme().accent.opacity(0.5))),
     };
 
     view()
         .tooltip(kumu_tooltip(label))
         .child(button.child(icon))
+}
+
+/// Compact 12px icon button used by plugin toolbars, with an optional primary
+/// tint for an active affordance.
+pub fn kumu_icon_action(
+    label: &'static str,
+    icon: &'static str,
+    tinted: bool,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let color = move || {
+        if tinted {
+            theme().primary
+        } else {
+            theme().muted_foreground
+        }
+    };
+    kumu_icon_button(
+        label,
+        icon_svg(icon, 12.0).text_color(color),
+        ControlTone::Default,
+        on_press,
+    )
 }
 
 /// Styled row command used for navigation and selectable rows in the sidebar
@@ -315,6 +340,48 @@ pub fn kumu_segmented_tab(
         ))
 }
 
+/// Shared search field frame: leading search glyph, input, and a clear
+/// affordance that appears while the field has text.
+pub fn kumu_search_box(
+    input: Input,
+    is_empty: impl Fn() -> bool + Copy + 'static,
+    on_clear: impl Fn() + 'static,
+) -> View {
+    let on_clear = std::rc::Rc::new(on_clear);
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .h(px(26.0))
+        .rounded(move || theme().radius)
+        .border_1()
+        .border_color(move || theme().input)
+        .bg(move || theme().background)
+        .child(icon_svg("icons/search.svg", 12.0).text_color(move || theme().muted_foreground))
+        .child(
+            input
+                .flex_1()
+                .placeholder_color(placeholder_color)
+                .text_size(text_xs_size)
+                .text_color(move || theme().foreground),
+        )
+        .child(when(
+            move || !is_empty(),
+            move || {
+                let on_clear = std::rc::Rc::clone(&on_clear);
+                view()
+                    .role(AccessibilityRole::Button)
+                    .label("清空搜索")
+                    .app_class("cursor-pointer")
+                    .on_press(move || on_clear())
+                    .child(
+                        icon_svg("icons/x.svg", 11.0).text_color(move || theme().muted_foreground),
+                    )
+            },
+        ))
+}
+
 /// Styled Kumu single-line input over `nsh_base::input()`.
 pub fn kumu_input(placeholder: impl IntoReactive<String>) -> Input {
     input()
@@ -345,10 +412,7 @@ pub fn pill(label: impl IntoReactive<SharedString>, tone: PillTone) -> View {
     type ColorFn = fn() -> AdaptiveColor;
     let (bg, fg): (ColorFn, ColorFn) = match tone {
         PillTone::Neutral => (|| theme().muted, || theme().muted_foreground),
-        PillTone::Accent => (
-            || kumu_color(TOKEN_ACCENT_PILL_BG, |t| t.accent),
-            || kumu_color(TOKEN_LINK, |t| t.accent_foreground),
-        ),
+        PillTone::Accent => (accent_pill_bg, link_color),
     };
     view()
         .px_2()
@@ -418,6 +482,79 @@ pub fn kumu_agent_logo(id: &str, logo: Option<&'static str>) -> AnyElement {
         .border_color(move || accent.opacity(0.35))
         .child(glyph)
         .into_element()
+}
+
+/// Semantic color for an agent's active state (or muted for idle/`None`).
+pub fn agent_state_color(state: Option<AgentState>) -> AdaptiveColor {
+    match state {
+        Some(AgentState::Running) => link_color(),
+        Some(AgentState::Waiting) => warning_color(),
+        Some(AgentState::Completed) => success_color(),
+        Some(AgentState::Failed) => theme().destructive,
+        None => theme().muted_foreground,
+    }
+}
+
+/// Compact status glyph (spinner / dot / check / warning / idle ring).
+pub fn agent_status_glyph(state: Option<AgentState>, icon_size: f32) -> AnyElement {
+    let color = move || agent_state_color(state);
+    let dot_size = if icon_size <= 11.0 { 6.0 } else { 7.0 };
+    match state {
+        Some(AgentState::Running) => icon_svg("icons/loader-circle.svg", icon_size)
+            .app_class("animate-spin")
+            .text_color(color)
+            .into_element(),
+        Some(AgentState::Waiting) => view()
+            .w(px(dot_size))
+            .h(px(dot_size))
+            .rounded(px(dot_size * 0.5))
+            .bg(color)
+            .into_element(),
+        Some(AgentState::Completed) => icon_svg("icons/check.svg", icon_size)
+            .text_color(color)
+            .into_element(),
+        Some(AgentState::Failed) => icon_svg("icons/triangle-alert.svg", icon_size)
+            .text_color(color)
+            .into_element(),
+        None => view()
+            .w(px(dot_size))
+            .h(px(dot_size))
+            .rounded(px(dot_size * 0.5))
+            .border(px(1.5))
+            .border_color(color)
+            .into_element(),
+    }
+}
+
+/// Tinted agent status badge used in pane headers and the command palette.
+pub fn agent_status_badge(
+    state: AgentState,
+    height: f32,
+    icon_size: f32,
+    tint: f32,
+    unseen: bool,
+) -> AnyElement {
+    let color = move || agent_state_color(Some(state));
+    let mut badge = view()
+        .flex_row()
+        .flex_shrink_0()
+        .h(px(height))
+        .gap_1()
+        .px_1p5()
+        .items_center()
+        .rounded(move || theme().radius)
+        .bg(move || color().opacity(tint))
+        .child(agent_status_glyph(Some(state), icon_size))
+        .child(
+            text(state.label())
+                .text_size(text_xs_size)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color),
+        );
+    if unseen {
+        badge = badge.border_1().border_color(color);
+    }
+    badge.into_element()
 }
 
 /// Styled Kumu hover tooltip built over `nsh_base::tooltip()`.

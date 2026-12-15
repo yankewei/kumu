@@ -18,17 +18,16 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render, Styled,
-    Subscription, Task, Window, div,
+    App, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription,
+    Task, Window, div,
 };
-use nsh_platform_gpui::{AppOptions, AppView, Root};
+use nsh_platform_gpui::{AppView, Root};
 
 use super::{PaneTarget, Plugin, PluginHost, PluginProject, SessionMutation, SessionOpenRequest};
 use crate::agent::{AGENTS, AgentState, installed, launch::launch_args};
 use crate::artifacts::{self, Artifact};
 use crate::db::AgentSessionRecord;
-use crate::nsh_ui::mount::MountRegistry;
-use crate::nsh_ui::theme::{appearance, nsh_theme};
+use crate::nsh_ui::mount::{MountRegistry, mount_nsh_view, sync_nsh_view_theme};
 use crate::theme::KumuTheme;
 
 /// Plugin registry id and title-bar key.
@@ -211,32 +210,20 @@ impl Plugin for SessionsPanel {
             actions_tx,
         });
 
-        let kumu_theme = KumuTheme::global(cx);
-        let initial_theme = nsh_theme(kumu_theme);
-        let initial_appearance = appearance(kumu_theme.mode);
-        let app_view = cx.new(|cx| {
-            let options = AppOptions {
-                title: "Kumu Sessions".to_owned(),
-                ..Default::default()
-            };
-            let view = AppView::new(options, window, cx);
-            view.set_theme(Some(initial_theme), cx);
-            view.set_appearance(initial_appearance, cx);
-            view.load(nsh_platform_gpui::App::Rust(
-                Root::new::<view::SessionsRoot>(move || view::SessionsRootProps {
-                    mount_id: mount_id.into(),
-                }),
-            ));
-            view
-        });
+        let theme = KumuTheme::global(cx).clone();
+        let app_view = mount_nsh_view(
+            "Kumu Sessions",
+            false,
+            Root::new::<view::SessionsRoot>(move || view::SessionsRootProps {
+                mount_id: mount_id.into(),
+            }),
+            &theme,
+            window,
+            cx,
+        );
 
         let theme_sub = cx.observe_global::<KumuTheme>(|panel: &mut Self, cx| {
-            let kumu_theme = KumuTheme::global(cx);
-            let (mapped, mode) = (nsh_theme(kumu_theme), appearance(kumu_theme.mode));
-            panel.app_view.update(cx, |view, cx| {
-                view.set_theme(Some(mapped), cx);
-                view.set_appearance(mode, cx);
-            });
+            sync_nsh_view_theme(&panel.app_view, &KumuTheme::global(cx).clone(), cx);
         });
 
         let actions_task = cx.spawn_in(window, async move |this, cx| {
@@ -458,18 +445,11 @@ impl Plugin for SessionsPanel {
             cx.notify();
             return;
         }
-        let artifact_scope_changed = match (&self.project, &project) {
-            (Some(current), Some(next)) => current.id != next.id || current.path != next.path,
-            (None, None) => false,
-            _ => true,
-        };
         self.project = project;
         self.last_snapshot = None;
-        if artifact_scope_changed {
-            self.artifact_gen += 1;
-            self.artifacts.clear();
-            self.scan_artifacts(cx);
-        }
+        self.artifact_gen += 1;
+        self.artifacts.clear();
+        self.scan_artifacts(cx);
         self.push_snapshot(cx);
         cx.notify();
     }

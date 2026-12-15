@@ -175,13 +175,7 @@ impl RemoteModes {
             (1000, self.mouse_normal),
             (1002, self.mouse_button),
             (1003, self.mouse_any),
-        ] {
-            if enabled {
-                let _ = write!(out, "\x1b[?{mode}h");
-            }
-        }
-        for (mode, enabled) in [
-            (1005u16, self.mouse_utf8),
+            (1005, self.mouse_utf8),
             (1015, self.mouse_urxvt),
             (1006, self.mouse_sgr),
             (1016, self.mouse_sgr_pixels),

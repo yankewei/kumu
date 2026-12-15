@@ -224,11 +224,6 @@ pub fn generate_token() -> String {
     out
 }
 
-/// Build the deep link encoded into the pairing QR code (LAN-only form).
-pub fn connect_url(host: &str, port: u16, token: &str) -> String {
-    format!("kumu://connect?h={host}&p={port}&t={token}")
-}
-
 /// Build a pairing deep link that can carry both a LAN endpoint (`h`/`p`/`t`)
 /// and a public remote endpoint (`r`/`rt`), or either one alone.
 pub fn connect_url_with_remote(
@@ -370,17 +365,6 @@ fn is_virtual_interface(name: &str) -> bool {
     IGNORED_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
-}
-
-/// Bind the bridge on `0.0.0.0` (when `bind_all`) or `127.0.0.1` and return a
-/// stoppable [`RemoteHandle`]. Uses the same token for LAN and public requests.
-pub fn start_with_bind(
-    commands: UnboundedSender<Command>,
-    bind_all: bool,
-    port: u16,
-    token: String,
-) -> std::io::Result<RemoteHandle> {
-    start_with_tokens(commands, bind_all, port, token.clone(), token, false)
 }
 
 /// Bind the bridge with separate LAN and public tokens plus optional idle-sleep
@@ -544,17 +528,27 @@ fn is_async_io_method(method: &str) -> bool {
     )
 }
 
+fn ask_command<T>(
+    commands: &UnboundedSender<Command>,
+    label: &str,
+    command: impl FnOnce(mpsc::Sender<Result<T, ControlError>>) -> Command,
+) -> Result<T, ControlError> {
+    let (reply_tx, reply_rx) = mpsc::channel();
+    commands
+        .unbounded_send(command(reply_tx))
+        .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;
+    reply_rx
+        .recv_timeout(COMMAND_TIMEOUT)
+        .map_err(|_| ControlError::new("timeout", format!("{label} timed out")))?
+}
+
 pub(super) fn resolve_project_path(
     commands: &UnboundedSender<Command>,
     project_id: i64,
 ) -> Result<PathBuf, ControlError> {
-    let (reply_tx, reply_rx) = mpsc::channel();
-    commands
-        .unbounded_send(Command::Projects { reply: reply_tx })
-        .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;
-    let projects = reply_rx
-        .recv_timeout(COMMAND_TIMEOUT)
-        .map_err(|_| ControlError::new("timeout", "project lookup timed out"))??;
+    let projects = ask_command(commands, "project lookup", |reply| Command::Projects {
+        reply,
+    })?;
     projects
         .into_iter()
         .find(|p| p.id == project_id)
@@ -814,7 +808,7 @@ fn serve_websocket(
             });
     }
 
-    loop {
+    'session: loop {
         if server_stop.load(Ordering::Acquire)
             || client_abort.load(Ordering::Acquire)
             || auth.generation() != session_generation
@@ -824,12 +818,7 @@ fn serve_websocket(
         }
         while let Ok(msg) = out_rx.try_recv() {
             if socket.send(msg).is_err() {
-                drop(job_tx);
-                if let Ok(mut guard) = registry.lock() {
-                    guard.close_owner(owner_id);
-                }
-                detach_all(&mut attached);
-                return;
+                break 'session;
             }
         }
 
@@ -1006,17 +995,11 @@ fn handle_binary(
             .lease
             .reclaim_remote_viewport(session.cols, session.rows);
     }
-    let (reply_tx, reply_rx) = mpsc::channel();
-    if commands
-        .unbounded_send(Command::Input {
-            target: PaneTarget::Id(pane_id),
-            bytes: payload.to_vec(),
-            reply: reply_tx,
-        })
-        .is_ok()
-    {
-        let _ = reply_rx.recv_timeout(COMMAND_TIMEOUT);
-    }
+    let _ = ask_command(commands, "input", |reply| Command::Input {
+        target: PaneTarget::Id(pane_id),
+        bytes: payload.to_vec(),
+        reply,
+    });
 }
 
 fn is_proxied_request(request: &Request) -> bool {
@@ -1046,7 +1029,7 @@ fn authorized(request: &Request, auth: &SharedAuth, proxied: bool) -> bool {
         .headers()
         .get("authorization")
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| constant_time_eq(value.as_bytes(), bearer.as_bytes()));
+        .is_some_and(|value| kumu_core::constant_time_eq(value.as_bytes(), bearer.as_bytes()));
     if header_ok {
         return true;
     }
@@ -1057,22 +1040,11 @@ fn authorized(request: &Request, auth: &SharedAuth, proxied: bool) -> bool {
     }
     request.uri().query().is_some_and(|query| {
         query.split('&').any(|pair| {
-            pair.strip_prefix("token=")
-                .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
+            pair.strip_prefix("token=").is_some_and(|value| {
+                kumu_core::constant_time_eq(value.as_bytes(), expected.as_bytes())
+            })
         })
     })
-}
-
-/// Compare without leaking the matching prefix length through timing.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (left, right) in a.iter().zip(b) {
-        diff |= left ^ right;
-    }
-    diff == 0
 }
 
 fn handle(
@@ -1152,13 +1124,9 @@ fn dispatch(
         return handle_resize(commands, params, attached);
     }
     if method == "project.list" {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        commands
-            .unbounded_send(Command::Projects { reply: reply_tx })
-            .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;
-        let projects = reply_rx
-            .recv_timeout(COMMAND_TIMEOUT)
-            .map_err(|_| ControlError::new("timeout", "project.list timed out"))??;
+        let projects = ask_command(commands, "project.list", |reply| Command::Projects {
+            reply,
+        })?;
         return Ok(json!({ "projects": projects }));
     }
     // Remote-only: project removal belongs to the authenticated mobile client,
@@ -1169,16 +1137,10 @@ fn dispatch(
             .get("project")
             .and_then(Value::as_i64)
             .ok_or_else(|| ControlError::new("badRequest", "missing 'project' parameter"))?;
-        let (reply_tx, reply_rx) = mpsc::channel();
-        commands
-            .unbounded_send(Command::RemoveProject {
-                project,
-                reply: reply_tx,
-            })
-            .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;
-        let removed = reply_rx
-            .recv_timeout(COMMAND_TIMEOUT)
-            .map_err(|_| ControlError::new("timeout", "project.remove timed out"))??;
+        let removed = ask_command(commands, "project.remove", |reply| Command::RemoveProject {
+            project,
+            reply,
+        })?;
         let stale_panes: Vec<u64> = attached
             .iter()
             .filter(|(_, session)| removed.removed_projects.contains(&session.project))
@@ -1194,16 +1156,10 @@ fn dispatch(
     }
     if method == "pane.new" {
         let project = params.get("project").and_then(Value::as_i64);
-        let (reply_tx, reply_rx) = mpsc::channel();
-        commands
-            .unbounded_send(Command::NewTerminal {
-                project,
-                reply: reply_tx,
-            })
-            .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;
-        let pane = reply_rx
-            .recv_timeout(COMMAND_TIMEOUT)
-            .map_err(|_| ControlError::new("timeout", "pane.new timed out"))??;
+        let pane = ask_command(commands, "pane.new", |reply| Command::NewTerminal {
+            project,
+            reply,
+        })?;
         return serde_json::to_value(pane)
             .map_err(|error| ControlError::new("internal", error.to_string()));
     }
@@ -1229,38 +1185,26 @@ fn dispatch(
             enter,
         } => {
             reclaim_remote_viewport_for_target(attached, &pane);
-            let (reply_tx, reply_rx) = mpsc::channel();
-            commands
-                .unbounded_send(Command::Send {
-                    target: pane,
-                    from,
-                    text,
-                    enter,
-                    allow_shell: true,
-                    reply: reply_tx,
-                })
-                .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;
-            let result = reply_rx
-                .recv_timeout(COMMAND_TIMEOUT)
-                .map_err(|_| ControlError::new("timeout", "pane.send timed out"))??;
+            let result = ask_command(commands, "pane.send", |reply| Command::Send {
+                target: pane,
+                from,
+                text,
+                enter,
+                allow_shell: true,
+                reply,
+            })?;
             serde_json::to_value(result)
                 .map_err(|error| ControlError::new("internal", error.to_string()))
         }
         kumu_protocol::Request::Key { pane, from, key } => {
             reclaim_remote_viewport_for_target(attached, &pane);
-            let (reply_tx, reply_rx) = mpsc::channel();
-            commands
-                .unbounded_send(Command::Key {
-                    target: pane,
-                    from,
-                    key,
-                    allow_shell: true,
-                    reply: reply_tx,
-                })
-                .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;
-            let result = reply_rx
-                .recv_timeout(COMMAND_TIMEOUT)
-                .map_err(|_| ControlError::new("timeout", "pane.key timed out"))??;
+            let result = ask_command(commands, "pane.key", |reply| Command::Key {
+                target: pane,
+                from,
+                key,
+                allow_shell: true,
+                reply,
+            })?;
             serde_json::to_value(result)
                 .map_err(|error| ControlError::new("internal", error.to_string()))
         }
@@ -1325,19 +1269,13 @@ fn handle_resize(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let (reply_tx, reply_rx) = mpsc::channel();
-    commands
-        .unbounded_send(Command::Resize {
-            target,
-            cols,
-            rows,
-            wait_redraw,
-            reply: reply_tx,
-        })
-        .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;
-    let resized = reply_rx
-        .recv_timeout(COMMAND_TIMEOUT)
-        .map_err(|_| ControlError::new("timeout", "resize timed out"))??;
+    let resized = ask_command(commands, "resize", |reply| Command::Resize {
+        target,
+        cols,
+        rows,
+        wait_redraw,
+        reply,
+    })?;
 
     if let Some(session) = attached.get_mut(&resized.pane.id) {
         session.cols = resized.cols;
@@ -1376,14 +1314,6 @@ fn handle_attach(
         }
         _ => None,
     };
-    let (reply_tx, reply_rx) = mpsc::channel();
-    commands
-        .unbounded_send(Command::Attach {
-            target,
-            size,
-            reply: reply_tx,
-        })
-        .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;
     let AttachedPane {
         pane,
         cols,
@@ -1392,9 +1322,11 @@ fn handle_attach(
         rx,
         lease,
         ..
-    } = reply_rx
-        .recv_timeout(COMMAND_TIMEOUT)
-        .map_err(|_| ControlError::new("timeout", "attach timed out"))??;
+    } = ask_command(commands, "attach", |reply| Command::Attach {
+        target,
+        size,
+        reply,
+    })?;
 
     let pane_id = pane.id;
     let project = pane.project;
@@ -1463,7 +1395,7 @@ fn serialize(response: RpcResponse) -> String {
 mod tests {
     use super::*;
     use futures::StreamExt;
-    use kumu_protocol::{PaneContent, PaneSummary, SendResult};
+    use kumu_protocol::{PaneSummary, SendResult};
     use tungstenite::connect;
 
     fn summary(id: u64) -> PaneSummary {
@@ -1497,12 +1429,6 @@ mod tests {
                     match command {
                         Command::Panes { reply } => {
                             let _ = reply.send(Ok(vec![summary(1)]));
-                        }
-                        Command::Read { reply, .. } => {
-                            let _ = reply.send(Ok(PaneContent {
-                                pane: summary(1),
-                                text: "hello".into(),
-                            }));
                         }
                         Command::Key { reply, .. } => {
                             let _ = reply.send(Ok(summary(1)));
@@ -1577,7 +1503,7 @@ mod tests {
                 }
             });
         });
-        start_with_bind(tx, false, 0, "dev".into()).expect("bridge starts")
+        start_with_tokens(tx, false, 0, "dev".into(), "dev".into(), false).expect("bridge starts")
     }
 
     fn call(url: &str, body: Value) -> Value {
@@ -1621,12 +1547,6 @@ mod tests {
             json!({"jsonrpc":"2.0","id":3,"method":"pane.key","params":{"pane":1,"key":"ctrl-c"}}),
         );
         assert_eq!(keyed["result"]["id"], 1);
-
-        let read = call(
-            &url,
-            json!({"jsonrpc":"2.0","id":4,"method":"pane.read","params":{"pane":1,"history":20}}),
-        );
-        assert_eq!(read["result"]["text"], "hello");
 
         let projects = call(
             &url,
@@ -1696,10 +1616,10 @@ mod tests {
 
     #[test]
     fn token_comparison_is_exact() {
-        assert!(constant_time_eq(b"dev", b"dev"));
-        assert!(!constant_time_eq(b"dev", b"dev "));
-        assert!(!constant_time_eq(b"dev", b"de"));
-        assert!(!constant_time_eq(b"dev", b"DEV"));
+        assert!(kumu_core::constant_time_eq(b"dev", b"dev"));
+        assert!(!kumu_core::constant_time_eq(b"dev", b"dev "));
+        assert!(!kumu_core::constant_time_eq(b"dev", b"de"));
+        assert!(!kumu_core::constant_time_eq(b"dev", b"DEV"));
     }
 
     #[test]

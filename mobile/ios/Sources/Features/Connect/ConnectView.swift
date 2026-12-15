@@ -135,15 +135,7 @@ struct ConnectView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(KumuTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(KumuTheme.border, lineWidth: 1)
-        )
-        .shadow(color: KumuTheme.cardShadow, radius: 22, y: 10)
+        .kumuCard(cornerRadius: 24, shadowRadius: 22, shadowY: 10)
     }
 
     private var stepDivider: some View {
@@ -160,14 +152,7 @@ struct ConnectView: View {
         detail: String
     ) -> some View {
         HStack(alignment: .center, spacing: 13) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(tint.opacity(0.14))
-                    .frame(width: 42, height: 42)
-                Image(systemName: icon)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(tint)
-            }
+            KumuIconBadge(systemName: icon, tint: tint, size: 42)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
@@ -292,15 +277,7 @@ struct ConnectView: View {
             }
         }
         .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(KumuTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(KumuTheme.border, lineWidth: 1)
-        )
-        .shadow(color: KumuTheme.cardShadow, radius: 22, y: 10)
+        .kumuCard(cornerRadius: 24, shadowRadius: 22, shadowY: 10)
     }
 
     private func endpointRow(
@@ -309,46 +286,11 @@ struct ConnectView: View {
         address: String,
         isPreferred: Bool
     ) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(KumuTheme.secondarySurface)
-                    .frame(width: 34, height: 34)
-                Image(systemName: icon)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(isPreferred ? KumuTheme.accent : .secondary)
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(title)
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.primary)
-
-                    if isPreferred {
-                        Text("优先")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(KumuTheme.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(KumuTheme.accent.opacity(0.12), in: Capsule())
-                    }
-                }
-
-                Text(address)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            KumuTheme.secondarySurface.opacity(0.65),
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        KumuChannelRow(
+            icon: icon,
+            title: title,
+            address: address,
+            preferred: isPreferred
         )
     }
 
@@ -461,40 +403,15 @@ struct ConnectView: View {
         isLoading: Bool,
         action: @escaping () -> Void
     ) -> some View {
-        Button {
-            Haptics.lightTap()
-            action()
-        } label: {
-            HStack(spacing: 9) {
-                if isLoading {
-                    ProgressView()
-                        .tint(KumuTheme.ctaForeground(for: colorScheme))
-                    Text("正在连接…")
-                        .font(.body.weight(.semibold))
-                } else {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 18, weight: .semibold))
-                    Text(title)
-                        .font(.body.weight(.semibold))
-                }
-            }
-            .foregroundStyle(KumuTheme.ctaForeground(for: colorScheme))
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: 56)
-            .background(Capsule().fill(KumuTheme.ctaGradient))
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
-            )
-            .shadow(
-                color: KumuTheme.accent.opacity(colorScheme == .dark ? 0.34 : 0.24),
-                radius: 18,
-                y: 9
-            )
-            .opacity(isLoading ? 0.85 : 1)
-        }
-        .buttonStyle(PressableButtonStyle())
-        .disabled(isLoading)
+        KumuPrimaryButton(
+            title: title,
+            systemImage: systemImage,
+            isLoading: isLoading,
+            minHeight: 56,
+            shadowRadius: 18,
+            shadowY: 9,
+            action: action
+        )
     }
 
     private func secondaryActionButton(
@@ -548,39 +465,9 @@ struct ConnectView: View {
     // MARK: - Error Banner
 
     private func errorBanner(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(KumuTheme.statusFailed)
-                .font(.subheadline)
-                .padding(.top, 1)
-
-            Text(message)
-                .font(.footnote)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Spacer(minLength: 4)
-
-            Button {
-                appState.connectionError = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("关闭错误提示")
+        KumuErrorBanner(message: message) {
+            appState.connectionError = nil
         }
-        .padding(14)
-        .background(
-            KumuTheme.statusFailed.opacity(0.1),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(KumuTheme.statusFailed.opacity(0.22), lineWidth: 1)
-        )
     }
 
     // MARK: - Actions
@@ -840,14 +727,7 @@ private struct ManualConnectSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(18)
-        .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(KumuTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(KumuTheme.border, lineWidth: 1)
-        )
+        .kumuCard(cornerRadius: 22, shadowRadius: 0, shadowY: 0)
     }
 
     // MARK: LAN
@@ -892,21 +772,12 @@ private struct ManualConnectSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(18)
-        .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(KumuTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(KumuTheme.border, lineWidth: 1)
-        )
+        .kumuCard(cornerRadius: 22, shadowRadius: 0, shadowY: 0)
     }
 
     private func cardHeader(icon: String, title: String) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: icon)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(KumuTheme.accent)
+            KumuIconBadge(systemName: icon, size: 30)
             Text(title)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
@@ -973,14 +844,7 @@ private struct ManualConnectSheet: View {
                 importFromClipboard()
             } label: {
                 HStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(KumuTheme.accent.opacity(0.12))
-                            .frame(width: 38, height: 38)
-                        Image(systemName: "doc.on.clipboard")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(KumuTheme.accent)
-                    }
+                    KumuIconBadge(systemName: "doc.on.clipboard", size: 38)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("从剪贴板导入配对链接")
@@ -1009,78 +873,28 @@ private struct ManualConnectSheet: View {
             }
         }
         .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(KumuTheme.surface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(KumuTheme.border, lineWidth: 1)
-        )
+        .kumuCard(cornerRadius: 20, shadowRadius: 0, shadowY: 0)
     }
 
     private func errorCard(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 9) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(KumuTheme.statusFailed)
-                .font(.footnote)
-                .padding(.top, 1)
-            Text(message)
-                .font(.footnote)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(14)
-        .background(
-            KumuTheme.statusFailed.opacity(0.1),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(KumuTheme.statusFailed.opacity(0.22), lineWidth: 1)
-        )
+        KumuErrorBanner(message: message)
     }
 
     // MARK: Bottom Bar
 
     private var connectBar: some View {
         VStack(spacing: 0) {
-            Button {
-                Haptics.lightTap()
+            KumuPrimaryButton(
+                title: "连接",
+                isLoading: appState.isConnecting,
+                isEnabled: canConnect,
+                minHeight: 54,
+                showsOverlay: false,
+                shadowRadius: 16,
+                shadowY: 8
+            ) {
                 applyDraftAndConnect()
-            } label: {
-                HStack(spacing: 8) {
-                    if appState.isConnecting {
-                        ProgressView()
-                            .tint(canConnect ? KumuTheme.ctaForeground(for: colorScheme) : .secondary)
-                        Text("正在连接…")
-                            .font(.body.weight(.semibold))
-                    } else {
-                        Text("连接")
-                            .font(.body.weight(.semibold))
-                    }
-                }
-                .foregroundStyle(
-                    canConnect ? KumuTheme.ctaForeground(for: colorScheme) : Color.secondary
-                )
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 54)
-                .background {
-                    if canConnect {
-                        Capsule().fill(KumuTheme.ctaGradient)
-                    } else {
-                        Capsule().fill(KumuTheme.secondarySurface)
-                    }
-                }
-                .shadow(
-                    color: canConnect ? KumuTheme.accent.opacity(0.22) : .clear,
-                    radius: 16,
-                    y: 8
-                )
             }
-            .buttonStyle(PressableButtonStyle())
-            .disabled(!canConnect || appState.isConnecting)
 
             if !canConnect {
                 Text("请至少填写一套完整的通道凭证")

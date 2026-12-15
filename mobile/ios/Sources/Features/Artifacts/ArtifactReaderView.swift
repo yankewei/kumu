@@ -216,16 +216,14 @@ struct ArtifactReaderView: View {
     }
 
     private func resolvedArtifactURL(for handle: ArtifactOpenResult) -> URL? {
-        if let prefix = handle.pathPrefix, !prefix.isEmpty,
-           let base = appState.activeEndpoint?.httpBaseURL {
-            let trimmedBase = base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let cleanPrefix = prefix.hasPrefix("/") ? prefix : "/\(prefix)"
-            let cleanEntry = handle.entryPath.hasPrefix("/") ? String(handle.entryPath.dropFirst()) : handle.entryPath
-            return URL(string: "\(trimmedBase)\(cleanPrefix)/\(cleanEntry)")
+        guard let prefix = handle.pathPrefix, !prefix.isEmpty,
+              let base = appState.activeEndpoint?.httpBaseURL else {
+            return nil
         }
-        let trimmedHost = appState.host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty else { return nil }
-        return URL(string: "http://\(trimmedHost):\(handle.port)/\(handle.entryPath)")
+        let trimmedBase = base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cleanPrefix = prefix.hasPrefix("/") ? prefix : "/\(prefix)"
+        let cleanEntry = handle.entryPath.hasPrefix("/") ? String(handle.entryPath.dropFirst()) : handle.entryPath
+        return URL(string: "\(trimmedBase)\(cleanPrefix)/\(cleanEntry)")
     }
 
     private func resolvedCookiePath(for handle: ArtifactOpenResult) -> String {

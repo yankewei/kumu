@@ -608,6 +608,13 @@ fn pump_uplink(
     disconnect_reason
 }
 
+fn send_bridge_close(out_tx: &Sender<HostToRelayMsg>, client_id: &str, reason: Option<&str>) {
+    let _ = out_tx.send(HostToRelayMsg::Close {
+        c: client_id.to_owned(),
+        reason: reason.map(str::to_owned),
+    });
+}
+
 fn spawn_local_ws_bridge(
     client_id: String,
     local_port: u16,
@@ -622,10 +629,7 @@ fn spawn_local_ws_bridge(
         .spawn(move || {
             let local_url = format!("ws://127.0.0.1:{local_port}/");
             let Ok(mut req) = local_url.into_client_request() else {
-                let _ = out_tx.send(HostToRelayMsg::Close {
-                    c: client_id,
-                    reason: Some("local request build failed".into()),
-                });
+                send_bridge_close(&out_tx, &client_id, Some("local request build failed"));
                 return;
             };
             if let Ok(auth_val) = HeaderValue::from_str(&format!("Bearer {public_token}")) {
@@ -641,17 +645,11 @@ fn spawn_local_ws_bridge(
             let Ok(tcp) =
                 connect_tcp_with_timeout("127.0.0.1", local_port, Duration::from_secs(4), &stop)
             else {
-                let _ = out_tx.send(HostToRelayMsg::Close {
-                    c: client_id,
-                    reason: Some("local bridge unavailable".into()),
-                });
+                send_bridge_close(&out_tx, &client_id, Some("local bridge unavailable"));
                 return;
             };
             let Ok((mut local_ws, _)) = tungstenite::client_tls(req, tcp) else {
-                let _ = out_tx.send(HostToRelayMsg::Close {
-                    c: client_id,
-                    reason: Some("local bridge unavailable".into()),
-                });
+                send_bridge_close(&out_tx, &client_id, Some("local bridge unavailable"));
                 return;
             };
 
@@ -688,10 +686,7 @@ fn spawn_local_ws_bridge(
                 match flush_ws_outbound(&mut local_ws, &mut pending_local, &mut needs_flush) {
                     Ok(did_work) => progressed |= did_work,
                     Err(_) => {
-                        let _ = out_tx.send(HostToRelayMsg::Close {
-                            c: client_id,
-                            reason: None,
-                        });
+                        send_bridge_close(&out_tx, &client_id, None);
                         return;
                     }
                 }
@@ -727,19 +722,13 @@ fn spawn_local_ws_bridge(
                         needs_flush = true;
                     }
                     Ok(Message::Close(_)) => {
-                        let _ = out_tx.send(HostToRelayMsg::Close {
-                            c: client_id,
-                            reason: None,
-                        });
+                        send_bridge_close(&out_tx, &client_id, None);
                         break 'bridge;
                     }
                     Ok(_) => {}
                     Err(err) if is_would_block(&err) => {}
                     Err(_) => {
-                        let _ = out_tx.send(HostToRelayMsg::Close {
-                            c: client_id,
-                            reason: None,
-                        });
+                        send_bridge_close(&out_tx, &client_id, None);
                         break 'bridge;
                     }
                 }

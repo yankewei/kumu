@@ -18,12 +18,11 @@ use gpui::{
     AppContext, ClipboardItem, Context, Entity, IntoElement, ParentElement, Render, Styled,
     Subscription, Task, Window, div,
 };
-use nsh_platform_gpui::{AppOptions, AppView, Root};
+use nsh_platform_gpui::{AppView, Root};
 
 use super::{CloseFn, artifact_relative, entry_size, format_size, open_external, relative_time};
 use crate::artifacts::{Artifact, ArtifactKind, ArtifactServer};
-use crate::nsh_ui::mount::MountRegistry;
-use crate::nsh_ui::theme::{appearance, nsh_theme};
+use crate::nsh_ui::mount::{MountRegistry, mount_nsh_view, sync_nsh_view_theme};
 use crate::theme::KumuTheme;
 
 const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
@@ -35,9 +34,8 @@ const MAX_DIAGRAM_WIDTH: f32 = 820.0 - 2.0 * 32.0 - 2.0 * 12.0;
 /// What the sheet knows about one Mermaid fence, keyed by its exact source.
 #[derive(Clone, Debug)]
 pub(super) enum DiagramState {
-    Rendering,
+    Pending,
     Ready(super::mermaid::Diagram),
-    Failed,
 }
 
 #[derive(Clone, Debug)]
@@ -134,11 +132,22 @@ impl ArtifactSheet {
         } else {
             None
         };
+        Self::from_parts(artifact, false, body, error, server, on_close)
+    }
+
+    fn from_parts(
+        artifact: Artifact,
+        inline: bool,
+        body: Option<String>,
+        error: Option<String>,
+        server: Option<ArtifactServer>,
+        on_close: Rc<CloseFn>,
+    ) -> Self {
         let (events_tx, events_rx) = unbounded::<SheetEvent>();
         Self {
             mount_id: None,
             artifact,
-            inline: false,
+            inline,
             body,
             error,
             notice: None,
@@ -181,26 +190,7 @@ impl ArtifactSheet {
                 tags: Vec::new(),
             },
         };
-        let (events_tx, events_rx) = unbounded::<SheetEvent>();
-        Self {
-            mount_id: None,
-            artifact,
-            inline: true,
-            body: Some(body),
-            error: None,
-            notice: None,
-            server: None,
-            reload_generation: 0,
-            mermaid: Default::default(),
-            mermaid_generation: 0,
-            mermaid_theme: 0,
-            app_view: None,
-            events_tx: Some(events_tx),
-            events_rx: Some(events_rx),
-            _theme_sub: None,
-            _actions_task: None,
-            on_close,
-        }
+        Self::from_parts(artifact, true, Some(body), None, None, on_close)
     }
 
     pub(super) fn ensure_nsh_mounted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -218,37 +208,22 @@ impl ArtifactSheet {
         });
         self.mount_id = Some(mount_id);
 
-        let kumu_theme = KumuTheme::global(cx);
-        let initial_theme = nsh_theme(kumu_theme);
-        let initial_appearance = appearance(kumu_theme.mode);
-        let app_view = cx.new(|cx| {
-            let options = AppOptions {
-                title: "Kumu Artifact".to_owned(),
-                transparent: true,
-                ..Default::default()
-            };
-            let view = AppView::new(options, window, cx);
-            view.set_theme(Some(initial_theme), cx);
-            view.set_appearance(initial_appearance, cx);
-            view.load(nsh_platform_gpui::App::Rust(Root::new::<
-                nsh_view::ArtifactSheetRoot,
-            >(move || {
-                nsh_view::ArtifactSheetRootProps {
-                    mount_id: mount_id.into(),
-                }
-            })));
-            view
-        });
+        let theme = KumuTheme::global(cx).clone();
+        let app_view = mount_nsh_view(
+            "Kumu Artifact",
+            true,
+            Root::new::<nsh_view::ArtifactSheetRoot>(move || nsh_view::ArtifactSheetRootProps {
+                mount_id: mount_id.into(),
+            }),
+            &theme,
+            window,
+            cx,
+        );
         self._theme_sub = Some(cx.observe_global::<KumuTheme>(|this: &mut Self, cx| {
             let Some(app_view) = &this.app_view else {
                 return;
             };
-            let kumu_theme = KumuTheme::global(cx);
-            let (mapped, mode) = (nsh_theme(kumu_theme), appearance(kumu_theme.mode));
-            app_view.update(cx, |view, cx| {
-                view.set_theme(Some(mapped), cx);
-                view.set_appearance(mode, cx);
-            });
+            sync_nsh_view_theme(app_view, &KumuTheme::global(cx).clone(), cx);
             this.refresh_mermaid(cx);
         }));
 
@@ -374,7 +349,7 @@ impl ArtifactSheet {
             sources
                 .iter()
                 .take(MAX_MERMAID_SOURCES)
-                .map(|source| (source.clone(), DiagramState::Rendering))
+                .map(|source| (source.clone(), DiagramState::Pending))
                 .collect(),
         );
         self.push_snapshot();
@@ -395,7 +370,7 @@ impl ArtifactSheet {
                     }
                     let state = match diagram {
                         Some(diagram) => DiagramState::Ready(diagram),
-                        None => DiagramState::Failed,
+                        None => DiagramState::Pending,
                     };
                     let mut diagram = (*sheet.mermaid).clone();
                     diagram.insert(source, state);
@@ -550,9 +525,9 @@ mod nsh_view {
     use crate::artifacts::ArtifactKind;
     use crate::nsh_ui::assets::icon_svg;
     use crate::nsh_ui::components::{
-        ButtonVariant, ControlTone, kumu_button, kumu_icon_button, meta_text, section_title,
+        ButtonVariant, kumu_button, kumu_icon_action, meta_text, section_title,
     };
-    use crate::nsh_ui::theme::{text_sm_size, text_xs_size};
+    use crate::nsh_ui::theme::{mono_font, sans_font, text_sm_size, text_xs_size};
 
     #[derive(Clone, Debug, PartialEq, Props)]
     pub(super) struct ArtifactSheetRootProps {
@@ -585,19 +560,6 @@ mod nsh_view {
         if let Some(tx) = tx {
             let _ = tx.unbounded_send(action);
         }
-    }
-
-    fn icon_action(
-        label: &'static str,
-        icon: &'static str,
-        on_press: impl Fn() + 'static,
-    ) -> impl IntoElement {
-        kumu_icon_button(
-            label,
-            icon_svg(icon, 12.0).text_color(move || active_theme().muted_foreground),
-            ControlTone::Default,
-            on_press,
-        )
     }
 
     fn html_unavailable(
@@ -706,29 +668,38 @@ mod nsh_view {
                 let snapshot = state.get();
                 let mut actions = view().flex_row().items_center().gap_0p5().flex_shrink_0();
                 if snapshot.kind == ArtifactKind::Html {
-                    actions = actions.child(icon_action(
+                    actions = actions.child(kumu_icon_action(
                         "在浏览器打开",
                         "icons/external-link.svg",
+                        false,
                         move || send(&tx_external, SheetAction::OpenExternal),
                     ));
                 }
                 actions = actions
-                    .child(icon_action("复制路径", "icons/copy.svg", move || {
-                        send(&tx_copy, SheetAction::CopyPath)
-                    }))
-                    .child(icon_action(
+                    .child(kumu_icon_action(
+                        "复制路径",
+                        "icons/copy.svg",
+                        false,
+                        move || send(&tx_copy, SheetAction::CopyPath),
+                    ))
+                    .child(kumu_icon_action(
                         "在 Finder 中显示",
                         "icons/folder-open.svg",
+                        false,
                         move || send(&tx_reveal, SheetAction::Reveal),
                     ))
-                    .child(icon_action(
+                    .child(kumu_icon_action(
                         "重新加载",
                         "icons/loader-circle.svg",
+                        false,
                         move || send(&tx_reload, SheetAction::Reload),
                     ))
-                    .child(icon_action("关闭", "icons/x.svg", move || {
-                        send(&tx_close, SheetAction::Close)
-                    }));
+                    .child(kumu_icon_action(
+                        "关闭",
+                        "icons/x.svg",
+                        false,
+                        move || send(&tx_close, SheetAction::Close),
+                    ));
                 view()
                     .flex_row()
                     .items_center()
@@ -871,7 +842,7 @@ mod nsh_view {
                                     let diagram =
                                         mermaid.get(&node.text).and_then(|state| match state {
                                             DiagramState::Ready(diagram) => Some(diagram.clone()),
-                                            DiagramState::Rendering | DiagramState::Failed => None,
+                                            DiagramState::Pending => None,
                                         });
                                     if let Some(diagram) = diagram {
                                         let width = diagram.width.min(MAX_DIAGRAM_WIDTH);
@@ -951,12 +922,7 @@ mod nsh_view {
                             .min_w_0()
                             .app_class("truncate")
                             .text_size(text_xs_size)
-                            .font_family(move || {
-                                active_theme()
-                                    .font_mono
-                                    .clone()
-                                    .unwrap_or_else(|| SharedString::from(crate::fonts::TERM_FONT))
-                            })
+                            .font_family(mono_font)
                             .text_color(move || active_theme().muted_foreground),
                     )
                     .child(
@@ -993,12 +959,7 @@ mod nsh_view {
                     .w_full()
                     .h_full()
                     .bg(move || active_theme().background)
-                    .font_family(move || {
-                        active_theme()
-                            .font_sans
-                            .clone()
-                            .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-                    })
+                    .font_family(sans_font)
                     .child(header)
                     .child(body)
                     .child(footer),
@@ -1074,7 +1035,7 @@ mod tests {
             .read_with(cx, |sheet, _| {
                 sheet.mermaid.values().find_map(|state| match state {
                     DiagramState::Ready(diagram) => Some(diagram.svg.clone()),
-                    DiagramState::Rendering | DiagramState::Failed => None,
+                    DiagramState::Pending => None,
                 })
             })
             .expect("renders the flowchart");

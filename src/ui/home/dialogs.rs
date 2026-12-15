@@ -48,7 +48,7 @@ impl KumuApp {
         on_outcome: impl FnOnce(&mut Self, DialogOutcome, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let theme = KumuTheme::global(cx).clone();
-        self.active_dialog = Some(ActiveDialog::open(
+        self.active_dialog = Some(ActiveDialog::open_dialog(
             spec,
             &theme,
             window,
@@ -181,7 +181,13 @@ impl KumuApp {
                 qr_svg,
             })
         } else if let Some(addr) = primary_lan.or_else(|| filtered_addrs.first()) {
-            let url = crate::remote::connect_url(&addr.host, port, &lan_token);
+            let url = crate::remote::connect_url_with_remote(
+                Some(&addr.host),
+                Some(port),
+                Some(&lan_token),
+                None,
+                None,
+            );
             crate::remote::qr_svg(&url).map(|qr_svg| MobileConnectEndpoint {
                 lan_address: Some(format!("{}:{}", addr.host, port)),
                 relay_host: None,
@@ -246,9 +252,7 @@ impl KumuApp {
                     if let Some(handle) = app.remote_handle.as_ref() {
                         handle.rotate_tokens(new_lan, new_public);
                     }
-                    if let Some(old) = app.relay_handle.take() {
-                        old.stop();
-                    }
+                    app.stop_relay();
                     if let Err(err) = app.sync_remote_relay() {
                         app.toast_overlay
                             .push(crate::nsh_ui::toast::ToastItem::error("remote-relay", err));
@@ -320,9 +324,7 @@ impl KumuApp {
                     }
 
                     // Force reconnect with updated relay settings.
-                    if let Some(old) = app.relay_handle.take() {
-                        old.stop();
-                    }
+                    app.stop_relay();
                     match app.sync_remote_relay() {
                         Ok(()) => {
                             app.toast_overlay
@@ -340,9 +342,7 @@ impl KumuApp {
                     app.open_mobile_connect_dialog(window, cx);
                 }
                 DialogOutcome::StopRemote => {
-                    if let Some(relay) = app.relay_handle.take() {
-                        relay.stop();
-                    }
+                    app.stop_relay();
                     if let Some(handle) = app.remote_handle.take() {
                         handle.stop();
                     }
@@ -474,16 +474,12 @@ impl KumuApp {
 
     pub(super) fn sync_remote_relay(&mut self) -> Result<(), String> {
         let Some(handle) = self.remote_handle.as_ref() else {
-            if let Some(old) = self.relay_handle.take() {
-                old.stop();
-            }
+            self.stop_relay();
             return Ok(());
         };
 
         let Some(relay_url) = Self::resolve_relay_url() else {
-            if let Some(old) = self.relay_handle.take() {
-                old.stop();
-            }
+            self.stop_relay();
             return Ok(());
         };
 
@@ -512,9 +508,7 @@ impl KumuApp {
             return Ok(());
         }
 
-        if let Some(old) = self.relay_handle.take() {
-            old.stop();
-        }
+        self.stop_relay();
         self.relay_handle = Some(crate::remote::relay::RelayHandle::start(desired));
         Ok(())
     }
@@ -574,8 +568,6 @@ impl KumuApp {
                 placeholder: "分支名，例如 feat/login".into(),
                 initial_value: String::new(),
                 ok_label: "创建".into(),
-                cancel_label: "取消".into(),
-                require_non_empty: true,
                 select_all: false,
             },
             window,
@@ -787,8 +779,6 @@ impl KumuApp {
                 placeholder: "项目名称".into(),
                 initial_value: name,
                 ok_label: "保存".into(),
-                cancel_label: "取消".into(),
-                require_non_empty: true,
                 select_all: true,
             },
             window,
@@ -836,8 +826,6 @@ impl KumuApp {
                 title: title.into(),
                 description,
                 ok_label: ok_label.into(),
-                cancel_label: "取消".into(),
-                destructive: true,
             },
             window,
             cx,
@@ -889,8 +877,6 @@ impl KumuApp {
                         title: format!("删除 worktree「{name}」"),
                         description,
                         ok_label: ok_label.into(),
-                        cancel_label: "取消".into(),
-                        destructive: true,
                     },
                     window,
                     cx,
@@ -946,12 +932,7 @@ impl KumuApp {
         for id in &removed {
             if let Some(tabs) = self.tabs_by_project.remove(id) {
                 for pane in tabs.panes() {
-                    self.workspace
-                        .update(cx, |workspace, _cx| workspace.drop_terminal(pane.0));
-                    self.panes.remove(&pane);
-                    self.native_registry.unregister_pane(pane.0);
-                    self.launches.remove(&pane);
-                    self.agent_status.remove(&pane);
+                    self.teardown_pane(pane, cx);
                 }
             }
         }
@@ -1329,15 +1310,7 @@ impl KumuApp {
             OnboardingAction::PreviewSampleArtifact => {
                 // Close onboarding (marking done) before opening the reading sheet to avoid stacked modals.
                 self.clear_onboarding(true);
-                let home = cx.entity().downgrade();
-                let on_close: std::rc::Rc<crate::plugins::artifacts::CloseFn> =
-                    std::rc::Rc::new(move |window, cx| {
-                        let _ = home.update(cx, |app, cx| {
-                            app.active_sheet = None;
-                            app.focus_terminal(window, cx);
-                            cx.notify();
-                        });
-                    });
+                let on_close = Self::sheet_close_callback(cx);
                 self.active_sheet = Some(crate::plugins::artifacts::inline_markdown_sheet(
                     ONBOARDING_SAMPLE_TITLE.into(),
                     ONBOARDING_SAMPLE_MARKDOWN.into(),

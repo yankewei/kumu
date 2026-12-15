@@ -21,7 +21,7 @@ fs.closeSync = () => {};
 tty.isatty = () => true;
 syncBuiltinESMExports();
 process.env.KUMU_TERMINAL = "1";
-delete process.env.KUMU_SESSION_TOKEN;
+process.env.KUMU_SESSION_TOKEN = "test-tok";
 // Session and status updates travel on the same channel but are not shown to
 // the user.
 const statuses = () => messages.filter((message) => message.includes(";kumu-status:"));
@@ -184,7 +184,7 @@ test("OpenCode 2 scopes events to root sessions and cleans up subscriptions", ()
   assert.match(visible()[2], /任务已完成/);
   const sessionMessages = messages.filter((message) => message.includes("kumu-session:"));
   assert.equal(sessionMessages.length, 2);
-  assert.match(sessionMessages[0], /kumu-session:root\x07$/);
+  assert.match(sessionMessages[0], /kumu-session:test-tok:root\x07$/);
   assert.ok(
     sessionMessages.every((message) => !message.includes("kumu-session:sub")),
     "a sub-session is never reported as the pane's conversation",
@@ -303,7 +303,7 @@ test("globally installed integrations leave other terminals untouched", () => {
     openCode.setup({ data: { on: () => assert.fail("registered outside Kumu") } });
   } finally {
     process.env.KUMU_TERMINAL = "1";
-    delete process.env.KUMU_SESSION_TOKEN;
+    process.env.KUMU_SESSION_TOKEN = "test-tok";
   }
 });
 
@@ -318,12 +318,16 @@ test("notify sanitizes control chars and notifySession rejects option injection"
   notifySession("OpenCode", "../escape");
   assert.equal(messages.length, 0);
 
+  delete process.env.KUMU_SESSION_TOKEN;
+  notifySession("OpenCode", "ses-no-token");
+  assert.equal(messages.length, 0);
+
   process.env.KUMU_SESSION_TOKEN = "tok_abc";
   try {
     notifySession("OpenCode", "ses-1");
     assert.equal(messages[0], "\x1b]777;notify;OpenCode;kumu-session:tok_abc:ses-1\x07");
   } finally {
-    delete process.env.KUMU_SESSION_TOKEN;
+    process.env.KUMU_SESSION_TOKEN = "test-tok";
   }
 
   messages = [];

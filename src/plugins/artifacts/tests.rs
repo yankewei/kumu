@@ -216,7 +216,6 @@ fn drawer_snapshot(rows: usize) -> ArtifactsSnapshot {
         filter: ArtifactFilter::All,
         session_focus: None,
         groups: vec![ArtifactGroup {
-            key: session_key("claude", "sess"),
             title: "登录页重构".into(),
             meta: "Claude Code".into(),
             current: true,

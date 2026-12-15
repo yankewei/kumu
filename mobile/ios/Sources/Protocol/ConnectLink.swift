@@ -1,7 +1,7 @@
 import Foundation
 
 /// A single WebSocket/HTTP endpoint for reaching a Kumu desktop host (LAN or public).
-public struct KumuEndpoint: Equatable, Sendable, Codable {
+public struct KumuEndpoint: Equatable, Sendable {
     public let scheme: String // "ws" or "wss"
     public let host: String
     public let port: Int?
@@ -88,13 +88,6 @@ public struct ConnectLink: Equatable, Sendable {
     public let remoteEndpoint: KumuEndpoint?
     public let remoteToken: String?
 
-    public init(host: String, port: Int, token: String) {
-        self.lanEndpoint = KumuEndpoint(scheme: "ws", host: host, port: port)
-        self.lanToken = token
-        self.remoteEndpoint = nil
-        self.remoteToken = nil
-    }
-
     public init(
         lanEndpoint: KumuEndpoint?,
         lanToken: String?,
@@ -134,12 +127,10 @@ public struct ConnectLink: Equatable, Sendable {
             var remEp: KumuEndpoint?
             var remTok: String?
             if let remoteRaw = query("r"), !remoteRaw.isEmpty,
-               let parsedRemote = KumuEndpoint.parseURL(remoteRaw, defaultSecure: true) {
-                let candidateToken = query("rt") ?? query("t")
-                if let candidateToken, !candidateToken.isEmpty {
-                    remEp = parsedRemote
-                    remTok = candidateToken
-                }
+               let parsedRemote = KumuEndpoint.parseURL(remoteRaw, defaultSecure: true),
+               let candidateToken = query("rt"), !candidateToken.isEmpty {
+                remEp = parsedRemote
+                remTok = candidateToken
             }
 
             guard lanEp != nil || remEp != nil else {

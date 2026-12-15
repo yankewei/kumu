@@ -5,13 +5,11 @@
 //! native component still takes the pointer, so the rows were not clickable.
 //! This overlay sits above the whole home shell and receives every press.
 
-use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui::{AppContext, Context, Entity, Task, Window};
-use nsh_platform_gpui::{AppOptions, AppView, Root};
+use gpui::{Context, Window};
+use nsh_platform_gpui::Root;
 
-use super::mount::MountRegistry;
-use super::theme::{appearance, nsh_theme};
+use super::mount::{MountRegistry, NshOverlay};
 use crate::theme::KumuTheme;
 
 /// The press that asked for the picker, in the home shell's coordinates
@@ -55,7 +53,7 @@ pub enum AgentPickerOutcome {
     Dismissed,
 }
 
-struct AgentPickerMount {
+pub(crate) struct AgentPickerMount {
     anchor: AgentPickerAnchor,
     items: Vec<AgentPickerItem>,
     recent_sessions: Vec<RecentSessionItem>,
@@ -286,12 +284,7 @@ mod view {
         view()
             .relative()
             .size_full()
-            .font_family(move || {
-                active_theme()
-                    .font_sans
-                    .clone()
-                    .unwrap_or_else(|| SharedString::from(crate::theme::SYSTEM_FONT_FAMILY))
-            })
+            .font_family(crate::nsh_ui::theme::sans_font)
             .child(
                 view()
                     .absolute()
@@ -303,20 +296,10 @@ mod view {
 }
 
 /// Active new-agent picker overlay owned by `KumuApp`.
-pub struct ActiveAgentPicker {
-    mount_id: u64,
-    pub app_view: Entity<AppView>,
-    _task: Task<()>,
-}
-
-impl Drop for ActiveAgentPicker {
-    fn drop(&mut self) {
-        let _ = MOUNTS.take(self.mount_id);
-    }
-}
+pub type ActiveAgentPicker = NshOverlay<AgentPickerMount>;
 
 impl ActiveAgentPicker {
-    pub fn open<V: 'static>(
+    pub fn open_picker<V: 'static>(
         anchor: AgentPickerAnchor,
         items: Vec<AgentPickerItem>,
         recent_sessions: Vec<RecentSessionItem>,
@@ -325,58 +308,27 @@ impl ActiveAgentPicker {
         cx: &mut Context<V>,
         on_outcome: impl FnOnce(&mut V, AgentPickerOutcome, &mut Window, &mut Context<V>) + 'static,
     ) -> Self {
-        let (outcome_tx, mut outcome_rx) = unbounded::<AgentPickerOutcome>();
+        let (outcome_tx, outcome_rx) = unbounded::<AgentPickerOutcome>();
         let mount_id = MOUNTS.register(AgentPickerMount {
             anchor,
             items,
             recent_sessions,
             outcome_tx,
         });
-
-        let mapped = nsh_theme(theme);
-        let mode = appearance(theme.mode);
-        let app_view = cx.new(|cx| {
-            let options = AppOptions {
-                title: "Kumu Agent Picker".to_owned(),
-                transparent: true,
-                ..Default::default()
-            };
-            let view = AppView::new(options, window, cx);
-            view.set_theme(Some(mapped), cx);
-            view.set_appearance(mode, cx);
-            view.load(nsh_platform_gpui::App::Rust(Root::new::<
-                view::AgentPickerRoot,
-            >(move || {
-                view::AgentPickerRootProps {
-                    mount_id: mount_id.into(),
-                }
-            })));
-            view
-        });
-
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let outcome = outcome_rx
-                .next()
-                .await
-                .unwrap_or(AgentPickerOutcome::Dismissed);
-            let _ = this.update_in(cx, |host, window, cx| {
-                on_outcome(host, outcome, window, cx);
-            });
-        });
-
-        Self {
+        NshOverlay::open(
+            "Kumu Agent Picker",
+            &MOUNTS,
             mount_id,
-            app_view,
-            _task: task,
-        }
-    }
-
-    pub fn sync_theme(&self, theme: &KumuTheme, cx: &mut gpui::App) {
-        let (mapped, mode) = (nsh_theme(theme), appearance(theme.mode));
-        self.app_view.update(cx, |view, cx| {
-            view.set_theme(Some(mapped), cx);
-            view.set_appearance(mode, cx);
-        });
+            Root::new::<view::AgentPickerRoot>(move || view::AgentPickerRootProps {
+                mount_id: mount_id.into(),
+            }),
+            outcome_rx,
+            AgentPickerOutcome::Dismissed,
+            theme,
+            window,
+            cx,
+            on_outcome,
+        )
     }
 }
 

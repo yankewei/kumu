@@ -43,7 +43,14 @@ impl KumuApp {
             let port = port.parse().unwrap_or(9876);
             match std::env::var("KUMU_REMOTE_TOKEN") {
                 Ok(token) if !token.is_empty() => {
-                    match crate::remote::start_with_bind(remote_commands, false, port, token) {
+                    match crate::remote::start_with_tokens(
+                        remote_commands,
+                        false,
+                        port,
+                        token.clone(),
+                        token,
+                        false,
+                    ) {
                         // Never print the token: a Finder-launched app's stderr
                         // is persisted under ~/Library/Logs.
                         Ok(handle) => {
@@ -594,15 +601,7 @@ impl KumuApp {
                 format!("artifact {artifact_id} does not exist"),
             ));
         };
-        let home = cx.entity().downgrade();
-        let on_close: std::rc::Rc<crate::plugins::artifacts::CloseFn> =
-            std::rc::Rc::new(move |window, cx| {
-                let _ = home.update(cx, |app, cx| {
-                    app.active_sheet = None;
-                    app.focus_terminal(window, cx);
-                    cx.notify();
-                });
-            });
+        let on_close = Self::sheet_close_callback(cx);
         self.active_sheet = Some(crate::plugins::artifacts::reading_sheet(
             artifact, on_close, window, cx,
         ));
@@ -1055,21 +1054,7 @@ impl KumuApp {
         };
         term.paste(text);
         if enter {
-            // A bracketed paste can keep the TUI busy long enough to swallow an
-            // Enter that arrives in the same read, so submit after it settles.
-            cx.spawn(async move |_, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-                term.key(KeyInput {
-                    key: "enter".into(),
-                    key_char: Some("\r".into()),
-                    shift: false,
-                    control: false,
-                    alt: false,
-                });
-            })
-            .detach();
+            Self::schedule_submit_enter(term, cx);
         }
         self.control_summary(pane, cx)
             .ok_or_else(|| ControlError::new("paneGone", format!("pane {} is not running", pane.0)))

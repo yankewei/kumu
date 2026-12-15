@@ -69,16 +69,16 @@ pub(super) fn edit_hooks(text: &str, agent: &str, remove: bool) -> io::Result<St
     let object = root
         .object_value()
         .ok_or_else(|| io::Error::other("配置必须是 JSON 对象，未覆盖原文件"))?;
-    let (container_key, flat, also_prune_groups) = match agent {
-        "cursor" => ("hooks", true, false),
-        "agy" => (AGY_HOOK_NAME, true, true),
-        _ => ("hooks", false, false),
+    let (container_key, flat) = match agent {
+        "cursor" => ("hooks", true),
+        "agy" => (AGY_HOOK_NAME, true),
+        _ => ("hooks", false),
     };
     if remove {
         let Some(hooks) = object.object_value(container_key) else {
             return Ok(text.into());
         };
-        if !remove_managed_in(&hooks, flat, also_prune_groups) {
+        if !remove_managed_in(&hooks, flat) {
             return Ok(text.into());
         }
         if hooks.properties().is_empty()
@@ -101,17 +101,7 @@ pub(super) fn edit_hooks(text: &str, agent: &str, remove: bool) -> io::Result<St
     {
         enabled.remove();
     }
-    let install: Vec<(&'static str, Value)> = match agent {
-        "cursor" => cursor_events()
-            .into_iter()
-            .map(|(event, kind)| (event, cursor_hook(kind)))
-            .collect(),
-        "agy" => agy_events()
-            .into_iter()
-            .map(|(event, kind)| (event, agy_hook(kind)))
-            .collect(),
-        _ => hook_groups(agent),
-    };
+    let install = expected_hooks(agent);
     let known: Vec<&str> = install.iter().map(|(event, _)| *event).collect();
     for (event, expected) in install {
         let entries = hooks.array_value_or_create(event).ok_or_else(|| {
@@ -140,20 +130,30 @@ pub(super) fn edit_hooks(text: &str, agent: &str, remove: bool) -> io::Result<St
         if correct == 1 && managed == 1 {
             continue;
         }
-        clear_managed(&entries, flat, also_prune_groups);
+        clear_managed(&entries, flat);
         entries.append(cst_input(expected));
     }
-    prune_unknown_in(&hooks, &known, flat, also_prune_groups);
+    prune_unknown_in(&hooks, &known, flat);
     Ok(root.to_string())
 }
 
-fn clear_managed(entries: &CstArray, flat: bool, also_prune_groups: bool) -> bool {
+fn expected_hooks(agent: &str) -> Vec<(&'static str, Value)> {
+    match agent {
+        "cursor" => cursor_events()
+            .into_iter()
+            .map(|(event, kind)| (event, cursor_hook(kind)))
+            .collect(),
+        "agy" => agy_events()
+            .into_iter()
+            .map(|(event, kind)| (event, agy_hook(kind)))
+            .collect(),
+        _ => hook_groups(agent),
+    }
+}
+
+fn clear_managed(entries: &CstArray, flat: bool) -> bool {
     if flat {
-        let mut removed = remove_managed_from_event(entries);
-        if also_prune_groups {
-            removed |= remove_managed_from_groups(entries);
-        }
-        removed
+        remove_managed_from_event(entries)
     } else {
         remove_managed_from_groups(entries)
     }
@@ -161,15 +161,15 @@ fn clear_managed(entries: &CstArray, flat: bool, also_prune_groups: bool) -> boo
 
 /// Removal is not limited to the current event set: older Kumu versions may
 /// have registered events this one no longer knows about.
-fn remove_managed_in(hooks: &CstObject, flat: bool, also_prune_groups: bool) -> bool {
+fn remove_managed_in(hooks: &CstObject, flat: bool) -> bool {
     let mut removed = false;
     for property in hooks.properties() {
         let Some(entries) = property.value().and_then(|value| value.as_array()) else {
             continue;
         };
-        let event_removed = clear_managed(&entries, flat, also_prune_groups);
+        let event_removed = clear_managed(&entries, flat);
         removed |= event_removed;
-        if (event_removed || also_prune_groups) && entries.elements().is_empty() {
+        if event_removed && entries.elements().is_empty() {
             property.remove();
         }
     }
@@ -177,7 +177,7 @@ fn remove_managed_in(hooks: &CstObject, flat: bool, also_prune_groups: bool) -> 
 }
 
 /// Repair also drops hooks for events this version no longer registers.
-fn prune_unknown_in(hooks: &CstObject, known: &[&str], flat: bool, also_prune_groups: bool) {
+fn prune_unknown_in(hooks: &CstObject, known: &[&str], flat: bool) {
     for property in hooks.properties() {
         let Some(name) = property.decoded_name() else {
             continue;
@@ -188,7 +188,7 @@ fn prune_unknown_in(hooks: &CstObject, known: &[&str], flat: bool, also_prune_gr
         let Some(entries) = property.value().and_then(|value| value.as_array()) else {
             continue;
         };
-        if clear_managed(&entries, flat, also_prune_groups) && entries.elements().is_empty() {
+        if clear_managed(&entries, flat) && entries.elements().is_empty() {
             property.remove();
         }
     }
@@ -297,38 +297,33 @@ fn cst_input(value: Value) -> CstInputValue {
     }
 }
 
-/// Compare a parsed hook file against what this version registers. `nested`
-/// says whether handlers sit inside a group's `hooks` array (Claude/Codex/Grok)
-/// or are the event's entries themselves (Cursor).
-pub(super) fn hooks_status(
-    value: &Value,
-    install: &[(&'static str, Value)],
-    nested: bool,
-) -> Status {
-    let status = hooks_object_status(value.get("hooks"), install, nested);
-    // Cursor rejects hooks files that lack a schema version.
-    if !nested && value.get("version").is_none() && status != Status::Missing {
-        return Status::NeedsRepair;
+/// Compare a parsed hook file against what this version registers for `agent`.
+pub(super) fn status(agent: &str, value: &Value) -> Status {
+    let install = expected_hooks(agent);
+    match agent {
+        "agy" => {
+            let entry = value.get(AGY_HOOK_NAME);
+            let status = hooks_object_status(entry, &install, false);
+            if status == Status::Registered
+                && entry
+                    .and_then(|hook| hook.get("enabled"))
+                    .and_then(Value::as_bool)
+                    == Some(false)
+            {
+                return Status::NeedsRepair;
+            }
+            status
+        }
+        "cursor" => {
+            let status = hooks_object_status(value.get("hooks"), &install, false);
+            // Cursor rejects hooks files that lack a schema version.
+            if value.get("version").is_none() && status != Status::Missing {
+                return Status::NeedsRepair;
+            }
+            status
+        }
+        _ => hooks_object_status(value.get("hooks"), &install, true),
     }
-    status
-}
-
-pub(super) fn agy_hooks_status(value: &Value) -> Status {
-    let install: Vec<(&'static str, Value)> = agy_events()
-        .into_iter()
-        .map(|(event, kind)| (event, agy_hook(kind)))
-        .collect();
-    let entry = value.get(AGY_HOOK_NAME);
-    let status = hooks_object_status(entry, &install, false);
-    if status == Status::Registered
-        && entry
-            .and_then(|hook| hook.get("enabled"))
-            .and_then(Value::as_bool)
-            == Some(false)
-    {
-        return Status::NeedsRepair;
-    }
-    status
 }
 
 fn hooks_object_status(

@@ -1,13 +1,13 @@
 //! Embedded Kumu skills management (`~/.kumu/skills/` + per-agent symlinks).
 
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, symlink};
+use std::io;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use super::hooks::temporary_path;
 use super::{Status, is_under_managed, non_empty_env_path};
 
-pub const SKILLS: [(&str, &str); 2] = [
+const SKILLS: [(&str, &str); 2] = [
     (
         "kumu-panes",
         include_str!("../../../../../skills/kumu-panes/SKILL.md"),
@@ -19,12 +19,7 @@ pub const SKILLS: [(&str, &str); 2] = [
 ];
 
 fn home_dir() -> io::Result<PathBuf> {
-    crate::db::db_path()
-        .parent()
-        .and_then(Path::parent)
-        .filter(|path| path.is_absolute())
-        .map(Path::to_path_buf)
-        .ok_or_else(|| io::Error::other("无法确定用户主目录（HOME 未设置）"))
+    crate::require_home_dir()
 }
 
 pub(super) fn managed_skills_dir(home: &Path) -> PathBuf {
@@ -249,34 +244,12 @@ where
 
 fn write_managed_skills(managed: &Path) -> io::Result<()> {
     for (name, contents) in SKILLS {
-        let file = managed.join(name).join("SKILL.md");
-        let parent = file.parent().expect("skill directory");
-        std::fs::create_dir_all(parent)?;
-        if std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(io::Error::other(format!(
-                "托管 Skill 文件不应为符号链接：{}",
-                file.display()
-            )));
-        }
-        if std::fs::read_to_string(&file).ok().as_deref() == Some(contents) {
-            continue;
-        }
-        let temporary = temporary_path(&file);
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&temporary)?;
-        let result = (|| {
-            out.write_all(contents.as_bytes())?;
-            out.sync_all()?;
-            drop(out);
-            std::fs::rename(&temporary, &file)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result?;
+        crate::write_file_atomic(
+            &managed.join(name).join("SKILL.md"),
+            contents,
+            0o644,
+            "托管 Skill 文件不应为符号链接",
+        )?;
     }
     Ok(())
 }

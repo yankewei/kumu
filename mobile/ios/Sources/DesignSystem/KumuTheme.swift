@@ -30,69 +30,29 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
 enum KumuTheme {
     // MARK: - Adaptive Surface & Accent Colors
 
-    static let background = Color(
-        uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(hex: 0x22252B)
-                : UIColor(hex: 0xF9F9F8)
-        }
-    )
+    private static func adaptive(light: UInt32, dark: UInt32) -> Color {
+        Color(uiColor: UIColor { traits in
+            UIColor(hex: traits.userInterfaceStyle == .dark ? dark : light)
+        })
+    }
 
-    static let surface = Color(
-        uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(hex: 0x262931)
-                : UIColor(hex: 0xFFFFFF)
-        }
-    )
+    static let background = adaptive(light: 0xF9F9F8, dark: 0x22252B)
 
-    static let secondarySurface = Color(
-        uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(hex: 0x2C313B)
-                : UIColor(hex: 0xF0F0EE)
-        }
-    )
+    static let surface = adaptive(light: 0xFFFFFF, dark: 0x262931)
 
-    static let border = Color(
-        uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(hex: 0x30343D)
-                : UIColor(hex: 0xE4E4E1)
-        }
-    )
+    static let secondarySurface = adaptive(light: 0xF0F0EE, dark: 0x2C313B)
 
-    static let accent = Color(
-        uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(hex: 0x62ADEF)
-                : UIColor(hex: 0x5570E0)
-        }
-    )
+    static let border = adaptive(light: 0xE4E4E1, dark: 0x30343D)
 
-    static let primaryButton = Color(
-        uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(hex: 0x62ADEF)
-                : UIColor(hex: 0x5570E0)
-        }
-    )
+    static let accent = adaptive(light: 0x5570E0, dark: 0x62ADEF)
 
     /// Full-width call-to-action fill. A shallow top-to-bottom gradient keeps
     /// the large primary buttons from reading as flat, while staying on the
     /// same indigo hue as the rest of the app.
     static let ctaGradient = LinearGradient(
         colors: [
-            Color(uiColor: UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(hex: 0x7DB4FF)
-                    : UIColor(hex: 0x6C84F5)
-            }),
-            Color(uiColor: UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(hex: 0x4E86E8)
-                    : UIColor(hex: 0x4B62DD)
-            }),
+            adaptive(light: 0x6C84F5, dark: 0x7DB4FF),
+            adaptive(light: 0x4B62DD, dark: 0x4E86E8),
         ],
         startPoint: .top,
         endPoint: .bottom
@@ -115,45 +75,15 @@ enum KumuTheme {
 
     // MARK: - Semantic Status Colors (High-contrast in both Light & Dark)
 
-    static let statusPermission = Color(
-        uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(hex: 0xF09B4B)
-                : UIColor(hex: 0xC8640A)
-        }
-    )
+    static let statusPermission = adaptive(light: 0xC8640A, dark: 0xF09B4B)
 
-    static let statusInput = Color(
-        uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(hex: 0xE5C07B)
-                : UIColor(hex: 0xA67008)
-        }
-    )
+    static let statusInput = adaptive(light: 0xA67008, dark: 0xE5C07B)
 
-    static let statusFailed = Color(
-        uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(hex: 0xE06C75)
-                : UIColor(hex: 0xC93B44)
-        }
-    )
+    static let statusFailed = adaptive(light: 0xC93B44, dark: 0xE06C75)
 
-    static let statusRunning = Color(
-        uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(hex: 0x98C379)
-                : UIColor(hex: 0x2E8540)
-        }
-    )
+    static let statusRunning = adaptive(light: 0x2E8540, dark: 0x98C379)
 
-    static let statusCompleted = Color(
-        uiColor: UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(hex: 0x62ADEF)
-                : UIColor(hex: 0x4562D6)
-        }
-    )
+    static let statusCompleted = adaptive(light: 0x4562D6, dark: 0x62ADEF)
 
     static let statusIdle = Color.secondary
 

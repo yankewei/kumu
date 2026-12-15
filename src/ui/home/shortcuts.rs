@@ -1,10 +1,7 @@
 //! Window-level global keyboard shortcuts, sidebar collapse, pane maximize
 //! (zoom), font scaling, and `⌘K` Command Palette host integration.
 
-use gpui::{
-    AnyElement, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, deferred, div, px, svg,
-};
+use gpui::{AnyElement, Context, Entity, KeyDownEvent, Keystroke, Window};
 
 use super::KumuApp;
 use super::terminal::short_cwd_display;
@@ -399,100 +396,40 @@ impl KumuApp {
     /// can always collapse or restore the sidebar.
     pub(super) fn render_sidebar_toggle_button(&self, cx: &Context<Self>) -> AnyElement {
         let theme = KumuTheme::global(cx);
-        let colors = &theme.colors;
         let visible = self.sidebar_visible;
-        let hovered = self.hovered_sidebar_tooltip;
-        let hover_bg = colors.accent.opacity(0.5);
         let unseen = self.agent_status.values().any(|entry| entry.unseen);
-        let fg = if visible {
-            colors.muted_foreground
-        } else {
-            colors.link
-        };
         let tooltip = match (visible, unseen) {
             (true, _) => "折叠侧边栏 ⌘B",
             (false, true) => "展开侧边栏 ⌘B（有未查看的 Agent 状态）",
             (false, false) => "展开侧边栏 ⌘B",
         };
-
-        let button = div()
-            .id("titlebar-sidebar-toggle")
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(24.))
-            .h(px(24.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .bg(if visible {
-                colors.transparent
-            } else {
-                colors.accent
-            })
-            .hover(move |style| style.bg(hover_bg))
-            .on_hover(cx.listener(|this, is_hovered: &bool, _, cx| {
+        crate::ui::titlebar::titlebar_icon_button(
+            "titlebar-sidebar-toggle",
+            "icons/panel-left.svg",
+            !visible,
+            self.hovered_sidebar_tooltip,
+            tooltip,
+            false,
+            (!visible && unseen).then_some((1.0, 7.0)),
+            theme,
+            cx.listener(|this, is_hovered: &bool, _, cx| {
                 if this.hovered_sidebar_tooltip != *is_hovered {
                     this.hovered_sidebar_tooltip = *is_hovered;
                     cx.notify();
                 }
-            }))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, window, cx| {
+            }),
+            cx.listener(|this, _, window, cx| {
                 this.hovered_sidebar_tooltip = false;
                 this.toggle_sidebar(cx);
                 this.focus_terminal(window, cx);
-            }))
-            .child(
-                svg()
-                    .path("icons/panel-left.svg")
-                    .size(px(14.))
-                    .text_color(fg),
-            );
-
-        let mut wrapper = div().relative().child(button);
-        // With the sidebar hidden, the toggle is the only place left to
-        // notice a status change on another project or tab.
-        if !visible && unseen {
-            wrapper = wrapper.child(
-                div()
-                    .absolute()
-                    .top(px(1.))
-                    .right(px(1.))
-                    .w(px(7.))
-                    .h(px(7.))
-                    .rounded(px(3.5))
-                    .bg(colors.link),
-            );
-        }
-        if hovered {
-            wrapper = wrapper.child(
-                deferred(
-                    div()
-                        .absolute()
-                        .top(px(28.))
-                        .left_0()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(theme.radius))
-                        .bg(colors.popover)
-                        .border_1()
-                        .border_color(colors.border)
-                        .shadow_md()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(colors.popover_foreground)
-                        .child(tooltip),
-                )
-                .with_priority(1),
-            );
-        }
-        wrapper.into_any_element()
+            }),
+        )
     }
 
     pub(super) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let items = self.build_palette_items(cx);
         let theme = KumuTheme::global(cx).clone();
-        self.active_palette = Some(ActiveCommandPalette::open(
+        self.active_palette = Some(ActiveCommandPalette::open_palette(
             items,
             &theme,
             window,

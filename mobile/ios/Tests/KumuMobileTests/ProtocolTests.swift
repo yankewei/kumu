@@ -76,7 +76,9 @@ final class ProtocolTests: XCTestCase {
 
     func testParseConnectLinks() {
         let deep = ConnectLink.parse("kumu://connect?h=100.64.0.8&p=9876&t=abc123")
-        XCTAssertEqual(deep, ConnectLink(host: "100.64.0.8", port: 9876, token: "abc123"))
+        XCTAssertEqual(deep?.lanEndpoint, KumuEndpoint(scheme: "ws", host: "100.64.0.8", port: 9876))
+        XCTAssertEqual(deep?.lanToken, "abc123")
+        XCTAssertNil(deep?.remoteEndpoint)
 
         let dual = ConnectLink.parse(
             "kumu://connect?h=192.168.1.10&p=9876&t=lan123&r=https%3A%2F%2Fkumu.example.com&rt=pub456"
@@ -93,7 +95,14 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(wss?.remoteToken, "pub789")
 
         let ws = ConnectLink.parse("ws://127.0.0.1:9876/?token=dev")
-        XCTAssertEqual(ws, ConnectLink(host: "127.0.0.1", port: 9876, token: "dev"))
+        XCTAssertEqual(ws?.lanEndpoint, KumuEndpoint(scheme: "ws", host: "127.0.0.1", port: 9876))
+        XCTAssertEqual(ws?.lanToken, "dev")
+
+        let missingRemoteToken = ConnectLink.parse(
+            "kumu://connect?h=192.168.1.10&p=9876&t=lan123&r=https%3A%2F%2Fkumu.example.com"
+        )
+        XCTAssertEqual(missingRemoteToken?.lanToken, "lan123")
+        XCTAssertNil(missingRemoteToken?.remoteEndpoint)
 
         XCTAssertNil(ConnectLink.parse("kumu://connect?h=127.0.0.1&p=9876"))
         XCTAssertNil(ConnectLink.parse("https://example.com"))

@@ -42,48 +42,9 @@ impl Vt {
             {
                 return None;
             }
-            let mut formatter = std::ptr::null_mut();
-            if ghostty_formatter_terminal_new(std::ptr::null(), &mut formatter, self.term)
-                != GHOSTTY_SUCCESS
-            {
-                return None;
-            }
-            let emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
-            let unwrap = true;
-            let trim = true;
-            ghostty_formatter_set(
-                formatter,
-                GHOSTTY_FORMATTER_OPT_EMIT,
-                &emit as *const _ as *const c_void,
-            );
-            ghostty_formatter_set(
-                formatter,
-                GHOSTTY_FORMATTER_OPT_UNWRAP,
-                &unwrap as *const _ as *const c_void,
-            );
-            ghostty_formatter_set(
-                formatter,
-                GHOSTTY_FORMATTER_OPT_TRIM,
-                &trim as *const _ as *const c_void,
-            );
-            ghostty_formatter_set(
-                formatter,
-                GHOSTTY_FORMATTER_OPT_SELECTION,
-                &selection as *const _ as *const c_void,
-            );
-            let mut ptr: *mut u8 = std::ptr::null_mut();
-            let mut len = 0usize;
-            let status =
-                ghostty_formatter_format_alloc(formatter, std::ptr::null(), &mut ptr, &mut len);
-            let text = if status == GHOSTTY_SUCCESS && !ptr.is_null() && len > 0 {
-                let text =
-                    String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned();
-                ghostty_free(std::ptr::null(), ptr, len);
-                text
-            } else {
-                String::new()
-            };
-            ghostty_formatter_free(formatter);
+            let bytes =
+                self.format_selection(selection, GHOSTTY_FORMATTER_FORMAT_PLAIN, true, true, None)?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
             (!text.is_empty()).then_some(text)
         }
     }

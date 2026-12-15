@@ -8,13 +8,11 @@ mod view;
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Task,
-    Window, div,
+    Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Task, Window, div,
 };
-use nsh_platform_gpui::{AppOptions, AppView, Root};
+use nsh_platform_gpui::{AppView, Root};
 
-use super::mount::MountRegistry;
-use super::theme::{appearance, nsh_theme};
+use super::mount::{MountRegistry, mount_nsh_view, sync_nsh_view_theme};
 use super::toast::ToastItem;
 use crate::agent::{AGENTS, integration};
 use crate::app::NotificationSettings;
@@ -227,9 +225,7 @@ impl SettingsWindow {
         let (events_tx, events_rx) = unbounded::<HostEvent>();
         let (actions_tx, mut actions_rx) = unbounded::<SettingsAction>();
 
-        let kumu_theme = KumuTheme::global(cx);
-        let initial_nsh_theme = nsh_theme(kumu_theme);
-        let initial_appearance = appearance(kumu_theme.mode);
+        let kumu_theme = KumuTheme::global(cx).clone();
 
         let system_fonts = theme::system_fonts(cx)
             .into_iter()
@@ -243,7 +239,7 @@ impl SettingsWindow {
         let initial_state = InitialSettingsState {
             dark: kumu_theme.mode.is_dark(),
             terminal_theme: theme::terminal_theme(cx),
-            terminal_swatches: build_terminal_swatches(kumu_theme),
+            terminal_swatches: build_terminal_swatches(&kumu_theme),
             font_family: kumu_theme.font_family.to_string(),
             font_size: kumu_theme.font_size.round() as u32,
             system_fonts,
@@ -266,35 +262,25 @@ impl SettingsWindow {
             actions_tx,
         });
 
-        let app_view = cx.new(|cx| {
-            let options = AppOptions {
-                title: "Kumu Settings".to_owned(),
-                ..Default::default()
-            };
-            let view = AppView::new(options, window, cx);
-            view.set_theme(Some(initial_nsh_theme), cx);
-            view.set_appearance(initial_appearance, cx);
-            view.load(nsh_platform_gpui::App::Rust(
-                Root::new::<view::SettingsRoot>(move || view::SettingsRootProps {
-                    mount_id: mount_id.into(),
-                }),
-            ));
-            view
-        });
+        let app_view = mount_nsh_view(
+            "Kumu Settings",
+            false,
+            Root::new::<view::SettingsRoot>(move || view::SettingsRootProps {
+                mount_id: mount_id.into(),
+            }),
+            &kumu_theme,
+            window,
+            cx,
+        );
 
         let theme_sub = cx.observe_global::<KumuTheme>(|this: &mut Self, cx| {
-            let kumu_theme = KumuTheme::global(cx);
-            let mapped = nsh_theme(kumu_theme);
-            let mode = appearance(kumu_theme.mode);
+            let kumu_theme = KumuTheme::global(cx).clone();
             let dark = kumu_theme.mode.is_dark();
             let font_family = kumu_theme.font_family.to_string();
             let font_size = kumu_theme.font_size.round() as u32;
             let term_font_family = kumu_theme.mono_font_family.to_string();
             let term_font_size = kumu_theme.mono_font_size.round() as u32;
-            this.app_view.update(cx, |view, cx| {
-                view.set_theme(Some(mapped), cx);
-                view.set_appearance(mode, cx);
-            });
+            sync_nsh_view_theme(&this.app_view, &kumu_theme, cx);
             let _ = this.events_tx.unbounded_send(HostEvent::ThemeChanged {
                 dark,
                 font_family,
@@ -686,7 +672,8 @@ impl SettingsWindow {
 impl Render for SettingsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = KumuTheme::global(cx);
-        let title_bar = crate::ui::titlebar::title_bar("settings-titlebar", theme, None);
+        let title_bar =
+            crate::ui::titlebar::title_bar_with_controls("settings-titlebar", theme, None, None);
         div()
             .flex()
             .flex_col()

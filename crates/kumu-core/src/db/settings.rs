@@ -76,7 +76,7 @@ pub const SETTING_SIDEBAR_VISIBLE: &str = "sidebar_visible";
 
 /// Setting key prefix holding optional extra CLI flags per coding agent
 /// (keyed as `agent_args:<agent_id>`).
-pub const SETTING_AGENT_ARGS_PREFIX: &str = "agent_args:";
+const SETTING_AGENT_ARGS_PREFIX: &str = "agent_args:";
 
 /// Persisted TCP port for the mobile remote bridge (default `"9876"`).
 pub const SETTING_REMOTE_PORT: &str = "remote_port";
@@ -92,7 +92,7 @@ pub const SETTING_REMOTE_PREVENT_SLEEP: &str = "remote_prevent_sleep";
 pub const SETTING_REMOTE_RELAY_URL: &str = "remote_relay_url";
 
 /// Build the setting key storing extra CLI arguments for `agent_id`.
-pub fn agent_args_key(agent_id: &str) -> String {
+fn agent_args_key(agent_id: &str) -> String {
     format!("{SETTING_AGENT_ARGS_PREFIX}{agent_id}")
 }
 
@@ -166,12 +166,7 @@ pub fn set_setting(key: &str, value: &str) -> Result<()> {
 /// is unset or relative so callers never silently write into the current
 /// working directory.
 pub fn db_path() -> std::path::PathBuf {
-    let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) else {
-        return std::path::PathBuf::new();
-    };
-    let home = std::path::PathBuf::from(home);
-    if !home.is_absolute() {
-        return std::path::PathBuf::new();
-    }
-    home.join(".kumu").join("kumu.db")
+    crate::home_dir()
+        .map(|home| home.join(".kumu").join("kumu.db"))
+        .unwrap_or_default()
 }
