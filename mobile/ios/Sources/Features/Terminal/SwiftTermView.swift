@@ -77,6 +77,7 @@ final class TerminalFeed: @unchecked Sendable {
         guard !data.isEmpty || onCommitted != nil else { return }
         let chunk = Chunk(data: data, onCommitted: onCommitted)
         lock.lock()
+        let token = generation
         if view == nil {
             // Cap the backlog: if the view never attaches, do not grow forever.
             // Keep overflow commit callbacks separate so they never overwrite buffered output.
@@ -89,7 +90,7 @@ final class TerminalFeed: @unchecked Sendable {
             return
         }
         lock.unlock()
-        enqueue(chunk)
+        enqueue(chunk, token: token)
     }
 
     /// Drops buffered and in-flight bytes from a previous attachment so a
@@ -102,10 +103,37 @@ final class TerminalFeed: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Atomically clears stale queued output and feeds `resetOnReattach + data`
+    /// in a single serial-queue dispatch so SwiftTerm parses the reset and full
+    /// snapshot together without rendering an intermediate blank frame.
+    func replaceWithSnapshot(_ data: Data, onCommitted: (@Sendable () -> Void)? = nil) {
+        var combined = Data(capacity: TerminalModes.resetOnReattach.utf8.count + data.count)
+        combined.append(contentsOf: TerminalModes.resetOnReattach.utf8)
+        combined.append(data)
+        let chunk = Chunk(data: combined, onCommitted: onCommitted)
+
+        lock.lock()
+        pending.removeAll(keepingCapacity: true)
+        overflowCommits.removeAll(keepingCapacity: true)
+        generation &+= 1
+        let token = generation
+        if view == nil {
+            pending.append(chunk)
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        enqueue(chunk, token: token)
+    }
+
     private func enqueue(_ chunk: Chunk) {
         lock.lock()
         let token = generation
         lock.unlock()
+        enqueue(chunk, token: token)
+    }
+
+    private func enqueue(_ chunk: Chunk, token: UInt64) {
         queue.async { [weak self] in
             guard let self, self.isCurrent(token), let view = self.currentView else { return }
             if !chunk.data.isEmpty {
@@ -362,12 +390,124 @@ struct TerminalKeyboardState: Equatable {
     }
 }
 
+enum TerminalAttachMode: Equatable, Sendable {
+    /// First attach of a pane or after switching to a different pane:
+    /// wait for layout settle, reset immediately, and cover until snapshot commits.
+    case initial
+    /// Re-attaching the same already-rendered pane after a reconnect or manual resync:
+    /// keep the existing screen visible and replace atomically when the new snapshot arrives.
+    case seamless
+}
+
+enum TerminalFrameAction: Equatable, Sendable {
+    case ignore
+    case applyInitialSnapshot(Data)
+    case replaceSnapshotAtomically(Data)
+    case skipIdenticalSnapshot
+    case appendOutput(Data)
+}
+
+/// Thread-safe attempt/snapshot gate for terminal attachments.
+///
+/// Ensures stale frames from previous attach attempts and early `output` frames
+/// arriving before the attempt's `snapshot` cannot corrupt the displayed buffer,
+/// while allowing seamless reconnects to atomically replace the screen (or skip
+/// re-feeding when the snapshot is byte-identical with no intervening live output).
+final class TerminalAttachGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentAttempt: UInt64 = 0
+    private var mode: TerminalAttachMode = .initial
+    private var awaitingSnapshot = false
+    private var allowIdenticalSkip = false
+    private var lastCleanSnapshot: Data?
+
+    static func attachMode(
+        for paneId: UInt64,
+        committedPaneId: UInt64?,
+        hasLaidOutGrid: Bool
+    ) -> TerminalAttachMode {
+        if committedPaneId == paneId, hasLaidOutGrid {
+            return .seamless
+        }
+        return .initial
+    }
+
+    func begin(attempt: UInt64, mode: TerminalAttachMode, allowIdenticalSkip: Bool) {
+        lock.lock()
+        currentAttempt = attempt
+        self.mode = mode
+        self.awaitingSnapshot = true
+        self.allowIdenticalSkip = allowIdenticalSkip
+        if mode == .initial {
+            lastCleanSnapshot = nil
+        }
+        lock.unlock()
+    }
+
+    func accept(_ frame: BinaryFrame, attempt: UInt64) -> TerminalFrameAction {
+        lock.lock()
+        defer { lock.unlock() }
+        guard attempt == currentAttempt else { return .ignore }
+
+        switch frame.kind {
+        case .snapshot:
+            let payload = frame.payload
+            let wasAwaiting = awaitingSnapshot
+            awaitingSnapshot = false
+            switch mode {
+            case .initial:
+                lastCleanSnapshot = payload
+                return .applyInitialSnapshot(payload)
+            case .seamless:
+                if wasAwaiting, allowIdenticalSkip, let prev = lastCleanSnapshot, prev == payload {
+                    return .skipIdenticalSnapshot
+                }
+                lastCleanSnapshot = payload
+                return .replaceSnapshotAtomically(payload)
+            }
+        case .output:
+            guard !awaitingSnapshot else { return .ignore }
+            if !frame.payload.isEmpty {
+                lastCleanSnapshot = nil
+            }
+            return .appendOutput(frame.payload)
+        case .input:
+            return .ignore
+        }
+    }
+
+    func openOutputIfStillAwaiting(attempt: UInt64) {
+        lock.lock()
+        if attempt == currentAttempt, awaitingSnapshot {
+            awaitingSnapshot = false
+        }
+        lock.unlock()
+    }
+
+    func invalidateCleanSnapshot() {
+        lock.lock()
+        lastCleanSnapshot = nil
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        currentAttempt = 0
+        mode = .initial
+        awaitingSnapshot = false
+        allowIdenticalSkip = false
+        lastCleanSnapshot = nil
+        lock.unlock()
+    }
+}
+
 /// Live terminal controller bridging binary VT frames into SwiftTerm's `TerminalView`.
 @MainActor
 final class TerminalController {
     fileprivate weak var view: KumuTerminalView?
     fileprivate var latestGridSize: (cols: Int, rows: Int)?
     var onSnapshotCommitted: ((UInt64) -> Void)?
+    let attachGate = TerminalAttachGate()
     private let feed = TerminalFeed()
 
     func attach(view: KumuTerminalView) {
@@ -380,11 +520,17 @@ final class TerminalController {
         feed.feed(data, onCommitted: onCommitted)
     }
 
+    nonisolated func replaceWithSnapshot(_ data: Data, onCommitted: (@Sendable () -> Void)? = nil) {
+        feed.replaceWithSnapshot(data, onCommitted: onCommitted)
+    }
+
     nonisolated func clearScreen() {
+        attachGate.invalidateCleanSnapshot()
         feed.feed(Data("\u{1B}[2J\u{1B}[H".utf8))
     }
 
     func resetForReattach() {
+        attachGate.invalidateCleanSnapshot()
         feed.reset()
         feed.feed(Data(TerminalModes.resetOnReattach.utf8))
     }

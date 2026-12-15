@@ -103,7 +103,7 @@ struct InboxView: View {
 
         NavigationStack(path: $path) {
             List {
-                if !appState.isConnected {
+                if appState.shouldShowDisconnectedBanner {
                     reconnectBannerSection
                 } else if let error = appState.lastError {
                     errorSection(error)

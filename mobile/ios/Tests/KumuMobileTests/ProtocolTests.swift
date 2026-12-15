@@ -629,6 +629,432 @@ final class ProtocolTests: XCTestCase {
         let didEmptyCommit = await waitUntil { emptyCommitted }
         XCTAssertTrue(didEmptyCommit, "Empty snapshot must still fire commit callback so the cover cannot stick")
     }
+
+    func testForegroundResumeStateTransitions() {
+        var state = ForegroundResumeState()
+
+        // Pulling notification/control center (.inactive -> .active) while connected must not probe or reconnect.
+        state.handleSceneInactive()
+        XCTAssertFalse(state.isForeground)
+        XCTAssertEqual(
+            state.handleSceneActive(isInWorkspace: true, isConnected: true, isConnecting: false),
+            .none
+        )
+
+        // Background keep-alive is only requested when actively viewing a connected terminal.
+        XCTAssertFalse(
+            state.handleSceneBackground(isInWorkspace: true, isTerminalActive: false, isConnected: true)
+        )
+        XCTAssertEqual(
+            state.handleSceneActive(isInWorkspace: true, isConnected: true, isConnecting: false),
+            .probeThenReconnectIfDead
+        )
+
+        XCTAssertTrue(
+            state.handleSceneBackground(isInWorkspace: true, isTerminalActive: true, isConnected: true)
+        )
+        // Disconnect while backgrounded must defer reconnect until foreground return.
+        XCTAssertFalse(state.handleDisconnect())
+        XCTAssertEqual(
+            state.handleSceneActive(isInWorkspace: true, isConnected: false, isConnecting: true),
+            .reconnectImmediately(cancelInFlight: true, silent: true)
+        )
+
+        // Background grace expiration marks recovery needed for immediate silent reconnect on resume.
+        _ = state.handleSceneBackground(isInWorkspace: true, isTerminalActive: true, isConnected: true)
+        state.handleBackgroundGraceExpired()
+        XCTAssertEqual(
+            state.handleSceneActive(isInWorkspace: true, isConnected: false, isConnecting: false),
+            .reconnectImmediately(cancelInFlight: false, silent: true)
+        )
+
+        // Foreground disconnect schedules normal foreground auto-reconnect.
+        XCTAssertTrue(state.handleDisconnect())
+    }
+
+    func testOrderedCandidatesTightensLanTimeoutWithRemoteFallback() {
+        let lan = KumuEndpoint(scheme: "ws", host: "192.168.1.20", port: 9876)
+        let remote = KumuEndpoint(scheme: "wss", host: "relay.kumu.one", port: nil, basePath: "/d/dev")
+
+        let wifiDual = AppState.orderedCandidates(
+            lan: (lan, "lan-tok"),
+            remote: (remote, "rem-tok"),
+            isCellularNetwork: false
+        )
+        XCTAssertEqual(wifiDual.map(\.0), [.lan, .remote])
+        XCTAssertEqual(wifiDual[0].3, 1.0, accuracy: 0.001)
+
+        let wifiLanOnly = AppState.orderedCandidates(
+            lan: (lan, "lan-tok"),
+            remote: nil,
+            isCellularNetwork: false
+        )
+        XCTAssertEqual(wifiLanOnly[0].3, 6.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testTerminalAttachGateAndAtomicSnapshotReplacement() async {
+        XCTAssertEqual(
+            TerminalAttachGate.attachMode(for: 1, committedPaneId: nil, hasLaidOutGrid: true),
+            .initial
+        )
+        XCTAssertEqual(
+            TerminalAttachGate.attachMode(for: 2, committedPaneId: 1, hasLaidOutGrid: true),
+            .initial
+        )
+        XCTAssertEqual(
+            TerminalAttachGate.attachMode(for: 1, committedPaneId: 1, hasLaidOutGrid: false),
+            .initial
+        )
+        XCTAssertEqual(
+            TerminalAttachGate.attachMode(for: 1, committedPaneId: 1, hasLaidOutGrid: true),
+            .seamless
+        )
+
+        let gate = TerminalAttachGate()
+        let snapA = Data("\u{1B}[2J\u{1B}[HFRAME_A".utf8)
+        let snapB = Data("\u{1B}[2J\u{1B}[HFRAME_B".utf8)
+
+        // Initial attach gates early output until snapshot arrives.
+        gate.begin(attempt: 1, mode: .initial, allowIdenticalSkip: false)
+        XCTAssertEqual(
+            gate.accept(BinaryFrame(kind: .output, paneId: 1, payload: Data("early".utf8)), attempt: 1),
+            .ignore
+        )
+        XCTAssertEqual(
+            gate.accept(BinaryFrame(kind: .snapshot, paneId: 1, payload: snapA), attempt: 1),
+            .applyInitialSnapshot(snapA)
+        )
+
+        // Seamless reconnect with identical snapshot and no intervening output skips re-feed.
+        gate.begin(attempt: 2, mode: .seamless, allowIdenticalSkip: true)
+        XCTAssertEqual(
+            gate.accept(BinaryFrame(kind: .output, paneId: 1, payload: Data("stale".utf8)), attempt: 1),
+            .ignore
+        )
+        XCTAssertEqual(
+            gate.accept(BinaryFrame(kind: .output, paneId: 1, payload: Data("pre-snap".utf8)), attempt: 2),
+            .ignore
+        )
+        XCTAssertEqual(
+            gate.accept(BinaryFrame(kind: .snapshot, paneId: 1, payload: snapA), attempt: 2),
+            .skipIdenticalSnapshot
+        )
+
+        // Intervening live output invalidates the clean snapshot fast path.
+        XCTAssertEqual(
+            gate.accept(BinaryFrame(kind: .output, paneId: 1, payload: Data("delta".utf8)), attempt: 2),
+            .appendOutput(Data("delta".utf8))
+        )
+        gate.begin(attempt: 3, mode: .seamless, allowIdenticalSkip: true)
+        XCTAssertEqual(
+            gate.accept(BinaryFrame(kind: .snapshot, paneId: 1, payload: snapA), attempt: 3),
+            .replaceSnapshotAtomically(snapA)
+        )
+
+        // Manual resync (`allowIdenticalSkip: false`) always atomically replaces even for identical bytes.
+        gate.begin(attempt: 4, mode: .seamless, allowIdenticalSkip: false)
+        XCTAssertEqual(
+            gate.accept(BinaryFrame(kind: .snapshot, paneId: 1, payload: snapA), attempt: 4),
+            .replaceSnapshotAtomically(snapA)
+        )
+
+        // Fallback opens output gate if a snapshot is missing.
+        gate.begin(attempt: 5, mode: .seamless, allowIdenticalSkip: true)
+        gate.openOutputIfStillAwaiting(attempt: 5)
+        XCTAssertEqual(
+            gate.accept(BinaryFrame(kind: .output, paneId: 1, payload: Data("after-fallback".utf8)), attempt: 5),
+            .appendOutput(Data("after-fallback".utf8))
+        )
+
+        // Verify `TerminalController.replaceWithSnapshot` atomically replaces displayed screen content.
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        let vc = UIViewController()
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+
+        let tv = KumuTerminalView(
+            frame: CGRect(x: 0, y: 0, width: 393, height: 500),
+            font: UIFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+            options: TerminalOptions(scrollback: SwiftTermView.scrollbackLines)
+        )
+        vc.view.addSubview(tv)
+        window.layoutIfNeeded()
+
+        let controller = TerminalController()
+        controller.attach(view: tv)
+        controller.receive(snapA)
+        let sawA = await waitUntil {
+            tv.visibleRowsText(0..<3).contains(where: { $0.contains("FRAME_A") })
+        }
+        XCTAssertTrue(sawA)
+
+        var replaced = false
+        controller.replaceWithSnapshot(snapB) {
+            Task { @MainActor in replaced = true }
+        }
+        let didReplace = await waitUntil {
+            replaced
+                && tv.visibleRowsText(0..<3).contains(where: { $0.contains("FRAME_B") })
+                && !tv.visibleRowsText(0..<3).contains(where: { $0.contains("FRAME_A") })
+        }
+        XCTAssertTrue(didReplace, "Atomic snapshot replacement must replace stale text cleanly")
+    }
+
+    func testKumuClientGenerationIsolatesStaleCallbacks() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var frames: [UInt64] = []
+            var disconnects: [String] = []
+            func addFrame(_ paneId: UInt64) {
+                lock.lock()
+                frames.append(paneId)
+                lock.unlock()
+            }
+            func addDisconnect(_ reason: String) {
+                lock.lock()
+                disconnects.append(reason)
+                lock.unlock()
+            }
+        }
+
+        let client = KumuClient()
+        let counter = Counter()
+        await client.setFrameHandler { frame in
+            counter.addFrame(frame.paneId)
+        }
+        await client.setDisconnectHandler { reason in
+            counter.addDisconnect(reason)
+        }
+
+        let gen1 = await client.beginTestConnectionGeneration()
+        let gen2 = await client.beginTestConnectionGeneration()
+        XCTAssertNotEqual(gen1, gen2)
+
+        let staleFrame = BinaryFrame(kind: .output, paneId: 10, payload: Data("old".utf8)).encode()
+        let liveFrame = BinaryFrame(kind: .output, paneId: 20, payload: Data("new".utf8)).encode()
+
+        // Stale generation message and error must be ignored completely.
+        await client.handleIncomingMessage(.data(staleFrame), generation: gen1)
+        await client.handleReceiveError("stale socket closed", generation: gen1)
+        XCTAssertEqual(counter.frames, [])
+        XCTAssertEqual(counter.disconnects, [])
+
+        // Current generation message and error are delivered.
+        await client.handleIncomingMessage(.data(liveFrame), generation: gen2)
+        await client.handleReceiveError("live socket closed", generation: gen2)
+        XCTAssertEqual(counter.frames, [20])
+        XCTAssertEqual(counter.disconnects, ["live socket closed"])
+
+        // Generation-fenced disconnect must ignore stale generations and close matching ones.
+        let gen3 = await client.beginTestConnectionGeneration()
+        await client.disconnect(ifGeneration: gen2)
+        let afterStaleDisconnect = await client.currentGeneration
+        XCTAssertEqual(afterStaleDisconnect, gen3)
+
+        await client.disconnect(ifGeneration: gen3)
+        let afterMatchingDisconnect = await client.currentGeneration
+        XCTAssertNotEqual(afterMatchingDisconnect, gen3)
+    }
+
+    @MainActor
+    func testCancelInFlightReconnectDoesNotSelfCancelOrStickReconnecting() async {
+        let state = AppState(forTesting: true)
+        state.testRefreshAfterConnectOverride = {}
+
+        var connectCalls = 0
+        var firstAttemptContinuation: CheckedContinuation<(HostInfo, UInt64), Error>?
+        state.testDisconnectOverride = { _ in
+            if let cont = firstAttemptContinuation {
+                firstAttemptContinuation = nil
+                cont.resume(throwing: KumuClientError.disconnected("cancelled"))
+            }
+        }
+        state.testConnectOverride = { _, _, _ in
+            connectCalls += 1
+            let call = connectCalls
+            if call == 1 {
+                return try await withCheckedThrowingContinuation { cont in
+                    firstAttemptContinuation = cont
+                }
+            }
+            return (
+                HostInfo(name: "Test Mac", version: "0.1.74", protocolVersion: 1, pid: 1, platform: "Darwin"),
+                UInt64(call)
+            )
+        }
+
+        // Start an in-flight reconnect (attempt 1) via `launchReconnect` so
+        // `activeConnectTask` holds attempt 1 while `isConnecting == true`.
+        state.launchReconnect(cancelInFlight: false, silent: false)
+        let startedFirst = await waitUntil { state.isConnecting && connectCalls == 1 }
+        XCTAssertTrue(startedFirst)
+
+        // Trigger a foreground-resume `cancelInFlight: true` reconnect through
+        // `launchReconnect`, which replaces `activeConnectTask` before attempt 2 runs.
+        state.launchReconnect(cancelInFlight: true, silent: true)
+        let completed = await waitUntil {
+            state.isConnected && !state.isConnecting && !state.isReconnecting
+        }
+
+        XCTAssertTrue(completed, "Replacement attempt must complete instead of self-cancelling")
+        XCTAssertEqual(connectCalls, 2)
+        XCTAssertEqual(state.reconnectGeneration, 1)
+    }
+
+    @MainActor
+    func testBackgroundCancelsInFlightReconnectAndBlocksLateCompletion() async {
+        let state = AppState(forTesting: true)
+        state.testRefreshAfterConnectOverride = {}
+
+        var connectCalls = 0
+        var staleContinuation: CheckedContinuation<(HostInfo, UInt64), Error>?
+        var disconnectedGenerations: [UInt64?] = []
+
+        state.testDisconnectOverride = { expectedGen in
+            disconnectedGenerations.append(expectedGen)
+        }
+        state.testConnectOverride = { _, _, _ in
+            connectCalls += 1
+            let call = connectCalls
+            if call == 1 {
+                return try await withCheckedThrowingContinuation { cont in
+                    staleContinuation = cont
+                }
+            }
+            return (
+                HostInfo(name: "Test Mac", version: "0.1.74", protocolVersion: 1, pid: 1, platform: "Darwin"),
+                UInt64(call + 10)
+            )
+        }
+
+        let staleTask = Task { await state.reconnectNow() }
+        let startedStale = await waitUntil { state.isConnecting && staleContinuation != nil }
+        XCTAssertTrue(startedStale)
+
+        // Move to background while attempt 1 is still awaiting `connect`.
+        state.handleSceneDidEnterBackground()
+        XCTAssertFalse(state.isConnecting)
+        XCTAssertFalse(state.isReconnecting)
+
+        // Even if the stale connect resolves late while backgrounded, it must not
+        // mark the app connected or bump `reconnectGeneration`.
+        staleContinuation?.resume(returning: (
+            HostInfo(name: "Stale Mac", version: "0.1.74", protocolVersion: 1, pid: 1, platform: "Darwin"),
+            11
+        ))
+        staleContinuation = nil
+        await staleTask.value
+
+        XCTAssertFalse(state.isConnected)
+        XCTAssertEqual(state.reconnectGeneration, 0)
+        XCTAssertTrue(disconnectedGenerations.contains(11), "Late stale connection must be closed by generation")
+
+        // Returning to foreground starts a fresh attempt that succeeds cleanly.
+        state.handleSceneDidBecomeActive()
+        let reconnected = await waitUntil { state.isConnected && !state.isReconnecting }
+        XCTAssertTrue(reconnected)
+        XCTAssertEqual(state.reconnectGeneration, 1)
+        XCTAssertEqual(connectCalls, 2)
+    }
+
+    @MainActor
+    func testBackgroundGraceExpiryRaceWithForegroundResumeDoesNotTearDownNewConnection() async {
+        let state = AppState(forTesting: true)
+        state.testRefreshAfterConnectOverride = {}
+        state.setTerminalActive(true)
+        state.seedConnectedForTesting(generation: 42)
+
+        var capturedExpiry: (() -> Void)?
+        var endedTaskIds: [UIBackgroundTaskIdentifier] = []
+        var disconnectCalls: [UInt64?] = []
+
+        state.testBeginBackgroundTaskOverride = { _, handler in
+            capturedExpiry = handler
+            return UIBackgroundTaskIdentifier(rawValue: 7)
+        }
+        state.testEndBackgroundTaskOverride = { id in
+            endedTaskIds.append(id)
+        }
+        state.testPingOverride = { _ in }
+        state.testDisconnectOverride = { expectedGen in
+            disconnectCalls.append(expectedGen)
+        }
+
+        // Enter background (requests keep-alive), then return to foreground BEFORE
+        // the system's queued expiration handler runs.
+        state.handleSceneDidEnterBackground()
+        XCTAssertNotNil(capturedExpiry)
+        state.handleSceneDidBecomeActive()
+        XCTAssertEqual(endedTaskIds, [UIBackgroundTaskIdentifier(rawValue: 7)])
+
+        // Fire the stale expiration handler after returning to foreground.
+        capturedExpiry?()
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertTrue(state.isConnected, "Stale expiry handler must not tear down foreground connection")
+        XCTAssertTrue(disconnectCalls.isEmpty)
+
+        // Now verify genuine background expiry ends the task synchronously and
+        // fences disconnect to the expired generation.
+        capturedExpiry = nil
+        endedTaskIds.removeAll()
+        state.handleSceneDidEnterBackground()
+        XCTAssertNotNil(capturedExpiry)
+        capturedExpiry?()
+
+        let expired = await waitUntil { !state.isConnected && !endedTaskIds.isEmpty && disconnectCalls == [42] }
+        XCTAssertTrue(expired, "Genuine background expiry must end background task and fence disconnect to gen 42")
+    }
+
+    @MainActor
+    func testProbeInterruptedDuringInactiveRecoversOnActive() async {
+        let state = AppState(forTesting: true)
+        state.testRefreshAfterConnectOverride = {}
+        state.seedConnectedForTesting(generation: 5)
+
+        var pingCalls = 0
+        var pingContinuation: CheckedContinuation<Void, Error>?
+        var connectCalls = 0
+
+        state.testPingOverride = { _ in
+            pingCalls += 1
+            if pingCalls == 1 {
+                try await withCheckedThrowingContinuation { cont in
+                    pingContinuation = cont
+                }
+            } else {
+                throw KumuClientError.timedOut
+            }
+        }
+        state.testDisconnectOverride = { _ in }
+        state.testConnectOverride = { _, _, _ in
+            connectCalls += 1
+            return (
+                HostInfo(name: "Test Mac", version: "0.1.74", protocolVersion: 1, pid: 1, platform: "Darwin"),
+                UInt64(5 + connectCalls)
+            )
+        }
+
+        // Background -> Active starts a foreground ping probe.
+        state.handleSceneDidEnterBackground()
+        state.handleSceneDidBecomeActive()
+        let probeStarted = await waitUntil { pingCalls == 1 && pingContinuation != nil }
+        XCTAssertTrue(probeStarted)
+
+        // Pulling notification center (.inactive) while probe is in flight cancels
+        // the probe and marks recovery pending.
+        state.handleSceneWillResignActive()
+        pingContinuation?.resume(throwing: KumuClientError.timedOut)
+        pingContinuation = nil
+        try? await Task.sleep(for: .milliseconds(20))
+
+        // Returning to `.active` must re-verify and reconnect when ping fails,
+        // rather than silently staying in a stale connected state.
+        state.handleSceneDidBecomeActive()
+        let recovered = await waitUntil { connectCalls == 1 && state.isConnected && state.reconnectGeneration == 1 }
+        XCTAssertTrue(recovered, "Interrupted probe during .inactive must recover on returning to .active")
+    }
 }
 
 /// Captures everything the terminal view forwards to its delegate — exactly the

@@ -1,6 +1,90 @@
 import Foundation
 import Network
 import Observation
+import UIKit
+
+enum ForegroundResumeAction: Equatable, Sendable {
+    /// Returning from `.inactive` (notification center, control center, system sheet)
+    /// while still connected: resume polling without probing or reconnecting.
+    case none
+    /// Returning from `.background` while the socket still appears connected:
+    /// run a short-timeout ping and immediately silent-reconnect if dead.
+    case probeThenReconnectIfDead
+    /// Connection is known dead or needs fresh recovery on foreground entry:
+    /// start reconnecting immediately without waiting for backoff sleep.
+    case reconnectImmediately(cancelInFlight: Bool, silent: Bool)
+}
+
+/// Pure lifecycle state machine governing foreground/background connection recovery.
+struct ForegroundResumeState: Equatable, Sendable {
+    var isForeground: Bool = true
+    var didEnterBackground: Bool = false
+    var needsResumeReconnect: Bool = false
+
+    mutating func handleSceneInactive() {
+        isForeground = false
+    }
+
+    /// Returns `true` when the app should request a bounded iOS background task
+    /// to keep an active terminal WebSocket alive across brief app switches.
+    mutating func handleSceneBackground(
+        isInWorkspace: Bool,
+        isTerminalActive: Bool,
+        isConnected: Bool
+    ) -> Bool {
+        isForeground = false
+        didEnterBackground = true
+        return isInWorkspace && isTerminalActive && isConnected
+    }
+
+    mutating func handleBackgroundGraceExpired() {
+        needsResumeReconnect = true
+    }
+
+    /// Records a disconnect. Returns `true` when foreground auto-reconnect should
+    /// be scheduled, or `false` when in the background (defer until foreground).
+    mutating func handleDisconnect() -> Bool {
+        if !isForeground {
+            needsResumeReconnect = true
+            return false
+        }
+        return true
+    }
+
+    mutating func handleSceneActive(
+        isInWorkspace: Bool,
+        isConnected: Bool,
+        isConnecting: Bool
+    ) -> ForegroundResumeAction {
+        let cameFromBackground = didEnterBackground
+        let hadPendingReconnect = needsResumeReconnect
+        isForeground = true
+        didEnterBackground = false
+        needsResumeReconnect = false
+
+        guard isInWorkspace else { return .none }
+
+        if !isConnected {
+            if cameFromBackground || hadPendingReconnect {
+                return .reconnectImmediately(cancelInFlight: isConnecting, silent: true)
+            }
+            if isConnecting {
+                return .none
+            }
+            return .reconnectImmediately(cancelInFlight: false, silent: false)
+        }
+
+        if cameFromBackground || hadPendingReconnect {
+            return .probeThenReconnectIfDead
+        }
+        return .none
+    }
+
+    mutating func resetForManualDisconnect() {
+        didEnterBackground = false
+        needsResumeReconnect = false
+    }
+}
 
 enum ConnectionRoute: String, Equatable, Sendable {
     case lan
@@ -100,8 +184,15 @@ final class AppState {
         didSet { persist(isInWorkspace, forKey: "kumu.isInWorkspace") }
     }
     var isReconnecting = false
+    /// True during the brief grace window of a foreground-resume reconnect so
+    /// the red disconnect banner does not flash on every app switch.
+    var isSilentReconnecting = false
     /// Incremented after every successful reconnect so open terminals and artifacts automatically refresh.
     var reconnectGeneration: Int = 0
+
+    var shouldShowDisconnectedBanner: Bool {
+        !isConnected && !isSilentReconnecting
+    }
 
     var hostInfo: HostInfo?
     var connectionError: String?
@@ -137,6 +228,14 @@ final class AppState {
     /// the inbox poll can back off.
     private(set) var isTerminalActive = false
 
+    private var resumeState = ForegroundResumeState()
+    private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundTaskToken: UInt64 = 0
+    private var activeClientGeneration: UInt64?
+    private var connectAttemptId: UInt64 = 0
+    private var activeConnectTask: Task<Void, Never>?
+    private var foregroundProbeTask: Task<Void, Never>?
+    private var silentBannerTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var refreshAfterSendTask: Task<Void, Never>?
@@ -157,6 +256,14 @@ final class AppState {
     /// UI preview hooks seed fake credentials/snapshots; keep them out of
     /// UserDefaults and the on-disk cache.
     private var suppressPersistence = false
+    /// Lightweight lifecycle test hooks; production code always uses `client`
+    /// and `UIApplication.shared` directly.
+    var testConnectOverride: ((KumuEndpoint, String, Double) async throws -> (HostInfo, UInt64))?
+    var testPingOverride: ((Double) async throws -> Void)?
+    var testDisconnectOverride: ((UInt64?) async -> Void)?
+    var testRefreshAfterConnectOverride: (() async -> Void)?
+    var testBeginBackgroundTaskOverride: ((String, @escaping () -> Void) -> UIBackgroundTaskIdentifier)?
+    var testEndBackgroundTaskOverride: ((UIBackgroundTaskIdentifier) -> Void)?
     #endif
 
     private func persist(_ value: Any?, forKey key: String) {
@@ -203,6 +310,35 @@ final class AppState {
         rebuildDerivedState()
         startPathMonitor()
     }
+
+    #if DEBUG
+    /// Isolated in-memory `AppState` for concurrency/lifecycle unit tests.
+    /// Does not read or write UserDefaults/Keychain and does not start `NWPathMonitor`.
+    init(forTesting: Bool) {
+        self.suppressPersistence = forTesting
+        self.host = "192.168.1.20"
+        self.portText = "9876"
+        self.token = "test-lan-token"
+        self.remoteURLText = ""
+        self.remoteToken = ""
+        self.lastHostName = "Test Mac"
+        self.hasSavedPairing = true
+        self.appearanceMode = .system
+        self.terminalFontSize = 12
+        self.isInWorkspace = true
+        rebuildDerivedState()
+    }
+
+    func seedConnectedForTesting(generation: UInt64, route: ConnectionRoute = .lan) {
+        isInWorkspace = true
+        isConnected = true
+        isConnecting = false
+        isReconnecting = false
+        isSilentReconnecting = false
+        activeRoute = route
+        activeClientGeneration = generation
+    }
+    #endif
 
     #if DEBUG
     /// Local UI verification hook (`KUMU_UI_PREVIEW=inbox*`): seeds a fake
@@ -475,9 +611,20 @@ final class AppState {
 
         reconnectTask?.cancel()
         reconnectTask = nil
+        activeConnectTask?.cancel()
+        activeConnectTask = nil
+        foregroundProbeTask?.cancel()
+        foregroundProbeTask = nil
+        cancelSilentReconnectBannerGrace()
+        connectAttemptId &+= 1
+        let attempt = connectAttemptId
         isConnecting = true
         connectionError = nil
-        defer { isConnecting = false }
+        defer {
+            if connectAttemptId == attempt {
+                isConnecting = false
+            }
+        }
 
         await installClientHandlers()
 
@@ -485,12 +632,22 @@ final class AppState {
         var lastErr: Error?
 
         for (route, endpoint, tok, timeout) in candidates {
+            guard !Task.isCancelled, connectAttemptId == attempt else { return false }
             do {
-                let info = try await client.connect(endpoint: endpoint, token: tok, timeoutSeconds: timeout)
+                let (info, connectedGen) = try await performConnect(
+                    endpoint: endpoint,
+                    token: tok,
+                    timeoutSeconds: timeout
+                )
+                guard !Task.isCancelled, connectAttemptId == attempt else {
+                    await performDisconnect(expectedGeneration: connectedGen)
+                    return false
+                }
                 self.hostInfo = info
                 self.lastHostName = info.name
                 self.activeRoute = route
                 self.activeEndpoint = endpoint
+                self.activeClientGeneration = connectedGen
                 if persistOnSuccess {
                     self.hasSavedPairing = true
                     if !effectiveLanToken.isEmpty { KeychainStore.saveToken(effectiveLanToken) }
@@ -499,10 +656,11 @@ final class AppState {
                 self.isConnected = true
                 self.isInWorkspace = true
                 self.isReconnecting = false
+                self.isSilentReconnecting = false
                 self.lastError = nil
                 self.reconnectGeneration += 1
                 Haptics.success()
-                await refreshPanes(forceProjects: true)
+                await performRefreshAfterConnect()
                 startPolling()
                 return true
             } catch {
@@ -510,26 +668,72 @@ final class AppState {
             }
         }
 
+        guard connectAttemptId == attempt else { return false }
         self.isConnected = false
         self.hostInfo = nil
         self.activeRoute = nil
         self.activeEndpoint = nil
+        self.activeClientGeneration = nil
         self.connectionError = lastErr?.localizedDescription ?? "无法连接到桌面端 Kumu。"
         Haptics.error()
         return false
     }
 
-    func reconnectNow() async {
-        guard isInWorkspace, !isConnected, !isConnecting else { return }
-        reconnectTask?.cancel()
-        reconnectTask = nil
+    func reconnectNow(
+        cancelInFlight: Bool = false,
+        silent: Bool = false,
+        scheduleRetryOnFailure: Bool = false,
+        fromBackoffLoop: Bool = false
+    ) async {
+        guard !Task.isCancelled, isInWorkspace, !isConnected else { return }
+        if isConnecting && !cancelInFlight {
+            return
+        }
+
+        if !fromBackoffLoop {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+        }
+        foregroundProbeTask?.cancel()
+        foregroundProbeTask = nil
+
+        connectAttemptId &+= 1
+        let attempt = connectAttemptId
         isReconnecting = true
         isConnecting = true
+        if silent {
+            armSilentReconnectBannerGrace(for: attempt)
+        } else {
+            cancelSilentReconnectBannerGrace()
+        }
         defer {
-            isConnecting = false
+            if connectAttemptId == attempt {
+                isConnecting = false
+                isReconnecting = false
+                activeConnectTask = nil
+                if !isConnected && isForeground {
+                    cancelSilentReconnectBannerGrace()
+                }
+            }
+        }
+
+        if cancelInFlight {
+            await performDisconnect(expectedGeneration: nil)
+            guard !Task.isCancelled, connectAttemptId == attempt, isForeground, isInWorkspace else {
+                if !isForeground && isInWorkspace {
+                    resumeState.needsResumeReconnect = true
+                }
+                return
+            }
         }
 
         await installClientHandlers()
+        guard !Task.isCancelled, connectAttemptId == attempt, isForeground, isInWorkspace else {
+            if !isForeground && isInWorkspace {
+                resumeState.needsResumeReconnect = true
+            }
+            return
+        }
 
         let lan: (KumuEndpoint, String)? = lanEndpoint.flatMap { effectiveLanToken.isEmpty ? nil : ($0, effectiveLanToken) }
         let remote: (KumuEndpoint, String)? = remoteEndpoint.flatMap { effectiveRemoteToken.isEmpty ? nil : ($0, effectiveRemoteToken) }
@@ -537,46 +741,181 @@ final class AppState {
 
         var lastErr: Error?
         for (route, endpoint, tok, timeout) in candidates {
+            guard !Task.isCancelled, connectAttemptId == attempt, isForeground, isInWorkspace else {
+                if !isForeground && isInWorkspace {
+                    resumeState.needsResumeReconnect = true
+                }
+                return
+            }
             do {
-                let info = try await client.connect(endpoint: endpoint, token: tok, timeoutSeconds: timeout)
+                let (info, connectedGen) = try await performConnect(
+                    endpoint: endpoint,
+                    token: tok,
+                    timeoutSeconds: timeout
+                )
+                guard !Task.isCancelled, connectAttemptId == attempt, isForeground, isInWorkspace else {
+                    await performDisconnect(expectedGeneration: connectedGen)
+                    if !isForeground && isInWorkspace {
+                        resumeState.needsResumeReconnect = true
+                    }
+                    return
+                }
                 self.hostInfo = info
                 self.lastHostName = info.name
                 self.activeRoute = route
                 self.activeEndpoint = endpoint
+                self.activeClientGeneration = connectedGen
                 self.isConnected = true
                 self.isReconnecting = false
+                self.cancelSilentReconnectBannerGrace()
                 self.connectionError = nil
                 self.lastError = nil
                 self.reconnectGeneration += 1
-                await refreshPanes(forceProjects: true)
-                startPolling()
+                await performRefreshAfterConnect()
+                if connectAttemptId == attempt, isConnected {
+                    startPolling()
+                }
                 return
             } catch {
                 lastErr = error
             }
         }
 
+        guard connectAttemptId == attempt else { return }
         self.isConnected = false
         self.isReconnecting = false
         self.activeRoute = nil
         self.activeEndpoint = nil
-        self.lastError = "重连失败：\(lastErr?.localizedDescription ?? "桌面端不可达")"
+        self.activeClientGeneration = nil
+        if isForeground && isInWorkspace {
+            self.cancelSilentReconnectBannerGrace()
+            self.lastError = "重连失败：\(lastErr?.localizedDescription ?? "桌面端不可达")"
+            if scheduleRetryOnFailure {
+                scheduleAutoReconnect()
+            }
+        } else if isInWorkspace {
+            resumeState.needsResumeReconnect = true
+        }
+    }
+
+    func handleSceneWillResignActive() {
+        resumeState.handleSceneInactive()
+        isForeground = false
+        if foregroundProbeTask != nil {
+            foregroundProbeTask?.cancel()
+            foregroundProbeTask = nil
+            // An in-flight foreground probe was interrupted before completing;
+            // re-verify or reconnect on returning to `.active`.
+            if isInWorkspace {
+                resumeState.needsResumeReconnect = true
+            }
+        }
+    }
+
+    func handleSceneDidEnterBackground() {
+        let shouldKeepAlive = resumeState.handleSceneBackground(
+            isInWorkspace: isInWorkspace,
+            isTerminalActive: isTerminalActive,
+            isConnected: isConnected
+        )
+        isForeground = false
+        // Stop foreground backoff retries, probes, and banner grace timers while
+        // backgrounded; recovery will run cleanly on returning to `.active`.
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        foregroundProbeTask?.cancel()
+        foregroundProbeTask = nil
+        silentBannerTask?.cancel()
+        silentBannerTask = nil
+
+        // Cancel any in-flight connect attempt so it cannot finish in the
+        // background and bump `reconnectGeneration` or mutate desktop PTY state.
+        if isConnecting || isReconnecting || activeConnectTask != nil {
+            connectAttemptId &+= 1
+            let backgroundFenceAttempt = connectAttemptId
+            activeConnectTask?.cancel()
+            activeConnectTask = nil
+            isConnecting = false
+            isReconnecting = false
+            if isInWorkspace {
+                resumeState.needsResumeReconnect = true
+                isSilentReconnecting = true
+            }
+            Task { [weak self] in
+                guard let self, self.connectAttemptId == backgroundFenceAttempt, !self.isForeground else {
+                    return
+                }
+                await self.performDisconnect(expectedGeneration: nil)
+            }
+        }
+
+        if shouldKeepAlive {
+            beginBackgroundKeepAliveTask()
+        } else {
+            endBackgroundKeepAliveTask()
+        }
     }
 
     func handleSceneDidBecomeActive() {
-        setForeground(true)
-        guard isInWorkspace else { return }
-        if !isConnected {
-            guard !isConnecting else { return }
-            Task { await reconnectNow() }
-        } else {
-            Task {
+        endBackgroundKeepAliveTask()
+        let action = resumeState.handleSceneActive(
+            isInWorkspace: isInWorkspace,
+            isConnected: isConnected,
+            isConnecting: isConnecting
+        )
+        isForeground = true
+
+        switch action {
+        case .none:
+            if isConnected {
+                cancelSilentReconnectBannerGrace()
+            }
+        case .reconnectImmediately(let cancelInFlight, let silent):
+            launchReconnect(cancelInFlight: cancelInFlight, silent: silent)
+        case .probeThenReconnectIfDead:
+            foregroundProbeTask?.cancel()
+            let probeAttempt = connectAttemptId
+            let probedGeneration = activeClientGeneration
+            foregroundProbeTask = Task { [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.connectAttemptId == probeAttempt {
+                        self.foregroundProbeTask = nil
+                    }
+                }
                 do {
-                    try await client.ping(timeoutSeconds: 3)
-                    await refreshPanes()
+                    try await self.performPing(timeoutSeconds: 1.5)
+                    guard !Task.isCancelled, self.isConnected, self.isForeground,
+                          self.connectAttemptId == probeAttempt else { return }
+                    await self.performRefreshAfterProbe()
                 } catch {
-                    await client.disconnect()
-                    handleDisconnect(reason: "连接已失效，正在重连")
+                    guard !Task.isCancelled, self.isInWorkspace,
+                          self.connectAttemptId == probeAttempt else { return }
+                    self.pollTask?.cancel()
+                    self.pollTask = nil
+                    self.isSilentReconnecting = true
+                    self.isConnected = false
+                    self.hostInfo = nil
+                    self.activeRoute = nil
+                    self.activeClientGeneration = nil
+                    if !self.isForeground {
+                        // Probe failed while leaving foreground (e.g. `.inactive`);
+                        // mark recovery needed so the next `.active` reconnects.
+                        self.resumeState.needsResumeReconnect = true
+                        await self.performDisconnect(expectedGeneration: probedGeneration)
+                        return
+                    }
+                    await self.performDisconnect(expectedGeneration: probedGeneration)
+                    guard !Task.isCancelled, self.isInWorkspace, self.isForeground,
+                          self.connectAttemptId == probeAttempt else {
+                        if !self.isInWorkspace {
+                            self.cancelSilentReconnectBannerGrace()
+                        } else if !self.isForeground {
+                            self.resumeState.needsResumeReconnect = true
+                        }
+                        return
+                    }
+                    self.launchReconnect(cancelInFlight: true, silent: true)
                 }
             }
         }
@@ -584,6 +923,7 @@ final class AppState {
 
     func setForeground(_ active: Bool) {
         isForeground = active
+        resumeState.isForeground = active
     }
 
     func setTerminalActive(_ active: Bool) {
@@ -592,6 +932,14 @@ final class AppState {
     }
 
     func disconnect(forgetPairing: Bool = false) async {
+        endBackgroundKeepAliveTask()
+        resumeState.resetForManualDisconnect()
+        connectAttemptId &+= 1
+        activeConnectTask?.cancel()
+        activeConnectTask = nil
+        foregroundProbeTask?.cancel()
+        foregroundProbeTask = nil
+        cancelSilentReconnectBannerGrace()
         pollTask?.cancel()
         pollTask = nil
         reconnectTask?.cancel()
@@ -601,12 +949,14 @@ final class AppState {
         cacheWriteTask?.cancel()
         cacheWriteTask = nil
         frameRouter.removeAll()
-        await client.disconnect()
+        await performDisconnect(expectedGeneration: nil)
         isConnected = false
+        isConnecting = false
         isInWorkspace = false
         isReconnecting = false
         activeRoute = nil
         activeEndpoint = nil
+        activeClientGeneration = nil
         hostInfo = nil
         panes = []
         projects = []
@@ -854,9 +1204,12 @@ final class AppState {
 
     // MARK: - Networking internals
 
-    private func orderedCandidates(
+    /// Candidate ordering used by both initial connect and reconnect.
+    /// Extracted as a static helper for deterministic unit testing.
+    nonisolated static func orderedCandidates(
         lan: (KumuEndpoint, String)?,
-        remote: (KumuEndpoint, String)?
+        remote: (KumuEndpoint, String)?,
+        isCellularNetwork: Bool
     ) -> [(ConnectionRoute, KumuEndpoint, String, Double)] {
         var list: [(ConnectionRoute, KumuEndpoint, String, Double)] = []
         if isCellularNetwork {
@@ -867,8 +1220,9 @@ final class AppState {
                 list.append((.lan, ep, tok, 3))
             }
         } else {
-            // On Wi-Fi: prefer LAN with a fast timeout when a remote fallback exists.
-            let lanTimeout: Double = remote != nil ? 2.2 : 6.0
+            // On Wi-Fi: prefer LAN with a tight 1.0s timeout when a remote fallback
+            // exists so external Wi-Fi reconnects do not stall for multiple seconds.
+            let lanTimeout: Double = remote != nil ? 1.0 : 6.0
             if let (ep, tok) = lan {
                 list.append((.lan, ep, tok, lanTimeout))
             }
@@ -877,6 +1231,191 @@ final class AppState {
             }
         }
         return list
+    }
+
+    private func orderedCandidates(
+        lan: (KumuEndpoint, String)?,
+        remote: (KumuEndpoint, String)?
+    ) -> [(ConnectionRoute, KumuEndpoint, String, Double)] {
+        Self.orderedCandidates(lan: lan, remote: remote, isCellularNetwork: isCellularNetwork)
+    }
+
+    func launchReconnect(cancelInFlight: Bool, silent: Bool) {
+        if cancelInFlight {
+            activeConnectTask?.cancel()
+            activeConnectTask = nil
+        } else if isConnecting {
+            return
+        }
+        activeConnectTask = Task { [weak self] in
+            await self?.reconnectNow(
+                cancelInFlight: cancelInFlight,
+                silent: silent,
+                scheduleRetryOnFailure: true
+            )
+        }
+    }
+
+    private func armSilentReconnectBannerGrace(for attempt: UInt64) {
+        silentBannerTask?.cancel()
+        isSilentReconnecting = true
+        silentBannerTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled, let self, self.connectAttemptId == attempt, !self.isConnected else {
+                return
+            }
+            self.isSilentReconnecting = false
+        }
+    }
+
+    private func cancelSilentReconnectBannerGrace() {
+        silentBannerTask?.cancel()
+        silentBannerTask = nil
+        isSilentReconnecting = false
+    }
+
+    private func performConnect(
+        endpoint: KumuEndpoint,
+        token: String,
+        timeoutSeconds: Double
+    ) async throws -> (HostInfo, UInt64) {
+        #if DEBUG
+        if let override = testConnectOverride {
+            return try await override(endpoint, token, timeoutSeconds)
+        }
+        #endif
+        let info = try await client.connect(endpoint: endpoint, token: token, timeoutSeconds: timeoutSeconds)
+        let gen = await client.currentGeneration
+        return (info, gen)
+    }
+
+    private func performPing(timeoutSeconds: Double) async throws {
+        #if DEBUG
+        if let override = testPingOverride {
+            try await override(timeoutSeconds)
+            return
+        }
+        #endif
+        try await client.ping(timeoutSeconds: timeoutSeconds)
+    }
+
+    private func performDisconnect(expectedGeneration: UInt64?) async {
+        #if DEBUG
+        if let override = testDisconnectOverride {
+            await override(expectedGeneration)
+            return
+        }
+        #endif
+        if let expectedGeneration {
+            await client.disconnect(ifGeneration: expectedGeneration)
+        } else {
+            await client.disconnect()
+        }
+    }
+
+    private func performRefreshAfterConnect() async {
+        #if DEBUG
+        if let override = testRefreshAfterConnectOverride {
+            await override()
+            return
+        }
+        #endif
+        await refreshPanes(forceProjects: true)
+    }
+
+    private func performRefreshAfterProbe() async {
+        #if DEBUG
+        if let override = testRefreshAfterConnectOverride {
+            await override()
+            return
+        }
+        #endif
+        await refreshPanes()
+    }
+
+    private func beginBackgroundKeepAliveTask() {
+        endBackgroundKeepAliveTask()
+        backgroundTaskToken &+= 1
+        let token = backgroundTaskToken
+        let expectedGen = activeClientGeneration
+        let beginAction: (String, @escaping () -> Void) -> UIBackgroundTaskIdentifier
+        #if DEBUG
+        beginAction = testBeginBackgroundTaskOverride ?? { name, handler in
+            UIApplication.shared.beginBackgroundTask(withName: name, expirationHandler: handler)
+        }
+        #else
+        beginAction = { name, handler in
+            UIApplication.shared.beginBackgroundTask(withName: name, expirationHandler: handler)
+        }
+        #endif
+        backgroundTaskId = beginAction("KumuTerminalKeepAlive") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleBackgroundKeepAliveExpired(token: token, expectedGeneration: expectedGen)
+            }
+        }
+    }
+
+    private func endBackgroundKeepAliveTask() {
+        backgroundTaskToken &+= 1
+        guard backgroundTaskId != .invalid else { return }
+        let id = backgroundTaskId
+        backgroundTaskId = .invalid
+        endSystemBackgroundTask(id)
+    }
+
+    private func endSystemBackgroundTask(_ id: UIBackgroundTaskIdentifier) {
+        #if DEBUG
+        if let override = testEndBackgroundTaskOverride {
+            override(id)
+            return
+        }
+        #endif
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
+    private func handleBackgroundKeepAliveExpired(token: UInt64, expectedGeneration: UInt64?) {
+        guard backgroundTaskToken == token,
+              backgroundTaskId != .invalid,
+              !isForeground,
+              resumeState.didEnterBackground else {
+            return
+        }
+        // End the iOS background task synchronously before any async cleanup
+        // to avoid watchdog termination.
+        let taskId = backgroundTaskId
+        backgroundTaskId = .invalid
+        backgroundTaskToken &+= 1
+        endSystemBackgroundTask(taskId)
+
+        resumeState.handleBackgroundGraceExpired()
+        connectAttemptId &+= 1
+        activeConnectTask?.cancel()
+        activeConnectTask = nil
+        foregroundProbeTask?.cancel()
+        foregroundProbeTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        silentBannerTask?.cancel()
+        silentBannerTask = nil
+        pollTask?.cancel()
+        pollTask = nil
+
+        isConnected = false
+        isConnecting = false
+        isReconnecting = false
+        isSilentReconnecting = isInWorkspace
+        hostInfo = nil
+        activeRoute = nil
+        activeClientGeneration = nil
+
+        // Generation-fenced disconnect: even if this async task executes after
+        // returning to the foreground and establishing a newer connection, it
+        // cannot tear down the newer socket.
+        if let expectedGeneration {
+            Task { [weak self] in
+                await self?.performDisconnect(expectedGeneration: expectedGeneration)
+            }
+        }
     }
 
     private func startPathMonitor() {
@@ -890,8 +1429,14 @@ final class AppState {
                 self.lastPathSignature = signature
                 self.isCellularNetwork = cellular
                 guard changed, self.isInWorkspace, path.status == .satisfied else { return }
+                guard self.isForeground else {
+                    if !self.isConnected || (cellular && self.activeRoute == .lan && self.remoteEndpoint != nil) {
+                        self.resumeState.needsResumeReconnect = true
+                    }
+                    return
+                }
                 if !self.isConnected {
-                    await self.reconnectNow()
+                    self.launchReconnect(cancelInFlight: false, silent: false)
                 } else if cellular && self.activeRoute == .lan && self.remoteEndpoint != nil {
                     // Switched from Wi-Fi to cellular while on LAN; proactively pivot to remote.
                     await self.client.disconnect()
@@ -943,27 +1488,46 @@ final class AppState {
     private func handleDisconnect(reason: String) {
         pollTask?.cancel()
         pollTask = nil
+        foregroundProbeTask?.cancel()
+        foregroundProbeTask = nil
         isConnected = false
         hostInfo = nil
         activeRoute = nil
+        activeClientGeneration = nil
 
         if isInWorkspace {
-            lastError = "与桌面端断开连接"
-            scheduleAutoReconnect()
+            let shouldScheduleForegroundRetry = resumeState.handleDisconnect()
+            if shouldScheduleForegroundRetry {
+                cancelSilentReconnectBannerGrace()
+                lastError = "与桌面端断开连接"
+                scheduleAutoReconnect()
+            } else {
+                // Disconnected while inactive/backgrounded: defer reconnection
+                // until foreground return and keep the banner suppressed until
+                // the foreground resume grace window expires or fails.
+                reconnectTask?.cancel()
+                reconnectTask = nil
+                isSilentReconnecting = true
+                endBackgroundKeepAliveTask()
+            }
         } else {
+            cancelSilentReconnectBannerGrace()
             connectionError = reason
         }
     }
 
     private func scheduleAutoReconnect() {
+        guard isForeground, isInWorkspace else { return }
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
             let delays: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(8)]
             for delay in delays {
                 guard !Task.isCancelled else { return }
                 try? await Task.sleep(for: delay)
-                guard !Task.isCancelled, let self, self.isInWorkspace, !self.isConnected else { return }
-                await self.reconnectNow()
+                guard !Task.isCancelled, let self, self.isForeground, self.isInWorkspace, !self.isConnected else {
+                    return
+                }
+                await self.reconnectNow(fromBackoffLoop: true)
                 if self.isConnected { return }
             }
         }

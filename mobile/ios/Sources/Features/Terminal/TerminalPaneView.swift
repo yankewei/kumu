@@ -23,6 +23,7 @@ struct TerminalPaneView: View {
     @State private var isAttaching = true
     @State private var showAttachingSpinner = false
     @State private var isAttached = false
+    @State private var committedPaneId: UInt64?
     @State private var isViewVisible = false
     @State private var attachAttempt: UInt64 = 0
     @State private var attachRpcCompleted = false
@@ -203,7 +204,7 @@ struct TerminalPaneView: View {
                     .transition(.opacity)
                 }
 
-                if !appState.isConnected {
+                if appState.shouldShowDisconnectedBanner {
                     disconnectedBanner
                         .transition(.move(edge: .top).combined(with: .opacity))
                 } else if let errorMessage {
@@ -449,7 +450,7 @@ struct TerminalPaneView: View {
 
             Button {
                 Haptics.lightTap()
-                Task { await attach(paneId: activePaneId, waitForLayoutSettle: false) }
+                Task { await attach(paneId: activePaneId, waitForLayoutSettle: false, allowIdenticalSkip: false) }
             } label: {
                 Label("重新同步画面", systemImage: "arrow.clockwise")
             }
@@ -885,6 +886,8 @@ struct TerminalPaneView: View {
         Haptics.selection()
         let oldPaneId = activePaneId
         detach(paneId: oldPaneId)
+        committedPaneId = nil
+        controller.attachGate.reset()
         controller.resetForReattach()
         paneMode = .terminal
         artifactList = nil
@@ -997,40 +1000,72 @@ struct TerminalPaneView: View {
         isComposeFocused = true
     }
 
-    private func attach(paneId: UInt64, waitForLayoutSettle: Bool = true) async {
+    private func attach(
+        paneId: UInt64,
+        waitForLayoutSettle: Bool = true,
+        allowIdenticalSkip: Bool = true
+    ) async {
         attachAttempt &+= 1
         let attempt = attachAttempt
-        isAttaching = true
-        showAttachingSpinner = false
+        let existingGrid = controller.currentGridSize()
+        let mode = TerminalAttachGate.attachMode(
+            for: paneId,
+            committedPaneId: committedPaneId,
+            hasLaidOutGrid: existingGrid != nil
+        )
+
         attachRpcCompleted = false
         attachSnapshotCommitted = false
         attachSpinnerTask?.cancel()
+        attachSpinnerTask = nil
         snapshotRevealFallbackTask?.cancel()
-        attachSpinnerTask = Task {
-            try? await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled, attachAttempt == attempt, isAttaching else { return }
-            showAttachingSpinner = true
+        snapshotRevealFallbackTask = nil
+
+        if mode == .initial {
+            isAttaching = true
+            showAttachingSpinner = false
+            attachSpinnerTask = Task {
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled, attachAttempt == attempt, isAttaching else { return }
+                showAttachingSpinner = true
+            }
+        } else {
+            // Same pane re-attaching after reconnect: keep the previous screen
+            // visible with no opaque cover or "syncing" spinner.
+            isAttaching = false
+            showAttachingSpinner = false
         }
 
         guard appState.isConnected else {
-            // Stay on the "syncing" overlay; a successful (re)connect bumps
+            // Stay on the current view (covered for initial attach, visible for
+            // seamless reconnect); a successful (re)connect bumps
             // `reconnectGeneration`, which re-runs this task.
             return
         }
         isAttached = false
         lastSentSize = nil
         errorMessage = nil
-        controller.resetForReattach()
 
         let terminalController = controller
+        terminalController.attachGate.begin(
+            attempt: attempt,
+            mode: mode,
+            allowIdenticalSkip: allowIdenticalSkip
+        )
+        if mode == .initial {
+            terminalController.resetForReattach()
+        }
+
         terminalController.onSnapshotCommitted = { committedAttempt in
-            markSnapshotCommitted(for: committedAttempt)
+            markSnapshotCommitted(for: committedAttempt, paneId: paneId)
         }
         appState.registerTerminalHandler(paneId: paneId) { [weak terminalController] frame in
-            switch frame.kind {
-            case .snapshot:
-                guard let terminalController else { break }
-                terminalController.receive(frame.payload) {
+            guard let terminalController else { return }
+            switch terminalController.attachGate.accept(frame, attempt: attempt) {
+            case .ignore:
+                break
+            case .applyInitialSnapshot(let payload):
+                terminalController.receive(payload) {
                     Task { @MainActor in
                         // Give SwiftTerm one display frame after parsing the
                         // snapshot so Metal/CoreGraphics presents populated
@@ -1039,19 +1074,29 @@ struct TerminalPaneView: View {
                         terminalController.onSnapshotCommitted?(attempt)
                     }
                 }
-            case .output:
-                terminalController?.receive(frame.payload)
-            case .input:
-                break
+            case .replaceSnapshotAtomically(let payload):
+                terminalController.replaceWithSnapshot(payload) {
+                    Task { @MainActor in
+                        terminalController.onSnapshotCommitted?(attempt)
+                    }
+                }
+            case .skipIdenticalSnapshot:
+                Task { @MainActor in
+                    terminalController.onSnapshotCommitted?(attempt)
+                }
+            case .appendOutput(let payload):
+                terminalController.receive(payload)
             }
         }
         // Attaching with the settled phone grid means the desktop resizes once
         // *before* taking the snapshot, avoiding a follow-up resize redraw.
         let grid: (cols: Int, rows: Int)?
-        if waitForLayoutSettle {
+        if mode == .seamless {
+            grid = existingGrid ?? controller.currentGridSize()
+        } else if waitForLayoutSettle {
             grid = await waitForStableGridSize()
         } else {
-            grid = controller.currentGridSize()
+            grid = existingGrid ?? controller.currentGridSize()
         }
         guard !Task.isCancelled, activePaneId == paneId, attachAttempt == attempt else { return }
         do {
@@ -1066,13 +1111,18 @@ struct TerminalPaneView: View {
             isAttached = true
             attachRpcCompleted = true
             if attachSnapshotCommitted {
+                committedPaneId = paneId
                 revealTerminal(for: attempt)
             } else {
                 // Fallback so an empty/dropped snapshot can never keep the
-                // cover up indefinitely.
+                // cover up or keep output gated indefinitely.
                 snapshotRevealFallbackTask = Task {
                     try? await Task.sleep(for: .milliseconds(400))
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, attachAttempt == attempt else { return }
+                    controller.attachGate.openOutputIfStillAwaiting(attempt: attempt)
+                    if isAttached, activePaneId == paneId {
+                        committedPaneId = paneId
+                    }
                     revealTerminal(for: attempt)
                 }
             }
@@ -1085,14 +1135,18 @@ struct TerminalPaneView: View {
             }
         } catch {
             guard !Task.isCancelled, activePaneId == paneId, attachAttempt == attempt else { return }
+            controller.attachGate.openOutputIfStillAwaiting(attempt: attempt)
             errorMessage = error.localizedDescription
             revealTerminal(for: attempt)
         }
     }
 
-    private func markSnapshotCommitted(for attempt: UInt64) {
+    private func markSnapshotCommitted(for attempt: UInt64, paneId: UInt64) {
         guard attachAttempt == attempt else { return }
         attachSnapshotCommitted = true
+        if activePaneId == paneId {
+            committedPaneId = paneId
+        }
         if attachRpcCompleted {
             revealTerminal(for: attempt)
         }

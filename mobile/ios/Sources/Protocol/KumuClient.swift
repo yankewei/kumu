@@ -38,6 +38,7 @@ public actor KumuClient {
     private var session: URLSession?
     private var socket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
+    private var connectionGeneration: UInt64 = 0
     private var nextId: UInt64 = 1
     private var pending: [UInt64: CheckedContinuation<Data, Error>] = [:]
     private var frameHandler: (@Sendable (BinaryFrame) -> Void)?
@@ -69,23 +70,32 @@ public actor KumuClient {
         let urlSession = URLSession(configuration: config)
         let ws = urlSession.webSocketTask(with: request)
         ws.maximumMessageSize = 4 * 1024 * 1024
+        connectionGeneration &+= 1
+        let gen = connectionGeneration
         self.session = urlSession
         self.socket = ws
         ws.resume()
 
         receiveTask = Task { [weak self] in
-            await self?.receiveLoop(ws)
+            await self?.receiveLoop(ws, generation: gen)
         }
 
         do {
             return try await hostInfo(timeoutSeconds: timeoutSeconds)
         } catch {
-            disconnect()
+            if connectionGeneration == gen {
+                disconnect()
+            }
             throw error
         }
     }
 
+    public var currentGeneration: UInt64 {
+        connectionGeneration
+    }
+
     public func disconnect() {
+        connectionGeneration &+= 1
         receiveTask?.cancel()
         receiveTask = nil
         socket?.cancel(with: .normalClosure, reason: nil)
@@ -97,6 +107,13 @@ public actor KumuClient {
         for (_, cont) in waiting {
             cont.resume(throwing: KumuClientError.disconnected("Connection closed"))
         }
+    }
+
+    /// Disconnects only when the client is still on `expected` generation so a
+    /// delayed background expiry/cleanup task can never tear down a newer connection.
+    public func disconnect(ifGeneration expected: UInt64) {
+        guard connectionGeneration == expected else { return }
+        disconnect()
     }
 
     public func hostInfo(timeoutSeconds: Double = 10) async throws -> HostInfo {
@@ -255,6 +272,7 @@ public actor KumuClient {
         timeoutSeconds: Double = 15
     ) async throws -> ResultType {
         guard let socket else { throw KumuClientError.notConnected }
+        let gen = connectionGeneration
         let id = nextId
         nextId += 1
 
@@ -267,7 +285,7 @@ public actor KumuClient {
         let timeoutTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(timeoutSeconds))
             guard !Task.isCancelled else { return }
-            await self?.failPending(id: id, error: KumuClientError.timedOut)
+            await self?.failPending(id: id, generation: gen, error: KumuClientError.timedOut)
         }
         defer { timeoutTask.cancel() }
 
@@ -277,7 +295,7 @@ public actor KumuClient {
                 do {
                     try await socket.send(.string(text))
                 } catch {
-                    self.failPending(id: id, error: error)
+                    self.failPending(id: id, generation: gen, error: error)
                 }
             }
         }
@@ -292,42 +310,67 @@ public actor KumuClient {
         return result
     }
 
-    private func failPending(id: UInt64, error: Error) {
+    private func failPending(id: UInt64, generation: UInt64, error: Error) {
+        guard generation == connectionGeneration else { return }
         if let cont = pending.removeValue(forKey: id) {
             cont.resume(throwing: error)
         }
     }
 
-    private func receiveLoop(_ ws: URLSessionWebSocketTask) async {
-        while !Task.isCancelled {
+    private func receiveLoop(_ ws: URLSessionWebSocketTask, generation: UInt64) async {
+        while !Task.isCancelled, generation == connectionGeneration, self.socket === ws {
             do {
                 let message = try await ws.receive()
-                switch message {
-                case .string(let text):
-                    if let data = text.data(using: .utf8),
-                       let peek = try? self.decoder.decode(RpcIdPeek.self, from: data),
-                       let cont = pending.removeValue(forKey: peek.id) {
-                        cont.resume(returning: data)
-                    }
-                case .data(let data):
-                    if let frame = BinaryFrame.decode(data) {
-                        frameHandler?(frame)
-                    }
-                @unknown default:
+                guard !Task.isCancelled, generation == connectionGeneration, self.socket === ws else {
                     break
                 }
+                handleIncomingMessage(message, generation: generation)
             } catch {
                 if !Task.isCancelled {
-                    let message = error.localizedDescription
-                    let waiting = pending
-                    pending.removeAll()
-                    for (_, cont) in waiting {
-                        cont.resume(throwing: KumuClientError.disconnected(message))
-                    }
-                    disconnectHandler?(message)
+                    handleReceiveError(error.localizedDescription, generation: generation, socket: ws)
                 }
                 break
             }
         }
     }
+
+    func handleIncomingMessage(_ message: URLSessionWebSocketTask.Message, generation: UInt64) {
+        guard generation == connectionGeneration else { return }
+        switch message {
+        case .string(let text):
+            if let data = text.data(using: .utf8),
+               let peek = try? self.decoder.decode(RpcIdPeek.self, from: data),
+               let cont = pending.removeValue(forKey: peek.id) {
+                cont.resume(returning: data)
+            }
+        case .data(let data):
+            if let frame = BinaryFrame.decode(data) {
+                frameHandler?(frame)
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    func handleReceiveError(_ message: String, generation: UInt64, socket ws: URLSessionWebSocketTask? = nil) {
+        guard generation == connectionGeneration else { return }
+        if let ws, self.socket !== ws {
+            return
+        }
+        let waiting = pending
+        pending.removeAll()
+        for (_, cont) in waiting {
+            cont.resume(throwing: KumuClientError.disconnected(message))
+        }
+        disconnectHandler?(message)
+    }
+
+    #if DEBUG
+    /// Test helper: advances generation and returns the active generation so unit
+    /// tests can verify stale receive/error callbacks are ignored without opening a socket.
+    func beginTestConnectionGeneration() -> UInt64 {
+        connectionGeneration &+= 1
+        return connectionGeneration
+    }
+    #endif
 }

@@ -26,8 +26,10 @@ struct KumuMobileApp: App {
                 switch newPhase {
                 case .active:
                     appState.handleSceneDidBecomeActive()
-                case .background, .inactive:
-                    appState.setForeground(false)
+                case .inactive:
+                    appState.handleSceneWillResignActive()
+                case .background:
+                    appState.handleSceneDidEnterBackground()
                 @unknown default:
                     break
                 }
