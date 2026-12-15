@@ -10,12 +10,21 @@ use futures::channel::mpsc::UnboundedReceiver;
 use crate::agent::launch::{AgentCommand, PaneLaunch, SESSION_PREFIX, authenticated_session};
 use crate::agent::status::{
     STATUS_PREFIX, StatusSignal, TITLE_PREFIX, TITLE_PROMPT_PREFIX, clean_reported_title,
+    clean_session_title,
 };
-use crate::db::{AgentSessionRecord, Project, Store, db_path};
+use crate::db::{AgentSessionRecord, Project, Store, TitleTrust, db_path};
 use crate::term::{
     KeyInput, MouseInput, MouseMods, Snapshot, Term, TermColors, TermNotification,
-    TermProgramStatus,
+    TermProgramStatus, shown_title,
 };
+
+/// The shown OSC title when it differs from the last one published. Spinner
+/// frames and blinking status marks normalize to the same value, so they do
+/// not keep emitting `PaneTitle`.
+fn changed_pane_title(last_title: &str, raw_title: &str) -> Option<String> {
+    let shown = shown_title(raw_title);
+    (shown != last_title).then_some(shown)
+}
 
 /// A resumed conversation that dies almost immediately usually names a session
 /// that no longer exists. One fresh-conversation retry is better than dropping
@@ -147,7 +156,7 @@ pub struct LiveTerm {
     /// conversation the user actually ended.
     pub started: Instant,
     pub last_notification: Option<(Instant, TermNotification)>,
-    /// Last observed OSC 0/2 title, so `PaneTitle` only fires on change.
+    /// Last shown OSC 0/2 title, so `PaneTitle` only fires on a meaningful change.
     pub last_title: String,
 }
 
@@ -489,8 +498,13 @@ impl WorkspaceCore {
                     Some(prompt) => (true, prompt),
                     None => (false, rest),
                 };
+                let cleaned = if is_prompt {
+                    clean_reported_title(raw, true)
+                } else {
+                    clean_session_title(raw)
+                };
                 if let Some(pane) = owning_pane
-                    && let Some(title) = clean_reported_title(raw, is_prompt)
+                    && let Some(title) = cleaned
                 {
                     pending_events.push(WorkspaceEvent::AgentTitle {
                         pane,
@@ -531,13 +545,13 @@ impl WorkspaceCore {
         if let Some(text) = term.take_clipboard_write() {
             pending_events.push(WorkspaceEvent::ClipboardWrite(text));
         }
-        if snapshot.title != live.last_title {
-            live.last_title = snapshot.title.clone();
+        if let Some(title) = changed_pane_title(&live.last_title, &snapshot.title) {
+            live.last_title = title.clone();
             if let Some(pane) = owning_pane {
                 pending_events.push(WorkspaceEvent::PaneTitle {
                     pane,
                     project: project_id,
-                    title: snapshot.title.clone(),
+                    title,
                 });
             }
         }
@@ -639,7 +653,7 @@ impl WorkspaceCore {
         self.live_terminal(pane)
     }
 
-    /// Last OSC 0/2 title observed for `pane` (visible or parked).
+    /// Last shown OSC 0/2 title observed for `pane` (visible or parked).
     pub fn pane_title(&self, pane: u64) -> Option<String> {
         self.live_for_pane(pane).map(|live| live.last_title.clone())
     }
@@ -674,13 +688,14 @@ impl WorkspaceCore {
         session_id: &str,
         cwd: &str,
         title: &str,
+        trust: TitleTrust,
     ) {
         if !self.persistent {
             return;
         }
         let _ = self
             .store
-            .upsert_agent_session(project_id, agent, session_id, cwd, title);
+            .upsert_agent_session(project_id, agent, session_id, cwd, title, trust);
     }
 
     pub fn update_agent_session_auto_title(
@@ -689,13 +704,14 @@ impl WorkspaceCore {
         agent: &str,
         session_id: &str,
         title: &str,
+        trust: TitleTrust,
     ) {
         if !self.persistent {
             return;
         }
         let _ = self
             .store
-            .update_agent_session_auto_title(project_id, agent, session_id, title);
+            .update_agent_session_auto_title(project_id, agent, session_id, title, trust);
     }
 
     pub fn touch_agent_session(&self, project_id: i64, agent: &str, session_id: &str) {
@@ -2028,6 +2044,33 @@ mod tests {
         assert_eq!(super::project_for_path(&projects, &dir.join("other")), None);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn spinner_and_blink_frames_do_not_reemit_pane_titles() {
+        assert_eq!(
+            super::changed_pane_title("", "⠋ Claude Code").as_deref(),
+            Some("Claude Code")
+        );
+        assert_eq!(
+            super::changed_pane_title("Claude Code", "⠹ Claude Code"),
+            None
+        );
+        assert_eq!(
+            super::changed_pane_title("Claude Code", "✳ Fix sidebar").as_deref(),
+            Some("Fix sidebar")
+        );
+        assert_eq!(
+            super::changed_pane_title(
+                "[herdr] config | app",
+                "[ ! ] Action Required | [herdr] config | app",
+            ),
+            None
+        );
+        assert_eq!(
+            super::changed_pane_title("[herdr] config | app", "⠋ [herdr] config | app"),
+            None
+        );
     }
 
     #[test]

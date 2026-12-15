@@ -14,7 +14,7 @@ use gpui::{Context, EventEmitter, Global};
 
 pub use self::core::{SpawnedTerminal, WorkspaceCore, WorkspaceEvent};
 use crate::agent::launch::PaneLaunch;
-use crate::db::{AgentSessionRecord, Project};
+use crate::db::{AgentSessionRecord, Project, TitleTrust};
 use crate::term::{KeyInput, MouseInput, MouseMods, Snapshot, Term, TermColors};
 use crate::theme;
 
@@ -191,9 +191,10 @@ impl Workspace {
         session_id: &str,
         cwd: &str,
         title: &str,
+        trust: TitleTrust,
     ) {
         self.lock()
-            .upsert_agent_session(project_id, agent, session_id, cwd, title);
+            .upsert_agent_session(project_id, agent, session_id, cwd, title, trust);
     }
 
     pub fn update_agent_session_auto_title(
@@ -202,9 +203,10 @@ impl Workspace {
         agent: &str,
         session_id: &str,
         title: &str,
+        trust: TitleTrust,
     ) {
         self.lock()
-            .update_agent_session_auto_title(project_id, agent, session_id, title);
+            .update_agent_session_auto_title(project_id, agent, session_id, title, trust);
     }
 
     pub fn touch_agent_session(&self, project_id: i64, agent: &str, session_id: &str) {

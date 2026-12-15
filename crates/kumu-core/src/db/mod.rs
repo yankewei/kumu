@@ -18,7 +18,7 @@ use rusqlite::{Connection, Result};
 
 use schema::prepare;
 
-pub use sessions::AgentSessionRecord;
+pub use sessions::{AgentSessionRecord, TitleTrust};
 pub use settings::{
     SETTING_AUTO_RESUME, SETTING_FONT, SETTING_FONT_SIZE, SETTING_NOTIFICATION_SOUND,
     SETTING_NOTIFICATIONS, SETTING_ONBOARDING_DONE, SETTING_PLUGIN_WIDTH,
@@ -319,10 +319,24 @@ mod tests {
         let proj = store.insert_project("kumu", "/repo/kumu").unwrap();
 
         store
-            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "自动标题 1")
+            .upsert_agent_session(
+                proj,
+                "claude",
+                "s1",
+                "/repo/kumu",
+                "自动标题 1",
+                TitleTrust::High,
+            )
             .unwrap();
         store
-            .upsert_agent_session(proj, "codex", "s2", "/repo/kumu/sub", "自动标题 2")
+            .upsert_agent_session(
+                proj,
+                "codex",
+                "s2",
+                "/repo/kumu/sub",
+                "自动标题 2",
+                TitleTrust::High,
+            )
             .unwrap();
 
         // Manual rename prevents subsequent automatic overwrites.
@@ -330,10 +344,23 @@ mod tests {
             .rename_agent_session(proj, "claude", "s1", "手动置顶会话")
             .unwrap();
         store
-            .update_agent_session_auto_title(proj, "claude", "s1", "不应覆盖的标题")
+            .update_agent_session_auto_title(
+                proj,
+                "claude",
+                "s1",
+                "不应覆盖的标题",
+                TitleTrust::High,
+            )
             .unwrap();
         store
-            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "也不应覆盖")
+            .upsert_agent_session(
+                proj,
+                "claude",
+                "s1",
+                "/repo/kumu",
+                "也不应覆盖",
+                TitleTrust::High,
+            )
             .unwrap();
         store
             .set_agent_session_pinned(proj, "claude", "s1", true)
@@ -352,11 +379,82 @@ mod tests {
     }
 
     #[test]
+    fn fallback_titles_only_fill_empty_automatic_titles() {
+        let store = store();
+        let proj = store.insert_project("kumu", "/repo/kumu").unwrap();
+        store
+            .upsert_agent_session(
+                proj,
+                "claude",
+                "s1",
+                "/repo/kumu",
+                "OSC 标题",
+                TitleTrust::High,
+            )
+            .unwrap();
+
+        // A first-prompt fallback neither overwrites an existing auto title nor
+        // bypasses the manual rename.
+        store
+            .update_agent_session_auto_title(
+                proj,
+                "claude",
+                "s1",
+                "首条 prompt",
+                TitleTrust::Fallback,
+            )
+            .unwrap();
+        store
+            .upsert_agent_session(
+                proj,
+                "claude",
+                "s1",
+                "/repo/kumu",
+                "首条 prompt",
+                TitleTrust::Fallback,
+            )
+            .unwrap();
+        let row = store
+            .agent_session_including_dismissed(proj, "claude", "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.title, "OSC 标题");
+
+        // An empty automatic title accepts the fallback, then a high-trust live
+        // title replaces it.
+        store
+            .upsert_agent_session(proj, "codex", "s2", "/repo/kumu", "", TitleTrust::High)
+            .unwrap();
+        store
+            .update_agent_session_auto_title(
+                proj,
+                "codex",
+                "s2",
+                "首条 prompt",
+                TitleTrust::Fallback,
+            )
+            .unwrap();
+        let row = store
+            .agent_session_including_dismissed(proj, "codex", "s2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.title, "首条 prompt");
+        store
+            .update_agent_session_auto_title(proj, "codex", "s2", "会话标题", TitleTrust::High)
+            .unwrap();
+        let row = store
+            .agent_session_including_dismissed(proj, "codex", "s2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.title, "会话标题");
+    }
+
+    #[test]
     fn dismissing_hides_a_session_across_scans_until_it_runs_again() {
         let store = store();
         let proj = store.insert_project("kumu", "/repo/kumu").unwrap();
         store
-            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "会话")
+            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "会话", TitleTrust::High)
             .unwrap();
         store
             .set_agent_session_pinned(proj, "claude", "s1", true)
@@ -379,7 +477,7 @@ mod tests {
 
         // Running the conversation again brings it back, unpinned.
         store
-            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "")
+            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "", TitleTrust::High)
             .unwrap();
         let rows = store.project_agent_sessions(proj).unwrap();
         assert_eq!(rows.len(), 1);
@@ -391,7 +489,14 @@ mod tests {
         let store = store();
         let proj = store.insert_project("kumu", "/repo/kumu").unwrap();
         store
-            .upsert_agent_session(proj, "claude", "s1", "/repo/kumu", "本机标题")
+            .upsert_agent_session(
+                proj,
+                "claude",
+                "s1",
+                "/repo/kumu",
+                "本机标题",
+                TitleTrust::High,
+            )
             .unwrap();
         store
             .rename_agent_session(proj, "claude", "s1", "用户命名")

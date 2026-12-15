@@ -10,7 +10,7 @@ use super::non_empty_env_path;
 use crate::agent::launch::{SESSION_PREFIX, clean_session};
 use crate::agent::status::{
     AgentState, AttentionKind, STATUS_PREFIX, StatusSignal, TITLE_PREFIX, TITLE_PROMPT_PREFIX,
-    clean_reported_title,
+    clean_reported_title, clean_session_title,
 };
 use crate::term::SESSION_TOKEN_ENV;
 
@@ -168,7 +168,11 @@ fn hook_prompt(payload: &Value) -> Option<String> {
 }
 
 pub(super) fn title_sequence(agent: &str, raw: &str, is_prompt: bool) -> Option<String> {
-    let title = clean_reported_title(raw, is_prompt)?;
+    let title = if is_prompt {
+        clean_reported_title(raw, true)?
+    } else {
+        clean_session_title(raw)?
+    };
     let prefix = if is_prompt {
         format!("{TITLE_PREFIX}{TITLE_PROMPT_PREFIX}")
     } else {

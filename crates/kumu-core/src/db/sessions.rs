@@ -2,6 +2,16 @@ use rusqlite::{OptionalExtension, Result, params};
 
 use super::Store;
 
+/// How much a live title should be trusted against an existing automatic title.
+///
+/// Live session/OSC titles may replace an automatic title; a first-prompt
+/// fallback only fills an empty one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleTrust {
+    High,
+    Fallback,
+}
+
 /// Persisted metadata for an agent conversation observed inside a project.
 ///
 /// Online status and live pane attachment stay in memory (`KumuApp`); this
@@ -37,6 +47,7 @@ impl Store {
     ///
     /// Preserves `title_manual` titles set by the user and keeps the existing
     /// non-empty `cwd` / `title` when an incremental update passes an empty one.
+    /// A fallback title only fills an empty automatic title.
     pub fn upsert_agent_session(
         &self,
         project_id: i64,
@@ -44,9 +55,11 @@ impl Store {
         session_id: &str,
         cwd: &str,
         title: &str,
+        trust: TitleTrust,
     ) -> Result<()> {
         let title = title.trim();
         let cwd = cwd.trim();
+        let fallback_title = i64::from(matches!(trust, TitleTrust::Fallback));
         self.conn.execute(
             "INSERT INTO agent_sessions (
                  project_id, agent, agent_session_id, cwd, title,
@@ -60,29 +73,34 @@ impl Store {
                  END,
                  title = CASE
                      WHEN agent_sessions.title_manual != 0 THEN agent_sessions.title
-                     WHEN excluded.title != '' THEN excluded.title
-                     ELSE agent_sessions.title
+                     WHEN excluded.title = '' THEN agent_sessions.title
+                     WHEN ?6 != 0 AND agent_sessions.title != '' THEN agent_sessions.title
+                     ELSE excluded.title
                  END,
                  last_active_at = datetime('now'),
                  dismissed = 0",
-            params![project_id, agent, session_id, cwd, title],
+            params![project_id, agent, session_id, cwd, title, fallback_title],
         )?;
         Ok(())
     }
 
     /// Update an automatic title reported for `(project_id, agent, session_id)`
     /// without disturbing user-renamed entries or creating a row on its own.
+    /// Fallback titles only fill an empty automatic title; high-trust live
+    /// titles may replace an existing automatic one.
     pub fn update_agent_session_auto_title(
         &self,
         project_id: i64,
         agent: &str,
         session_id: &str,
         title: &str,
+        trust: TitleTrust,
     ) -> Result<()> {
         let title = title.trim();
         if title.is_empty() {
             return Ok(());
         }
+        let fallback_title = i64::from(matches!(trust, TitleTrust::Fallback));
         self.conn.execute(
             "UPDATE agent_sessions
              SET title = ?4,
@@ -90,8 +108,9 @@ impl Store {
              WHERE project_id = ?1
                AND agent = ?2
                AND agent_session_id = ?3
-               AND title_manual = 0",
-            params![project_id, agent, session_id, title],
+               AND title_manual = 0
+               AND (?5 = 0 OR title = '')",
+            params![project_id, agent, session_id, title, fallback_title],
         )?;
         Ok(())
     }

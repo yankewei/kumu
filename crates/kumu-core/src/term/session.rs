@@ -935,15 +935,15 @@ impl Term {
         &self.live.session_token
     }
 
-    /// The title the program set with OSC 0/2, without copying the screen. It
-    /// reads the way [`Snapshot::label`] does: control characters removed, and
-    /// the command when no title was set.
+    /// The shown title the program set with OSC 0/2, without copying the
+    /// screen. It reads the way [`Snapshot::label`] does: transient spinner and
+    /// status prefixes are removed, and the command is used when no title was
+    /// set.
     pub fn label(&self) -> String {
         let screen = self.live.screen.lock().unwrap_or_else(|e| e.into_inner());
-        let title: String = screen.title.chars().filter(|ch| !ch.is_control()).collect();
-        let title = title.trim();
+        let title = crate::term::shown_title(&screen.title);
         if !title.is_empty() {
-            return title.to_string();
+            return title;
         }
         screen.command.clone()
     }

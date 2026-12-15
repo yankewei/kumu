@@ -65,6 +65,13 @@ fn a_program_title_and_reported_pwd_reach_the_snapshot() {
     assert_eq!(snapshot.label(), "Claude Code");
     assert_eq!(snapshot.cwd, "/launch", "no OSC 7: the launch directory");
 
+    // The raw title keeps the spinner frame for change detection; the label
+    // shown in pane chrome drops it.
+    vt.write(b"\x1b]2;\xe2\x9c\xb3 Fix sidebar\x07");
+    let snapshot = vt.snapshot("zsh", "/launch", false);
+    assert_eq!(snapshot.title, "✳ Fix sidebar");
+    assert_eq!(snapshot.label(), "Fix sidebar");
+
     // OSC 7 carries a URI and percent-encodes the path.
     vt.write(b"\x1b]7;file://localhost/Users/me/kumu%20demo\x07");
     let snapshot = vt.snapshot("zsh", "/launch", false);

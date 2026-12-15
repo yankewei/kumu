@@ -443,17 +443,24 @@ impl KumuApp {
                 if let Some(record) = stored {
                     entry.set_stored_title(&record.title, record.title_manual);
                 }
-                let initial_title = entry.custom_title().unwrap_or("").to_string();
+                let initial_title = entry
+                    .persisted_title()
+                    .map(|(title, trust)| (title.to_string(), trust));
                 if can_resume(agent, session)
                     && let Some((project_id, project_root)) = &project_info
                 {
                     let cwd = observed_cwd.as_deref().unwrap_or(project_root.as_str());
+                    let (title, trust) = initial_title
+                        .as_ref()
+                        .map(|(title, trust)| (title.as_str(), *trust))
+                        .unwrap_or(("", crate::db::TitleTrust::High));
                     this.workspace.read(cx).upsert_agent_session(
                         *project_id,
                         agent,
                         session,
                         cwd,
-                        &initial_title,
+                        title,
+                        trust,
                     );
                 }
                 this.sync_pane_agent_status(pane, cx);

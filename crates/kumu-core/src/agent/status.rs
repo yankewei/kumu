@@ -180,70 +180,78 @@ pub fn clean_reported_title(raw: &str, skip_slash: bool) -> Option<String> {
     Some(line.chars().take(MAX_TITLE_CHARS).collect())
 }
 
+/// Normalize a session title reported on `kumu-title:` and reject generic
+/// placeholders such as a fresh OpenCode conversation's `New session`.
+pub fn clean_session_title(raw: &str) -> Option<String> {
+    let title = clean_reported_title(raw, false)?;
+    (!is_placeholder_title(&title)).then_some(title)
+}
+
 /// Extract a usable session title from a terminal's OSC 0/2 window title,
-/// discarding generic program names, paths, and leading spinner glyphs.
+/// discarding generic program names, paths, placeholders, and transient
+/// spinner/status prefixes.
 pub fn clean_osc_title(raw: &str, agent: &str) -> Option<String> {
-    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
-    let trimmed = strip_leading_status_glyphs(cleaned.trim());
-    let joined = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-    if joined.is_empty() || joined == "." || joined.starts_with('/') || joined.starts_with('~') {
-        return None;
-    }
-    if is_generic_title(&joined, agent) {
+    let joined = crate::term::shown_title(raw);
+    if joined.is_empty()
+        || joined == "."
+        || is_path_title(&joined)
+        || is_user_host_title(&joined)
+        || is_generic_title(&joined, agent)
+    {
         return None;
     }
     Some(joined.chars().take(MAX_TITLE_CHARS).collect())
 }
 
-fn strip_leading_status_glyphs(mut text: &str) -> &str {
-    loop {
-        let mut chars = text.chars();
-        let Some(first) = chars.next() else {
-            return text;
-        };
-        let is_glyph = matches!(
-            first,
-            '\u{2800}'
-                ..='\u{28FF}'
-                    | '✳'
-                    | '✽'
-                    | '✻'
-                    | '✶'
-                    | '✢'
-                    | '·'
-                    | '•'
-                    | '●'
-                    | '○'
-                    | '◆'
-                    | '◇'
-                    | '▶'
-                    | '▸'
-                    | '›'
-                    | '»'
-                    | '✓'
-                    | '✔'
-                    | '✗'
-                    | '✕'
-                    | '⏳'
-                    | '⚡'
-        );
-        if is_glyph {
-            text = chars.as_str().trim_start();
-        } else {
-            return text;
-        }
+fn is_path_title(title: &str) -> bool {
+    if title.starts_with('/') || title.starts_with('~') {
+        return true;
     }
+    let mut chars = title.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some(drive), Some(':'), Some('\\' | '/')) if drive.is_ascii_alphabetic()
+    )
+}
+
+/// Reject a window title that is only `user@host` / `user@host:path`.
+/// Titles such as `Fix @scope/pkg` or `@mention` are ordinary task names.
+fn is_user_host_title(title: &str) -> bool {
+    if title.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let host = title.split(':').next().unwrap_or(title);
+    let Some((user, host)) = host.split_once('@') else {
+        return false;
+    };
+    let allowed = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+    };
+    allowed(user) && allowed(host)
+}
+
+fn is_placeholder_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    lower == "new session"
+        || lower.starts_with("new session -")
+        || lower == "new chat"
+        || lower == "untitled"
+        || lower == "untitled session"
+        || matches!(title.trim(), "新会话" | "新对话" | "未命名会话")
 }
 
 fn is_generic_title(title: &str, agent: &str) -> bool {
+    if is_placeholder_title(title) {
+        return true;
+    }
     let lower = title.to_ascii_lowercase();
     if !agent.is_empty() && lower == agent.to_ascii_lowercase() {
         return true;
     }
-    if super::AGENTS
-        .iter()
-        .any(|def| def.id.eq_ignore_ascii_case(title) || def.name.eq_ignore_ascii_case(title))
-    {
+    if super::id_for(title).is_some() {
         return true;
     }
     matches!(
@@ -311,11 +319,69 @@ mod tests {
         );
         assert_eq!(clean_reported_title("/model", true), None);
         assert_eq!(
+            clean_session_title("Fix sidebar status").as_deref(),
+            Some("Fix sidebar status")
+        );
+        assert_eq!(clean_session_title("New session"), None);
+        assert_eq!(clean_session_title("Untitled session"), None);
+        assert_eq!(
             clean_osc_title("✳  Implement AgentStatus OSC", "claude").as_deref(),
             Some("Implement AgentStatus OSC")
         );
         assert_eq!(clean_osc_title("⠋ Claude Code", "claude"), None);
+        assert_eq!(clean_osc_title("claude-code", "claude"), None);
         assert_eq!(clean_osc_title("~/github/kumu", "codex"), None);
+        assert_eq!(clean_osc_title("C:\\src\\api", "codex"), None);
+        assert_eq!(clean_osc_title("root@localhost", "claude"), None);
+        assert_eq!(clean_osc_title("root@localhost:~/src", "claude"), None);
+        assert_eq!(clean_osc_title("New session", "opencode"), None);
         assert_eq!(clean_osc_title("zsh", "claude"), None);
+    }
+
+    #[test]
+    fn title_cleaner_keeps_agent_authored_titles_but_drops_spinners_and_status_prefixes() {
+        let cases = [
+            ("[herdr] config", "Claude Code", "[herdr] config"),
+            (
+                "⠋ [herdr] config | herdr-app",
+                "Codex",
+                "[herdr] config | herdr-app",
+            ),
+            (
+                "[ ! ] Action Required | [herdr] config | herdr-app",
+                "Codex",
+                "[herdr] config | herdr-app",
+            ),
+            ("● [ ! ] Action Required | herdr-app", "Codex", "herdr-app"),
+            (
+                "✦  [herdr] config (herdr-app)",
+                "agy",
+                "[herdr] config (herdr-app)",
+            ),
+            ("◇  Ready (herdr-app)", "agy", "Ready (herdr-app)"),
+            ("OC | [herdr] config", "OpenCode", "OC | [herdr] config"),
+            (
+                "π - [herdr] config - herdr-app",
+                "Pi",
+                "π - [herdr] config - herdr-app",
+            ),
+            ("π ⠹ fix the tests", "Pi", "π fix the tests"),
+            (
+                "⠋ - Thinking - [herdr] config - grok",
+                "Grok Build",
+                "Thinking - [herdr] config - grok",
+            ),
+            ("✓ build", "Claude Code", "✓ build"),
+            ("🔴 login", "Claude Code", "🔴 login"),
+            ("Fix @scope/pkg", "Claude Code", "Fix @scope/pkg"),
+            ("@mention deploy", "Claude Code", "@mention deploy"),
+        ];
+        for (raw, agent, expected) in cases {
+            assert_eq!(
+                clean_osc_title(raw, agent).as_deref(),
+                Some(expected),
+                "raw title {raw:?}"
+            );
+        }
     }
 }
