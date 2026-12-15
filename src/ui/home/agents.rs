@@ -9,6 +9,7 @@ use crate::agent::status::clean_osc_title;
 use crate::agent::{AgentState, AttentionKind, StatusSignal, StatusSource};
 use crate::app::Workspace;
 use crate::app::layout::PaneId;
+use crate::db::TitleTrust;
 use crate::term::{ProgramBlockKind, ProgramState, TermNotification, TermProgramStatus};
 use gpui::*;
 
@@ -302,7 +303,6 @@ impl AgentEntry {
         self.agent = agent;
         self.session = None;
         self.clear_session_titles();
-        self.osc_title = None;
         self.state = None;
         self.attention = None;
         self.unseen = false;
@@ -341,19 +341,21 @@ impl AgentEntry {
     pub(super) fn clear_session_titles(&mut self) {
         self.session_title = None;
         self.prompt_title = None;
+        self.osc_title = None;
         self.stored_title = None;
     }
 
-    /// manual rename > live session title > first prompt > OSC title > durable title > agent name.
+    /// manual rename > live session title > live OSC title > durable title
+    /// > first prompt fallback > agent name.
     pub(super) fn display_title(&self) -> String {
         if let Some(title) = self.stored_title.as_ref().filter(|title| title.manual) {
             return title.text.clone();
         }
         self.session_title
             .as_deref()
-            .or(self.prompt_title.as_deref())
             .or(self.osc_title.as_deref())
             .or(self.stored_title.as_ref().map(|title| title.text.as_str()))
+            .or(self.prompt_title.as_deref())
             .map(str::to_string)
             .or_else(|| agent_display_name(&self.agent))
             .unwrap_or_else(|| self.agent.clone())
@@ -367,15 +369,34 @@ impl AgentEntry {
         });
     }
 
-    /// Live session-specific title (excluding the generic agent name and the
-    /// stored title, which already lives in `agent_sessions`).
-    pub(super) fn custom_title(&self) -> Option<&str> {
-        self.session_title
+    /// Live title to persist into `agent_sessions`, with how much trust it
+    /// carries against an existing automatic title.
+    pub(super) fn persisted_title(&self) -> Option<(&str, TitleTrust)> {
+        if let Some(title) = self
+            .session_title
             .as_deref()
-            .or(self.prompt_title.as_deref())
-            .or(self.osc_title.as_deref())
-            .filter(|s| !s.trim().is_empty())
+            .filter(|title| !title.trim().is_empty())
+        {
+            return Some((title, TitleTrust::High));
+        }
+        if let Some(title) = self
+            .osc_title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+        {
+            return Some((title, TitleTrust::High));
+        }
+        self.prompt_title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+            .map(|title| (title, TitleTrust::Fallback))
     }
+}
+
+/// Keep the last valid OSC title when an agent briefly sets a generic or
+/// degraded window title; session/agent changes clear it explicitly instead.
+fn next_osc_title(current: Option<&str>, raw: &str, agent: &str) -> Option<String> {
+    clean_osc_title(raw, agent).or_else(|| current.map(str::to_string))
 }
 
 /// The conversation behind a pane's agent entry, or the one it was launched with.
@@ -692,7 +713,7 @@ impl KumuApp {
         let Some(entry) = self.agent_status.get_mut(&pane) else {
             return;
         };
-        let next = clean_osc_title(title, &entry.agent);
+        let next = next_osc_title(entry.osc_title.as_deref(), title, &entry.agent);
         if next != entry.osc_title {
             entry.osc_title = next;
             self.sync_persisted_session_title(pane, project, cx);
@@ -716,10 +737,10 @@ impl KumuApp {
         let Some((agent, session_id)) = self.pane_conversation(pane) else {
             return;
         };
-        let Some(title) = self
+        let Some((title, trust)) = self
             .agent_status
             .get(&pane)
-            .and_then(AgentEntry::custom_title)
+            .and_then(AgentEntry::persisted_title)
         else {
             return;
         };
@@ -728,6 +749,7 @@ impl KumuApp {
             &agent,
             &session_id,
             title,
+            trust,
         );
     }
 
@@ -932,12 +954,14 @@ mod formal_verify;
 mod tests {
     use super::{
         AgentEntry, Osc7501AlertKey, accepts_status, apply_session_rename_to, conversation,
-        osc7501_attention_notification, osc7501_status_signal, resolve_program_status_agent,
-        should_alert_osc7501, should_suppress_hook_attention, unseen_after_status,
+        next_osc_title, osc7501_attention_notification, osc7501_status_signal,
+        resolve_program_status_agent, should_alert_osc7501, should_suppress_hook_attention,
+        unseen_after_status,
     };
     use crate::agent::launch::PaneLaunch;
     use crate::agent::{AgentState, AttentionKind, StatusSignal, StatusSource};
     use crate::app::layout::PaneId;
+    use crate::db::TitleTrust;
     use crate::term::{ProgramBlockKind, ProgramState, TermNotification, TermProgramStatus};
     use std::collections::HashMap;
 
@@ -1121,22 +1145,75 @@ mod tests {
             "OC | Issue #63 implementation plan review"
         );
 
-        entry.session_title = Some("Live title".into());
-        assert_eq!(entry.display_title(), "Live title");
+        entry.osc_title = Some("Live OSC title".into());
+        assert_eq!(entry.display_title(), "Live OSC title");
+        entry.session_title = Some("Live session title".into());
+        assert_eq!(entry.display_title(), "Live session title");
+
+        entry.clear_session_titles();
+        assert_eq!(entry.osc_title, None);
+        assert_eq!(entry.session_title, None);
+        assert_eq!(entry.prompt_title, None);
+        assert!(entry.stored_title.is_none());
     }
 
     #[test]
-    fn a_user_rename_outranks_live_agent_titles() {
+    fn title_priority_puts_durable_and_osc_titles_above_the_first_prompt() {
         let mut entry = AgentEntry::idle("opencode".into());
         entry.set_stored_title("手动命名", true);
         entry.session_title = Some("Agent title".into());
-        entry.prompt_title = Some("First prompt".into());
         entry.osc_title = Some("Window title".into());
+        entry.prompt_title = Some("First prompt".into());
 
         assert_eq!(entry.display_title(), "手动命名");
 
-        entry.set_stored_title("", false);
+        entry.set_stored_title("Durable title", false);
         assert_eq!(entry.display_title(), "Agent title");
+        entry.session_title = None;
+        assert_eq!(entry.display_title(), "Window title");
+        entry.osc_title = None;
+        assert_eq!(entry.display_title(), "Durable title");
+        entry.set_stored_title("", false);
+        assert_eq!(entry.display_title(), "First prompt");
+        entry.prompt_title = None;
+        assert_eq!(entry.display_title(), "Opencode");
+    }
+
+    #[test]
+    fn persisted_titles_keep_their_trust_level() {
+        let mut entry = AgentEntry::idle("claude".into());
+        entry.prompt_title = Some("First prompt".into());
+        assert_eq!(
+            entry.persisted_title(),
+            Some(("First prompt", TitleTrust::Fallback))
+        );
+        entry.osc_title = Some("Window title".into());
+        assert_eq!(
+            entry.persisted_title(),
+            Some(("Window title", TitleTrust::High))
+        );
+        entry.session_title = Some("Agent title".into());
+        assert_eq!(
+            entry.persisted_title(),
+            Some(("Agent title", TitleTrust::High))
+        );
+    }
+
+    #[test]
+    fn degraded_window_titles_keep_the_last_valid_osc_title() {
+        assert_eq!(
+            next_osc_title(Some("Fix sidebar"), "~/github/kumu", "claude").as_deref(),
+            Some("Fix sidebar")
+        );
+        assert_eq!(
+            next_osc_title(Some("Fix sidebar"), "⠋ Claude Code", "claude").as_deref(),
+            Some("Fix sidebar")
+        );
+        assert_eq!(next_osc_title(None, "zsh", "claude"), None);
+        assert_eq!(
+            next_osc_title(Some("Old"), "Fix status", "claude").as_deref(),
+            Some("Fix status")
+        );
     }
 
     #[test]

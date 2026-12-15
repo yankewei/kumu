@@ -279,15 +279,14 @@ pub struct Hyperlink {
 }
 
 impl Snapshot {
-    /// What the program calls itself: its OSC title (an agent TUI names itself
-    /// there), else the command it was launched as, else an empty string.
-    /// Titles are untrusted text the program wrote, so control characters are
-    /// dropped before the label leaves the terminal.
+    /// What the program calls itself: its shown OSC title (an agent TUI names
+    /// itself there), else the command it was launched as, else an empty
+    /// string. Transient spinner and status prefixes are dropped so the pane
+    /// header does not flicker and matches the rest of the UI.
     pub fn label(&self) -> String {
-        let title: String = self.title.chars().filter(|ch| !ch.is_control()).collect();
-        let title = title.trim();
+        let title = crate::term::shown_title(&self.title);
         if !title.is_empty() {
-            return title.to_string();
+            return title;
         }
         self.command.clone()
     }

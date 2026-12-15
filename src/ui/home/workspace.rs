@@ -92,7 +92,14 @@ impl KumuApp {
                         && crate::agent::launch::can_resume(agent, session_id)
                     {
                         let dir = cwd.as_deref().unwrap_or(project_info.path.as_str());
-                        workspace.upsert_agent_session(*project_id, agent, session_id, dir, "");
+                        workspace.upsert_agent_session(
+                            *project_id,
+                            agent,
+                            session_id,
+                            dir,
+                            "",
+                            crate::db::TitleTrust::High,
+                        );
                         // The TUI may not report a title again until the next
                         // prompt, so a restored pane starts from the durable
                         // title instead of the bare agent name.

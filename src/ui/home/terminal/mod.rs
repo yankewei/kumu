@@ -446,8 +446,8 @@ impl TerminalView {
         let Some(snapshot) = self.workspace.read(cx).terminal_snapshot(pane) else {
             return;
         };
+        let prev_header = header_name(&self.snapshot);
         let prev_chrome = (
-            self.snapshot.title.clone(),
             self.snapshot.cwd.clone(),
             self.snapshot.exited,
             self.snapshot.spawn_error.clone(),
@@ -479,20 +479,19 @@ impl TerminalView {
             self.refresh_link(col, row, cx);
         }
         let next_chrome = (
-            &self.snapshot.title,
             &self.snapshot.cwd,
             self.snapshot.exited,
             &self.snapshot.spawn_error,
             &self.snapshot.search,
         );
-        if (
+        let header_changed = prev_header != header_name(&self.snapshot);
+        let chrome_changed = (
             &prev_chrome.0,
-            &prev_chrome.1,
-            prev_chrome.2,
+            prev_chrome.1,
+            &prev_chrome.2,
             &prev_chrome.3,
-            &prev_chrome.4,
-        ) != next_chrome
-        {
+        ) != next_chrome;
+        if header_changed || chrome_changed {
             cx.emit(TerminalEvent::ChromeChanged);
         }
         cx.notify();
