@@ -517,6 +517,7 @@ impl Drop for ConnectionGuard {
 }
 
 struct AttachedSession {
+    project: i64,
     stop: Arc<AtomicBool>,
     lease: kumu_core::term::PtyLease,
     cols: u16,
@@ -1160,6 +1161,37 @@ fn dispatch(
             .map_err(|_| ControlError::new("timeout", "project.list timed out"))??;
         return Ok(json!({ "projects": projects }));
     }
+    // Remote-only: project removal belongs to the authenticated mobile client,
+    // not to the local Unix-socket CLI used by agents, so it deliberately stays
+    // out of kumu_protocol::Request.
+    if method == "project.remove" {
+        let project = params
+            .get("project")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| ControlError::new("badRequest", "missing 'project' parameter"))?;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        commands
+            .unbounded_send(Command::RemoveProject {
+                project,
+                reply: reply_tx,
+            })
+            .map_err(|_| ControlError::new("unavailable", "control loop closed"))?;
+        let removed = reply_rx
+            .recv_timeout(COMMAND_TIMEOUT)
+            .map_err(|_| ControlError::new("timeout", "project.remove timed out"))??;
+        let stale_panes: Vec<u64> = attached
+            .iter()
+            .filter(|(_, session)| removed.removed_projects.contains(&session.project))
+            .map(|(pane_id, _)| *pane_id)
+            .collect();
+        for pane_id in stale_panes {
+            if let Some(session) = attached.remove(&pane_id) {
+                detach_session(session);
+            }
+        }
+        return serde_json::to_value(removed)
+            .map_err(|error| ControlError::new("internal", error.to_string()));
+    }
     if method == "pane.new" {
         let project = params.get("project").and_then(Value::as_i64);
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -1231,6 +1263,26 @@ fn dispatch(
                 .map_err(|_| ControlError::new("timeout", "pane.key timed out"))??;
             serde_json::to_value(result)
                 .map_err(|error| ControlError::new("internal", error.to_string()))
+        }
+        kumu_protocol::Request::Close {
+            pane,
+            from,
+            allow_self,
+        } => {
+            let result = crate::control::ask(
+                commands,
+                kumu_protocol::Request::Close {
+                    pane,
+                    from,
+                    allow_self,
+                },
+            )?;
+            if let Some(pane_id) = result.get("pane").and_then(Value::as_u64)
+                && let Some(session) = attached.remove(&pane_id)
+            {
+                detach_session(session);
+            }
+            Ok(result)
         }
         other => crate::control::ask(commands, other),
     }
@@ -1345,12 +1397,14 @@ fn handle_attach(
         .map_err(|_| ControlError::new("timeout", "attach timed out"))??;
 
     let pane_id = pane.id;
+    let project = pane.project;
     let stop = Arc::new(AtomicBool::new(false));
     // Insert the new lease before dropping any replaced session on the same
     // connection so the subscriber count never dips to zero mid-resync.
     if let Some(old_session) = attached.insert(
         pane_id,
         AttachedSession {
+            project,
             stop: Arc::clone(&stop),
             lease,
             cols,
@@ -1497,6 +1551,27 @@ mod tests {
                         Command::NewTerminal { reply, .. } => {
                             let _ = reply.send(Ok(summary(2)));
                         }
+                        Command::Close { target, reply, .. } => {
+                            let pane = match target {
+                                PaneTarget::Id(id) => id,
+                                PaneTarget::Name(_) => 1,
+                            };
+                            let _ =
+                                reply.send(Ok(crate::control::CloseResult { pane, closed: true }));
+                        }
+                        Command::RemoveProject { project, reply } => {
+                            let _ = if project == 1 {
+                                reply.send(Ok(crate::control::RemoveProjectResult {
+                                    project,
+                                    removed_projects: vec![1, 2],
+                                }))
+                            } else {
+                                reply.send(Err(ControlError::new(
+                                    "unknownProject",
+                                    format!("project {project} does not exist"),
+                                )))
+                            };
+                        }
                         _ => {}
                     }
                 }
@@ -1564,6 +1639,25 @@ mod tests {
             json!({"jsonrpc":"2.0","id":6,"method":"pane.new","params":{"project":1}}),
         );
         assert_eq!(created["result"]["id"], 2);
+
+        let removed = call(
+            &url,
+            json!({"jsonrpc":"2.0","id":7,"method":"project.remove","params":{"project":1}}),
+        );
+        assert_eq!(removed["result"]["project"], 1);
+        assert_eq!(removed["result"]["removedProjects"], json!([1, 2]));
+
+        let missing = call(
+            &url,
+            json!({"jsonrpc":"2.0","id":8,"method":"project.remove","params":{}}),
+        );
+        assert_eq!(missing["error"]["data"]["kind"], "badRequest");
+
+        let unknown = call(
+            &url,
+            json!({"jsonrpc":"2.0","id":9,"method":"project.remove","params":{"project":99}}),
+        );
+        assert_eq!(unknown["error"]["data"]["kind"], "unknownProject");
         host.stop();
     }
 
@@ -1682,6 +1776,93 @@ mod tests {
             other => panic!("expected detach reply, got {other:?}"),
         };
         assert_eq!(detach["result"]["detached"], true);
+        host.stop();
+    }
+
+    #[test]
+    fn closing_a_pane_or_removing_its_project_detaches_the_stream() {
+        let host = fake_host();
+        let port = host.port();
+        let url = format!("ws://127.0.0.1:{port}/?token=dev");
+        let (mut socket, _) = connect(&url).expect("connect");
+
+        let attach_and_drain = |socket: &mut tungstenite::WebSocket<
+            tungstenite::stream::MaybeTlsStream<std::net::TcpStream>,
+        >| {
+            socket
+                .send(Message::Text(
+                    json!({"jsonrpc":"2.0","id":1,"method":"pane.attach","params":{"pane":1,"cols":52,"rows":25}})
+                        .to_string()
+                        .into(),
+                ))
+                .expect("attach send");
+            match socket.read().expect("attach reply") {
+                Message::Text(text) => {
+                    let reply: Value = serde_json::from_str(text.as_str()).expect("json");
+                    assert_eq!(reply["result"]["cols"], 52);
+                }
+                other => panic!("expected text reply, got {other:?}"),
+            }
+            assert!(matches!(socket.read(), Ok(Message::Binary(_))), "snapshot");
+            assert!(
+                matches!(socket.read(), Ok(Message::Binary(_))),
+                "live frame"
+            );
+        };
+
+        attach_and_drain(&mut socket);
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":2,"method":"pane.close","params":{"pane":1}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("close send");
+        let closed: Value = match socket.read().expect("close reply") {
+            Message::Text(text) => serde_json::from_str(text.as_str()).expect("json"),
+            other => panic!("expected text reply, got {other:?}"),
+        };
+        assert_eq!(closed["result"]["closed"], true);
+
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":3,"method":"pane.resize","params":{"pane":1,"cols":58,"rows":36}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("resize send");
+        let resize: Value = match socket.read().expect("resize reply") {
+            Message::Text(text) => serde_json::from_str(text.as_str()).expect("json"),
+            other => panic!("expected text reply, got {other:?}"),
+        };
+        assert_eq!(resize["error"]["data"]["kind"], "notAttached");
+
+        attach_and_drain(&mut socket);
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":4,"method":"project.remove","params":{"project":1}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("remove send");
+        let removed: Value = match socket.read().expect("remove reply") {
+            Message::Text(text) => serde_json::from_str(text.as_str()).expect("json"),
+            other => panic!("expected text reply, got {other:?}"),
+        };
+        assert_eq!(removed["result"]["removedProjects"], json!([1, 2]));
+
+        socket
+            .send(Message::Text(
+                json!({"jsonrpc":"2.0","id":5,"method":"pane.resize","params":{"pane":1,"cols":58,"rows":36}})
+                    .to_string()
+                    .into(),
+            ))
+            .expect("resize send");
+        let resize: Value = match socket.read().expect("resize reply") {
+            Message::Text(text) => serde_json::from_str(text.as_str()).expect("json"),
+            other => panic!("expected text reply, got {other:?}"),
+        };
+        assert_eq!(resize["error"]["data"]["kind"], "notAttached");
         host.stop();
     }
 

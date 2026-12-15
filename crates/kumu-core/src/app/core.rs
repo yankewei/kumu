@@ -1988,6 +1988,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn deleting_a_project_removes_its_linked_worktrees() {
+        let mut core = WorkspaceCore::in_memory();
+        let mut events = Vec::new();
+        let parent = core
+            .add_project("/tmp/kumu-delete-root", &mut events)
+            .expect("parent project");
+        let worktree = core
+            .add_worktree(parent, "feature", "/tmp/kumu-delete-feature", &mut events)
+            .expect("linked worktree");
+        assert_eq!(core.project_tree_ids(parent), vec![parent, worktree]);
+
+        core.delete_project(parent, &mut events)
+            .expect("delete project tree");
+        assert!(core.projects().is_empty());
+    }
+
     /// A worktree opened through a path that differs only in its written form
     /// still resolves to the row that owns it.
     #[test]

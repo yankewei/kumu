@@ -30,8 +30,8 @@ use std::time::Duration;
 pub use cli::run_cli;
 pub use protocol::{
     ArtifactNotifyResult, AttachedPane, CloseResult, Command, ControlError, PaneContent,
-    PaneSummary, PaneTarget, ProjectSummary, Request, RequestLine, ResizeResult, ScrollDirection,
-    ScrollResult, SendResult, SplitResult, WaitResult,
+    PaneSummary, PaneTarget, ProjectSummary, RemoveProjectResult, Request, RequestLine,
+    ResizeResult, ScrollDirection, ScrollResult, SendResult, SplitResult, WaitResult,
 };
 pub use server::{ControlHandle, ask, start};
 
@@ -393,7 +393,8 @@ mod tests {
                     | Command::Input { .. }
                     | Command::Resize { .. }
                     | Command::Projects { .. }
-                    | Command::NewTerminal { .. } => {}
+                    | Command::NewTerminal { .. }
+                    | Command::RemoveProject { .. } => {}
                 }
             }
         });

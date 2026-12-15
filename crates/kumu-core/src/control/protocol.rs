@@ -277,6 +277,15 @@ pub struct ProjectSummary {
     pub selected: bool,
 }
 
+/// Projects removed by a remote `project.remove` request: the requested
+/// project plus any linked worktrees removed with it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveProjectResult {
+    pub project: i64,
+    pub removed_projects: Vec<i64>,
+}
+
 /// Effective dimensions after a remote `pane.resize`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -365,6 +374,12 @@ pub enum Command {
     NewTerminal {
         project: Option<i64>,
         reply: Sender<Result<PaneSummary, ControlError>>,
+    },
+    /// Remove a project (and its linked worktrees) from the workspace,
+    /// closing all terminals owned by the removed projects.
+    RemoveProject {
+        project: i64,
+        reply: Sender<Result<RemoveProjectResult, ControlError>>,
     },
     /// Attach to a pane's raw PTY output byte stream (initial ANSI snapshot + live chunks).
     /// `size` resizes the PTY before the snapshot is taken, so a remote client

@@ -142,6 +142,10 @@ final class AppState {
     private var refreshAfterSendTask: Task<Void, Never>?
     private var cacheWriteTask: Task<Void, Never>?
     private var hasLoadedProjects = false
+    private var pendingForceProjects = false
+    /// Bumped on local pane/project mutations so an older in-flight snapshot
+    /// response is discarded and retried instead of resurrecting removed rows.
+    private var snapshotVersion: UInt64 = 0
     private let frameRouter = FrameRouter()
 
     private let pathMonitor = NWPathMonitor()
@@ -626,41 +630,63 @@ final class AppState {
     /// the desktop opens/closes projects, so it is fetched on reconnect and on
     /// explicit pull-to-refresh instead of on every poll.
     func refreshPanes(forceProjects: Bool = false) async {
-        guard isConnected, !isRefreshingPanes else { return }
+        guard isConnected else { return }
+        if isRefreshingPanes {
+            pendingForceProjects = pendingForceProjects || forceProjects
+            return
+        }
         isRefreshingPanes = true
         defer { isRefreshingPanes = false }
-        do {
-            async let paneFetch = client.paneList()
-            var projectList: [ProjectSummary]?
-            if forceProjects || !hasLoadedProjects {
-                projectList = try await client.projectList()
-            }
-            let list = try await paneFetch
+        var force = forceProjects || pendingForceProjects || !hasLoadedProjects
+        while isConnected {
+            pendingForceProjects = false
+            let versionAtStart = snapshotVersion
+            do {
+                async let paneFetch = client.paneList()
+                var projectList: [ProjectSummary]?
+                if force {
+                    projectList = try await client.projectList()
+                }
+                let list = try await paneFetch
 
-            // Only publish real changes: replacing an equal array would still
-            // invalidate every observing SwiftUI view twice a second.
-            if list != panes {
-                panes = list
-            }
-            if let projectList {
-                hasLoadedProjects = true
-                if projectList != projects {
-                    projects = projectList
+                guard versionAtStart == snapshotVersion else {
+                    // A local mutation landed while this snapshot was in
+                    // flight: drop the stale response and fetch again.
+                    force = force || pendingForceProjects
+                    continue
                 }
-            }
-            lastError = nil
-        } catch {
-            if let clientError = error as? KumuClientError {
-                switch clientError {
-                case .timedOut, .disconnected, .notConnected:
-                    await client.disconnect()
-                    handleDisconnect(reason: clientError.localizedDescription)
-                    return
-                case .invalidURL, .missingResult, .rpc:
-                    break
+
+                // Only publish real changes: replacing an equal array would still
+                // invalidate every observing SwiftUI view twice a second.
+                if list != panes {
+                    panes = list
                 }
+                if let projectList {
+                    hasLoadedProjects = true
+                    if projectList != projects {
+                        projects = projectList
+                    }
+                }
+                lastError = nil
+            } catch {
+                if let clientError = error as? KumuClientError {
+                    switch clientError {
+                    case .timedOut, .disconnected, .notConnected:
+                        await client.disconnect()
+                        handleDisconnect(reason: clientError.localizedDescription)
+                        return
+                    case .invalidURL, .missingResult, .rpc:
+                        break
+                    }
+                }
+                self.lastError = error.localizedDescription
+                return
             }
-            self.lastError = error.localizedDescription
+            if pendingForceProjects {
+                force = true
+                continue
+            }
+            break
         }
     }
 
@@ -688,6 +714,38 @@ final class AppState {
             apply(pane)
             Haptics.lightTap()
             scheduleRefreshAfterSend()
+        } catch {
+            self.lastError = error.localizedDescription
+            Haptics.error()
+        }
+    }
+
+    func closePane(paneId: UInt64) async {
+        guard isConnected else { return }
+        do {
+            let result = try await client.paneClose(paneId: paneId)
+            if result.closed {
+                panes.removeAll { $0.id == paneId }
+                snapshotVersion &+= 1
+            }
+            Haptics.mediumTap()
+            scheduleRefreshAfterSend()
+        } catch {
+            self.lastError = error.localizedDescription
+            Haptics.error()
+        }
+    }
+
+    func removeProject(projectId: Int64) async {
+        guard isConnected else { return }
+        do {
+            let result = try await client.projectRemove(projectId: projectId)
+            let removed = Set(result.removedProjects)
+            panes.removeAll { removed.contains($0.project) }
+            projects.removeAll { removed.contains($0.id) }
+            snapshotVersion &+= 1
+            Haptics.mediumTap()
+            await refreshPanes(forceProjects: true)
         } catch {
             self.lastError = error.localizedDescription
             Haptics.error()
@@ -735,6 +793,7 @@ final class AppState {
         } else {
             panes = panes + [pane]
         }
+        snapshotVersion &+= 1
     }
 
     private func rebuildDerivedState() {

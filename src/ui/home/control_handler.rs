@@ -311,6 +311,22 @@ impl KumuApp {
                 });
                 let _ = reply.send(answer);
             }
+            Command::RemoveProject { project, reply } => {
+                let answer = if self.workspace.read(cx).project(project).is_none() {
+                    Err(ControlError::new(
+                        "unknownProject",
+                        format!("project {project} does not exist"),
+                    ))
+                } else {
+                    self.delete_project(project, cx)
+                        .map(|removed| crate::control::RemoveProjectResult {
+                            project,
+                            removed_projects: removed,
+                        })
+                        .map_err(|message| ControlError::new("removeFailed", message))
+                };
+                let _ = reply.send(answer);
+            }
             Command::Attach {
                 target,
                 size,

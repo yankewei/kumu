@@ -520,11 +520,15 @@ impl Workspace {
     }
 
     /// Delete a project and its worktrees.
-    pub fn delete_project(&mut self, project_id: i64, cx: &mut Context<Self>) -> Result<(), ()> {
+    pub fn delete_project(
+        &mut self,
+        project_id: i64,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let mut events = Vec::new();
         let result = self.lock().delete_project(project_id, &mut events);
         self.emit_events(events, cx);
-        result.map_err(|_| ())
+        result.map_err(|error| error.0)
     }
 }
 

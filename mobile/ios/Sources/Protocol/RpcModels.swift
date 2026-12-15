@@ -113,6 +113,11 @@ public struct ProjectListResult: Codable, Sendable {
     public let projects: [ProjectSummary]
 }
 
+public struct RemoveProjectResult: Codable, Sendable {
+    public let project: Int64
+    public let removedProjects: [Int64]
+}
+
 public struct AttachResult: Codable, Sendable {
     public let pane: PaneSummary
     public let cols: UInt16
@@ -127,6 +132,11 @@ public struct ResizeResult: Codable, Sendable {
 
 public struct DetachResult: Codable, Sendable {
     public let detached: Bool
+}
+
+public struct CloseResult: Codable, Sendable {
+    public let pane: UInt64
+    public let closed: Bool
 }
 
 public struct SendResult: Codable, Sendable {
@@ -322,6 +332,10 @@ struct PaneResizeParams: Encodable {
 
 struct PaneNewParams: Encodable {
     let project: Int64?
+}
+
+struct ProjectIdParams: Encodable {
+    let project: Int64
 }
 
 struct ArtifactListParams: Encodable {

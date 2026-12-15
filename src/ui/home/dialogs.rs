@@ -840,7 +840,7 @@ impl KumuApp {
             cx,
             move |app, outcome, window, cx| {
                 if outcome == DialogOutcome::Confirmed {
-                    app.delete_project(project_id, cx);
+                    let _ = app.delete_project(project_id, cx);
                 }
                 app.focus_terminal(window, cx);
                 cx.notify();
@@ -917,7 +917,9 @@ impl KumuApp {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |app, cx| match result {
-                Ok(()) => app.delete_project(project_id, cx),
+                Ok(()) => {
+                    let _ = app.delete_project(project_id, cx);
+                }
                 Err(message) => {
                     app.store_error = Some(format!("删除 worktree 失败：{message}"));
                     cx.notify();
@@ -929,14 +931,17 @@ impl KumuApp {
 
     /// Delete a project and its worktrees, then show another project when
     /// one remains. Worktree directories stay on disk.
-    pub(super) fn delete_project(&mut self, project_id: i64, cx: &mut Context<Self>) {
+    pub(super) fn delete_project(
+        &mut self,
+        project_id: i64,
+        cx: &mut Context<Self>,
+    ) -> Result<Vec<i64>, String> {
         let removed = self.workspace.read(cx).project_tree_ids(project_id);
-        if self
+        if let Err(error) = self
             .workspace
             .update(cx, |workspace, cx| workspace.delete_project(project_id, cx))
-            .is_err()
         {
-            return;
+            return Err(error);
         }
         let selected_removed = self.selected.is_some_and(|id| removed.contains(&id));
         for id in &removed {
@@ -965,7 +970,7 @@ impl KumuApp {
             self.selected = next;
             if let Some(next) = next {
                 self.select_project(next, cx);
-                return;
+                return Ok(removed);
             }
             self.focused = PaneId(1);
             self.pending_focus = None;
@@ -974,6 +979,7 @@ impl KumuApp {
         self.sync_plugin_project(cx);
         self.persist_workspace(cx);
         cx.notify();
+        Ok(removed)
     }
 
     pub(crate) fn open_settings_window(&mut self, cx: &mut Context<Self>) {

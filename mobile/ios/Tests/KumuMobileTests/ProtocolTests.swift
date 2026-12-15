@@ -58,6 +58,22 @@ final class ProtocolTests: XCTestCase {
         XCTAssertFalse(sorted[2].needsAttention)
     }
 
+    func testDecodeProjectRemoveAndPaneCloseResults() throws {
+        let removed = try JSONDecoder().decode(
+            RemoveProjectResult.self,
+            from: Data(#"{"project":3,"removedProjects":[3,4]}"#.utf8)
+        )
+        XCTAssertEqual(removed.project, 3)
+        XCTAssertEqual(removed.removedProjects, [3, 4])
+
+        let closed = try JSONDecoder().decode(
+            CloseResult.self,
+            from: Data(#"{"pane":9,"closed":true}"#.utf8)
+        )
+        XCTAssertEqual(closed.pane, 9)
+        XCTAssertTrue(closed.closed)
+    }
+
     func testParseConnectLinks() {
         let deep = ConnectLink.parse("kumu://connect?h=100.64.0.8&p=9876&t=abc123")
         XCTAssertEqual(deep, ConnectLink(host: "100.64.0.8", port: 9876, token: "abc123"))

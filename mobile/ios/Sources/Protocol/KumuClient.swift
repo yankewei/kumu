@@ -117,6 +117,10 @@ public actor KumuClient {
         return res.projects
     }
 
+    public func projectRemove(projectId: Int64) async throws -> RemoveProjectResult {
+        try await call(method: "project.remove", params: ProjectIdParams(project: projectId))
+    }
+
     public func paneNew(projectId: Int64? = nil) async throws -> PaneSummary {
         try await call(method: "pane.new", params: PaneNewParams(project: projectId))
     }
@@ -130,6 +134,10 @@ public actor KumuClient {
 
     public func paneDetach(paneId: UInt64) async throws {
         let _: DetachResult = try await call(method: "pane.detach", params: PaneIdParams(pane: paneId))
+    }
+
+    public func paneClose(paneId: UInt64) async throws -> CloseResult {
+        try await call(method: "pane.close", params: PaneIdParams(pane: paneId))
     }
 
     public func paneResize(

@@ -23,7 +23,7 @@ KUMU_REMOTE_PORT=9876 KUMU_REMOTE_TOKEN=dev cargo run
 
 ## 协议概览
 
-- **控制面（JSON-RPC 2.0 Text 帧）**：`host.info`、`rpc.ping`、`project.list`、`pane.list`、`pane.new`、`pane.read`、`pane.send`、`pane.key`、`pane.scroll`、`pane.split`、`pane.close`、`pane.attach`、`pane.detach`、`pane.resize`、`agent.wait`、`git.*`、`artifact.*`。
+- **控制面（JSON-RPC 2.0 Text 帧）**：`host.info`、`rpc.ping`、`project.list`、`project.remove`、`pane.list`、`pane.new`、`pane.read`、`pane.send`、`pane.key`、`pane.scroll`、`pane.split`、`pane.close`、`pane.attach`、`pane.detach`、`pane.resize`、`agent.wait`、`git.*`、`artifact.*`。
 - **数据面（Binary 帧）**：`pane.attach` 后在同一 WebSocket 上以 9 字节头 `[kind: u8][paneId: u64 BE][payload...]` 收发原始 PTY VT 字节流（`0x01` 初始 ANSI 快照、`0x02` 实时 PTY 输出、`0x03` 原始键盘输入）。
 
 ## iOS 客户端（`mobile/ios/`）
