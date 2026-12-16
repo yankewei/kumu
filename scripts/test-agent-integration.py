@@ -129,32 +129,28 @@ printf 'ORIGINAL=<%s>\\n' "$@"
             (
                 "session",
                 {"conversationId": "conv-123"},
-                "\x1b]777;notify;agy;kumu-session:conv-123\x07",
+                "",
             ),
             (
                 "start",
                 {"conversationId": "conv-123", "lastUserInput": "Fix sidebar status"},
-                "\x1b]777;notify;agy;kumu-session:conv-123\x07"
                 "\x1b]777;notify;agy;kumu-title:prompt:Fix sidebar status\x07"
                 "\x1b]777;notify;agy;kumu-status:running\x07",
             ),
             (
                 "complete",
                 {"conversationId": "conv-123", "terminationReason": "USER_CANCELED"},
-                "\x1b]777;notify;agy;kumu-session:conv-123\x07"
                 "\x1b]777;notify;agy;kumu-status:idle\x07",
             ),
             (
                 "complete",
                 {"conversationId": "conv-123", "terminationReason": "ERROR"},
-                "\x1b]777;notify;agy;kumu-session:conv-123\x07"
                 "\x1b]777;notify;agy;kumu-status:failed\x07"
                 "\x1b]777;notify;agy;任务执行失败\x07",
             ),
             (
                 "complete",
                 {"conversationId": "conv-123", "terminationReason": "NO_TOOL_CALL"},
-                "\x1b]777;notify;agy;kumu-session:conv-123\x07"
                 "\x1b]777;notify;agy;kumu-status:completed\x07"
                 "\x1b]777;notify;agy;本轮任务已结束\x07",
             ),
@@ -195,7 +191,6 @@ printf 'ORIGINAL=<%s>\\n' "$@"
         sequence = json.loads(process.stdout)["terminalSequence"]
         self.assertEqual(
             sequence,
-            "\x1b]777;notify;claude;kumu-session:s1\x07"
             "\x1b]777;notify;claude;kumu-title:prompt:Implement status\x07"
             "\x1b]777;notify;claude;kumu-status:running\x07",
         )
