@@ -779,7 +779,9 @@ impl KumuApp {
     }
 
     fn build_shell_snapshot(&self, cx: &Context<Self>) -> HomeShellSnapshot {
-        let has_projects = !self.workspace.read(cx).projects().is_empty();
+        let has_selected_project = self
+            .selected
+            .is_some_and(|id| self.workspace.read(cx).project(id).is_some());
         let active_tab = self.selected.and_then(|project| self.active_tab(project));
         let zoomed = self.active_zoomed_pane();
         let (center, pane_chrome) = match active_tab {
@@ -796,7 +798,7 @@ impl KumuApp {
                 };
                 (CenterModeSnapshot::Panes(layout), chrome)
             }
-            _ if has_projects => (CenterModeSnapshot::EmptyTerminals, HashMap::new()),
+            _ if has_selected_project => (CenterModeSnapshot::EmptyTerminals, HashMap::new()),
             _ => (CenterModeSnapshot::EmptyProjects, HashMap::new()),
         };
 
@@ -839,7 +841,7 @@ impl KumuApp {
                 cx.notify();
             }
             HomeShellAction::EmptyAddProject => {
-                self.add_project(cx);
+                self.new_project_terminal(window, cx);
             }
             HomeShellAction::ClosePlugin => {
                 self.close_plugin(cx);

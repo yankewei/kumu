@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 
 /// A worktree created beside the repository it belongs to.
 pub struct Worktree {
-    /// Branch checked out in the new worktree; this becomes its project name.
+    /// Branch checked out in the new worktree.
     pub name: String,
     pub path: PathBuf,
 }

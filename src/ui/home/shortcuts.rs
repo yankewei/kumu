@@ -305,7 +305,6 @@ impl KumuApp {
             "侧边栏状态",
         );
         if self.sidebar_visible {
-            // The periodic branch probe pauses while the sidebar is hidden.
             self.refresh_project_branches(cx);
         }
         cx.notify();
@@ -562,14 +561,7 @@ impl KumuApp {
 
         // 3. Projects & worktrees.
         for project in sidebar.projects {
-            if project.kind == super::sidebar_nsh::ProjectRowKind::RepoHeader {
-                continue;
-            }
-            let is_worktree = matches!(
-                project.kind,
-                super::sidebar_nsh::ProjectRowKind::MainWorktree
-                    | super::sidebar_nsh::ProjectRowKind::LinkedWorktree
-            );
+            let is_worktree = project.is_worktree;
             let icon = if is_worktree {
                 "icons/git-branch.svg"
             } else if project.active {
@@ -657,6 +649,18 @@ impl KumuApp {
             .and_then(|project| self.active_tab(project))
             .is_some_and(|tab| tab.layout.panes().len() > 1);
         let is_zoomed = self.active_zoomed_pane().is_some();
+
+        items.push(PaletteItem {
+            section: PaletteSection::Actions,
+            title: "打开项目目录…".into(),
+            subtitle: Some("从访达选择本地目录作为项目打开".into()),
+            keywords: "open folder directory project picker 打开 目录 项目".into(),
+            icon: PaletteIcon::Svg("icons/folder-open.svg"),
+            agent_state: None,
+            badge: None,
+            shortcut: None,
+            target: PaletteTarget::OpenProjectFolder,
+        });
 
         items.push(PaletteItem {
             section: PaletteSection::Actions,
@@ -862,6 +866,9 @@ impl KumuApp {
             PaletteTarget::SelectProject(project_id) => {
                 self.select_project(project_id, cx);
                 self.focus_terminal(window, cx);
+            }
+            PaletteTarget::OpenProjectFolder => {
+                self.add_project(cx);
             }
             PaletteTarget::SelectTab(index) => {
                 self.select_tab(index, cx);

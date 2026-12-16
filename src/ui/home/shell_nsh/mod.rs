@@ -517,10 +517,10 @@ mod view {
                     .justify_center()
                     .gap_3()
                     .child(
-                        body_text("还没有项目").text_color(move || active_theme().muted_foreground),
+                        body_text("还没有终端").text_color(move || active_theme().muted_foreground),
                     )
                     .child(
-                        kumu_button("打开项目", ButtonVariant::Ghost)
+                        kumu_button("新建终端", ButtonVariant::Ghost)
                             .on_press(move || send(&tx_c, HomeShellAction::EmptyAddProject)),
                     )
                     .into_element(),
@@ -1036,7 +1036,7 @@ mod tests {
         events_tx
             .unbounded_send(ShellHostEvent::Center(CenterModeSnapshot::EmptyProjects))
             .expect("switch to empty projects");
-        app.wait_for("还没有项目").expect("empty projects renders");
+        app.wait_for("还没有终端").expect("empty projects renders");
     }
 
     #[test]

@@ -6,13 +6,14 @@
 
 pub use kumu_core::app::{core, layout};
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use gpui::{Context, EventEmitter, Global};
 
-pub use self::core::{SpawnedTerminal, WorkspaceCore, WorkspaceEvent};
+pub use self::core::{ProjectDirSync, SpawnedTerminal, WorkspaceCore, WorkspaceEvent};
 use crate::agent::launch::PaneLaunch;
 use crate::db::{AgentSessionRecord, Project, TitleTrust};
 use crate::term::{KeyInput, MouseInput, MouseMods, Snapshot, Term, TermColors};
@@ -47,6 +48,8 @@ pub struct Workspace {
     /// Main-thread cache of `core.projects()` so existing GPUI callers keep
     /// zero-copy `&[Project]` access without holding the mutex across renders.
     projects: Vec<Project>,
+    /// Main-thread cache of linked worktree project ids.
+    worktree_projects: HashSet<i64>,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -55,9 +58,11 @@ impl Workspace {
     pub fn new(_cx: &mut Context<Self>) -> Self {
         let core = WorkspaceCore::open_default();
         let projects = core.projects().to_vec();
+        let worktree_projects = core.worktree_projects().clone();
         Self {
             core: Arc::new(Mutex::new(core)),
             projects,
+            worktree_projects,
         }
     }
 
@@ -67,8 +72,12 @@ impl Workspace {
 
     fn emit_events(&mut self, events: Vec<WorkspaceEvent>, cx: &mut Context<Self>) {
         if events.iter().any(|e| matches!(e, WorkspaceEvent::Changed)) {
-            let projects = self.lock().projects().to_vec();
+            let core = self.lock();
+            let projects = core.projects().to_vec();
+            let worktree_projects = core.worktree_projects().clone();
+            drop(core);
             self.projects = projects;
+            self.worktree_projects = worktree_projects;
         }
         for event in events {
             cx.emit(event);
@@ -106,6 +115,12 @@ impl Workspace {
 
     pub fn project(&self, id: i64) -> Option<&Project> {
         self.projects.iter().find(|project| project.id == id)
+    }
+
+    /// Whether `id` points at a linked git worktree (whether nested below an
+    /// open parent repository or currently standing alone).
+    pub fn is_project_worktree(&self, id: i64) -> bool {
+        self.worktree_projects.contains(&id)
     }
 
     /// The first project, creating the first-run one when the list is empty.
@@ -182,6 +197,12 @@ impl Workspace {
     /// Best-known working directory for `pane`.
     pub fn pane_cwd(&self, pane: u64) -> Option<String> {
         self.lock().pane_cwd(pane)
+    }
+
+    /// Reassign a live (visible or parked) pane's terminal to `project_id`
+    /// without restarting its PTY process.
+    pub fn reattach_pane_project(&mut self, pane: u64, project_id: i64) {
+        self.lock().reattach_pane_project(pane, project_id);
     }
 
     pub fn upsert_agent_session(
@@ -456,6 +477,15 @@ impl Workspace {
         .detach();
     }
 
+    /// Create a fresh standalone project row rooted at `$HOME` for a new
+    /// default terminal.
+    pub fn create_terminal_project(&mut self, cx: &mut Context<Self>) -> Option<i64> {
+        let mut events = Vec::new();
+        let id = self.lock().create_terminal_project(&mut events);
+        self.emit_events(events, cx);
+        id
+    }
+
     /// Add the folder at `path` as a project, named after the folder itself —
     /// or, when it already is one, return that project instead of inserting a
     /// duplicate row.
@@ -485,12 +515,20 @@ impl Workspace {
         self.lock().project_by_path(path)
     }
 
-    /// Register the git worktree a terminal is working in as a project.
-    pub fn note_terminal_directory(&mut self, cwd: &str, cx: &mut Context<Self>) -> Option<i64> {
+    /// Reconcile a single-pane project with its live terminal's current
+    /// working directory.
+    pub fn sync_project_directory(
+        &mut self,
+        project_id: i64,
+        cwd: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<ProjectDirSync> {
         let mut events = Vec::new();
-        let id = self.lock().note_terminal_directory(cwd, &mut events);
+        let result = self
+            .lock()
+            .sync_project_directory(project_id, cwd, &mut events);
         self.emit_events(events, cx);
-        id
+        result
     }
 
     /// Attach a worktree that already exists on disk.
@@ -543,7 +581,7 @@ mod tests {
         use crate::agent::launch::PaneLaunch;
         use crate::term::{Term, TermColors};
         use gpui::{AppContext, Entity};
-        use std::collections::HashMap;
+        use std::collections::{HashMap, HashSet};
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
 
@@ -579,6 +617,7 @@ mod tests {
                     LiveTerm {
                         term,
                         project: 10,
+                        launch_cwd: std::env::temp_dir().to_string_lossy().into_owned(),
                         pane: Some(id),
                         parked_for: None,
                         launch: PaneLaunch::Shell,
@@ -602,6 +641,7 @@ mod tests {
             let mut workspace = Workspace {
                 core: Arc::new(Mutex::new(core)),
                 projects: Vec::new(),
+                worktree_projects: HashSet::new(),
             };
             for spawned in watchers {
                 workspace.watch_terminal(spawned, cx);

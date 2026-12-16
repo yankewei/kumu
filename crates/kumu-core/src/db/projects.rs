@@ -44,6 +44,49 @@ impl Store {
         Ok(())
     }
 
+    /// Update a project's display name, path, and optional worktree parent.
+    pub fn update_project(
+        &self,
+        id: i64,
+        name: &str,
+        path: &str,
+        parent_id: Option<i64>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE projects SET name = ?1, path = ?2, parent_id = ?3 WHERE id = ?4",
+            params![name, path, parent_id, id],
+        )?;
+        Ok(())
+    }
+
+    /// Update a project's parent repository link without altering its name or path.
+    pub fn set_project_parent(&self, id: i64, parent_id: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE projects SET parent_id = ?1 WHERE id = ?2",
+            params![parent_id, id],
+        )?;
+        Ok(())
+    }
+
+    /// Whether any agent session history is attached to `project_id`.
+    pub fn project_has_agent_sessions(&self, project_id: i64) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE project_id = ?1)",
+                params![project_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|exists| exists != 0)
+    }
+
+    /// Delete a single empty project row without cascading to unrelated rows.
+    /// Callers must ensure no child worktrees depend on it.
+    pub fn delete_project_row(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     /// Delete a project and its worktree rows. Callers stop their terminals
     /// first; the worktree directories stay on disk.
     pub fn delete_project(&self, id: i64) -> Result<()> {

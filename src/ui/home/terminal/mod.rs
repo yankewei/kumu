@@ -269,6 +269,12 @@ impl TerminalView {
         self.project
     }
 
+    /// Rebind this view to `project_id` after its single-pane project merged
+    /// into another project, keeping the live terminal screen untouched.
+    pub fn set_project_id(&mut self, project_id: i64) {
+        self.project = Some(project_id);
+    }
+
     /// Set the chrome state of a visible pane.
     pub fn set_chrome(
         &mut self,

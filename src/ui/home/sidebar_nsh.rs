@@ -6,14 +6,10 @@ use crate::app::layout::PaneId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ProjectRowKind {
-    /// Non-git directory: a standalone clickable project row.
-    PlainProject,
-    /// Git repository group header; its worktrees (starting with main) sit below.
-    RepoHeader,
-    /// Main checkout of a git repository (e.g. `main`), bound to the root project id.
-    MainWorktree,
-    /// Linked git worktree row, bound to its own project id.
-    LinkedWorktree,
+    /// Top-level project row (plain directory, git repository, or standalone worktree).
+    Project,
+    /// Linked git worktree nested below its open parent repository row.
+    Worktree,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,10 +18,13 @@ pub(super) struct ProjectRowSnapshot {
     pub(super) name: String,
     pub(super) path: String,
     pub(super) kind: ProjectRowKind,
-    /// Owning repository name for worktree rows (used by command palette search).
+    /// True whenever this project is a linked git worktree, even if it is
+    /// currently rendered at top level because its parent repository is closed.
+    pub(super) is_worktree: bool,
+    /// Owning repository name for nested worktree rows (used by command palette search).
     pub(super) repo_name: Option<String>,
     pub(super) active: bool,
-    /// True on a `RepoHeader` when its main or any linked worktree is selected.
+    /// True on a parent `Project` row when one of its nested worktrees is selected.
     pub(super) has_active_child: bool,
     pub(super) unread: bool,
 }
@@ -61,7 +60,7 @@ pub(super) struct SidebarSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SidebarAction {
-    AddProject,
+    NewProjectTerminal,
     SelectProject(i64),
     NewTerminal(i64),
     PromptCreateWorktree(i64),
@@ -196,19 +195,16 @@ pub(super) mod view {
         let project_id = project.id;
         let path = project.path.clone();
         let name = project.name.clone();
-        let kind = project.kind;
+        let is_worktree = project.is_worktree;
 
         let mut items = Vec::new();
-        if kind != ProjectRowKind::RepoHeader {
+        {
             let tx = tx.clone();
             items.push(MenuItem::new("新建终端").on_select(move || {
                 send(&tx, SidebarAction::NewTerminal(project_id));
             }));
         }
-        if matches!(
-            kind,
-            ProjectRowKind::PlainProject | ProjectRowKind::RepoHeader
-        ) {
+        if !is_worktree {
             let tx_c = tx.clone();
             let tx_o = tx.clone();
             items.push(MenuItem::new("新建 worktree").on_select(move || {
@@ -228,55 +224,48 @@ pub(super) mod view {
         {
             let tx_p = tx.clone();
             let tx_n = tx.clone();
-            let copy_name_label = if kind == ProjectRowKind::MainWorktree {
-                "复制分支名"
-            } else {
-                "复制名称"
-            };
             items.push(MenuItem::submenu(
                 "复制",
                 [
                     MenuItem::new("复制路径").on_select(move || {
                         send(&tx_p, SidebarAction::CopyText(path.clone()));
                     }),
-                    MenuItem::new(copy_name_label).on_select(move || {
+                    MenuItem::new("复制名称").on_select(move || {
                         send(&tx_n, SidebarAction::CopyText(name.clone()));
                     }),
                 ],
             ));
         }
-        if kind != ProjectRowKind::MainWorktree {
-            items.push(MenuItem::separator());
+        items.push(MenuItem::separator());
+        {
+            let tx = tx.clone();
+            items.push(MenuItem::new("重命名").on_select(move || {
+                send(&tx, SidebarAction::PromptRenameProject(project_id));
+            }));
+        }
+        items.push(MenuItem::separator());
+        if is_worktree {
             {
                 let tx = tx.clone();
-                items.push(MenuItem::new("重命名").on_select(move || {
-                    send(&tx, SidebarAction::PromptRenameProject(project_id));
-                }));
-            }
-            items.push(MenuItem::separator());
-            if kind == ProjectRowKind::LinkedWorktree {
-                {
-                    let tx = tx.clone();
-                    items.push(MenuItem::new("从列表移除").on_select(move || {
-                        send(&tx, SidebarAction::ConfirmDeleteProject(project_id));
-                    }));
-                }
-                {
-                    let tx = tx.clone();
-                    items.push(
-                        MenuItem::new("删除 worktree（清理目录）")
-                            .destructive(true)
-                            .on_select(move || {
-                                send(&tx, SidebarAction::ConfirmRemoveWorktree(project_id));
-                            }),
-                    );
-                }
-            } else {
-                let tx = tx.clone();
-                items.push(MenuItem::new("删除").destructive(true).on_select(move || {
+                items.push(MenuItem::new("从列表移除").on_select(move || {
                     send(&tx, SidebarAction::ConfirmDeleteProject(project_id));
                 }));
             }
+            {
+                let tx = tx.clone();
+                items.push(
+                    MenuItem::new("删除 worktree（清理目录）")
+                        .destructive(true)
+                        .on_select(move || {
+                            send(&tx, SidebarAction::ConfirmRemoveWorktree(project_id));
+                        }),
+                );
+            }
+        } else {
+            let tx = tx.clone();
+            items.push(MenuItem::new("删除").destructive(true).on_select(move || {
+                send(&tx, SidebarAction::ConfirmDeleteProject(project_id));
+            }));
         }
         items
     }
@@ -491,11 +480,11 @@ pub(super) mod view {
                         .text_color(move || active_theme().muted_foreground),
                 )
                 .child(kumu_icon_button(
-                    "打开项目",
+                    "新建终端",
                     icon_svg("icons/plus.svg", 14.0)
                         .text_color(move || active_theme().muted_foreground),
                     ControlTone::Sidebar,
-                    move || send(&tx_add, SidebarAction::AddProject),
+                    move || send(&tx_add, SidebarAction::NewProjectTerminal),
                 ));
 
             // Project tree
@@ -506,27 +495,17 @@ pub(super) mod view {
                 let row_key = (id, kind);
                 let active = project.active;
                 let has_active_child = project.has_active_child;
-                let is_worktree = matches!(
-                    kind,
-                    ProjectRowKind::MainWorktree | ProjectRowKind::LinkedWorktree
-                );
-                let is_header = kind == ProjectRowKind::RepoHeader;
+                let is_nested = kind == ProjectRowKind::Worktree;
+                let is_worktree = project.is_worktree;
                 let tx_sel = tx_body.clone();
                 let tx_del = tx_body.clone();
                 let tx_term = tx_body.clone();
-                let tx_wt = tx_body.clone();
                 let tx_ctx = tx_body.clone();
                 let ctx_proj = project.clone();
 
                 let text_fg = move || {
                     if active {
                         active_theme().sidebar_accent_foreground
-                    } else if is_header {
-                        if has_active_child {
-                            active_theme().sidebar_foreground
-                        } else {
-                            active_theme().muted_foreground
-                        }
                     } else {
                         active_theme().sidebar_foreground
                     }
@@ -548,17 +527,11 @@ pub(super) mod view {
                 };
 
                 let project_path = project.path.clone();
-                let top_margin = if is_worktree || idx == 0 {
-                    0.0
-                } else if is_header {
-                    6.0
-                } else {
-                    4.0
-                };
+                let top_margin = if is_nested || idx == 0 { 0.0 } else { 4.0 };
                 let mut row = view()
                     .flex_row()
                     .w_full()
-                    .h(px(if is_header || is_worktree { 28.0 } else { 30.0 }))
+                    .h(px(if is_nested { 28.0 } else { 30.0 }))
                     .pr_1()
                     .mt(px(top_margin))
                     .items_center()
@@ -594,7 +567,7 @@ pub(super) mod view {
                         s.outline(px(2.0))
                             .outline_color(move || active_theme().ring)
                     })
-                    .pl(px(if is_worktree { 22.0 } else { 6.0 }))
+                    .pl(px(if is_nested { 22.0 } else { 6.0 }))
                     .pr_1()
                     .gap_1p5()
                     .on_press(move || {
@@ -612,11 +585,7 @@ pub(super) mod view {
                             .app_class("truncate")
                             .tooltip(kumu_tooltip(project_path))
                             .text_size(text_xs_size)
-                            .font_weight(if is_header {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(text_fg),
                     );
 
@@ -637,69 +606,35 @@ pub(super) mod view {
                     }
                     let tx_del = tx_del.clone();
                     let tx_term = tx_term.clone();
-                    let tx_wt = tx_wt.clone();
-                    let mut actions = view().flex_row().flex_shrink_0().items_center().gap_0p5();
-                    match kind {
-                        ProjectRowKind::RepoHeader => {
-                            actions = actions
-                                .child(kumu_icon_button(
-                                    "移除项目",
-                                    icon_svg("icons/x.svg", 13.0)
-                                        .text_color(move || active_theme().muted_foreground),
-                                    ControlTone::Sidebar,
-                                    move || {
-                                        send(&tx_del, SidebarAction::ConfirmDeleteProject(id));
-                                    },
-                                ))
-                                .child(kumu_icon_button(
-                                    "新建 worktree",
-                                    icon_svg("icons/plus.svg", 13.0)
-                                        .text_color(move || active_theme().muted_foreground),
-                                    ControlTone::Sidebar,
-                                    move || {
-                                        send(&tx_wt, SidebarAction::PromptCreateWorktree(id));
-                                    },
-                                ));
-                        }
-                        ProjectRowKind::MainWorktree => {
-                            actions = actions.child(kumu_icon_button(
-                                "新建终端",
-                                icon_svg("icons/square-terminal.svg", 13.0)
-                                    .text_color(move || active_theme().muted_foreground),
-                                ControlTone::Sidebar,
-                                move || {
-                                    send(&tx_term, SidebarAction::NewTerminal(id));
-                                },
-                            ));
-                        }
-                        ProjectRowKind::PlainProject | ProjectRowKind::LinkedWorktree => {
-                            let remove_label = if kind == ProjectRowKind::LinkedWorktree {
-                                "移除 worktree"
-                            } else {
-                                "移除项目"
-                            };
-                            actions = actions
-                                .child(kumu_icon_button(
-                                    remove_label,
-                                    icon_svg("icons/x.svg", 13.0)
-                                        .text_color(move || active_theme().muted_foreground),
-                                    ControlTone::Sidebar,
-                                    move || {
-                                        send(&tx_del, SidebarAction::ConfirmDeleteProject(id));
-                                    },
-                                ))
-                                .child(kumu_icon_button(
-                                    "新建终端",
-                                    icon_svg("icons/square-terminal.svg", 13.0)
-                                        .text_color(move || active_theme().muted_foreground),
-                                    ControlTone::Sidebar,
-                                    move || {
-                                        send(&tx_term, SidebarAction::NewTerminal(id));
-                                    },
-                                ));
-                        }
-                    }
-                    actions.into_element()
+                    let remove_label = if is_worktree {
+                        "移除 worktree"
+                    } else {
+                        "移除项目"
+                    };
+                    view()
+                        .flex_row()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_0p5()
+                        .child(kumu_icon_button(
+                            remove_label,
+                            icon_svg("icons/x.svg", 13.0)
+                                .text_color(move || active_theme().muted_foreground),
+                            ControlTone::Sidebar,
+                            move || {
+                                send(&tx_del, SidebarAction::ConfirmDeleteProject(id));
+                            },
+                        ))
+                        .child(kumu_icon_button(
+                            "新建终端",
+                            icon_svg("icons/square-terminal.svg", 13.0)
+                                .text_color(move || active_theme().muted_foreground),
+                            ControlTone::Sidebar,
+                            move || {
+                                send(&tx_term, SidebarAction::NewTerminal(id));
+                            },
+                        ))
+                        .into_element()
                 });
                 row = row.child(project_button).child(row_actions);
                 proj_col = proj_col.child(row);
@@ -862,17 +797,19 @@ mod tests {
                     id: 7,
                     name: "kumu".into(),
                     path: "/tmp/kumu".into(),
-                    kind: ProjectRowKind::RepoHeader,
+                    kind: ProjectRowKind::Project,
+                    is_worktree: false,
                     repo_name: None,
                     active: false,
                     has_active_child: true,
                     unread: false,
                 },
                 ProjectRowSnapshot {
-                    id: 7,
-                    name: "main".into(),
-                    path: "/tmp/kumu".into(),
-                    kind: ProjectRowKind::MainWorktree,
+                    id: 8,
+                    name: "kumu-feat".into(),
+                    path: "/tmp/kumu-feat".into(),
+                    kind: ProjectRowKind::Worktree,
+                    is_worktree: true,
                     repo_name: Some("kumu".into()),
                     active: true,
                     has_active_child: false,
@@ -896,12 +833,12 @@ mod tests {
             nsh_testing::Headless::start(EngineConfig::new(root)).expect("start sidebar NSH");
 
         // Fixed-height Agent section stays visible with a calm empty state when 0 agents exist.
-        app.wait_for("kumu").expect("repo header renders");
-        app.wait_for("main").expect("main worktree renders");
-        app.press("main").expect("click main worktree");
+        app.wait_for("kumu").expect("parent project renders");
+        app.wait_for("kumu-feat").expect("nested worktree renders");
+        app.press("kumu-feat").expect("click worktree row");
         assert_eq!(
             actions_rx.try_recv().ok(),
-            Some(SidebarAction::SelectProject(7))
+            Some(SidebarAction::SelectProject(8))
         );
         app.wait_for("Agent 状态").expect("persistent agent header");
         app.wait_for("暂无运行中的 Agent")
@@ -915,17 +852,19 @@ mod tests {
                         id: 7,
                         name: "kumu".into(),
                         path: "/tmp/kumu".into(),
-                        kind: ProjectRowKind::RepoHeader,
+                        kind: ProjectRowKind::Project,
+                        is_worktree: false,
                         repo_name: None,
                         active: false,
                         has_active_child: true,
                         unread: false,
                     },
                     ProjectRowSnapshot {
-                        id: 7,
-                        name: "main".into(),
-                        path: "/tmp/kumu".into(),
-                        kind: ProjectRowKind::MainWorktree,
+                        id: 8,
+                        name: "kumu-feat".into(),
+                        path: "/tmp/kumu-feat".into(),
+                        kind: ProjectRowKind::Worktree,
+                        is_worktree: true,
                         repo_name: Some("kumu".into()),
                         active: true,
                         has_active_child: false,
