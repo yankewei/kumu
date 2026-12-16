@@ -513,6 +513,22 @@ impl KumuApp {
         Ok(())
     }
 
+    /// Open a new standalone terminal project immediately at `$HOME` (no
+    /// folder picker). Its directory name and worktree grouping update
+    /// automatically as the shell navigates.
+    pub(super) fn new_project_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self
+            .workspace
+            .update(cx, |workspace, cx| workspace.create_terminal_project(cx));
+        if let Some(id) = id {
+            self.ensure_project_layout(id, cx);
+            self.select_project(id, cx);
+            self.focus_terminal(window, cx);
+            self.refresh_project_branches(cx);
+            self.notify_onboarding_project_changed(cx);
+        }
+    }
+
     /// Add a project from a native folder picker; the picked folder's own
     /// name becomes the project name.
     pub(super) fn add_project(&mut self, cx: &mut Context<Self>) {
@@ -607,9 +623,15 @@ impl KumuApp {
             let result = work.await;
             let _ = this.update(cx, |app, cx| match result {
                 Ok(worktree) => {
+                    let name = worktree
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(worktree.name);
                     let path = worktree.path.to_string_lossy().into_owned();
                     let id = app.workspace.update(cx, |workspace, cx| {
-                        workspace.add_worktree(project_id, &worktree.name, &path, cx)
+                        workspace.add_worktree(project_id, &name, &path, cx)
                     });
                     if let Some(id) = id {
                         app.ensure_project_layout(id, cx);
@@ -742,10 +764,15 @@ impl KumuApp {
     pub(super) fn attach_worktree(
         &mut self,
         parent_id: i64,
-        name: String,
+        fallback_name: String,
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(fallback_name);
         let path = path.to_string_lossy().into_owned();
         let id = self.workspace.update(cx, |workspace, cx| {
             workspace.open_worktree(parent_id, &name, &path, cx)
@@ -804,11 +831,13 @@ impl KumuApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(project) = self.workspace.read(cx).project(project_id).cloned() else {
+        let workspace = self.workspace.read(cx);
+        let Some(project) = workspace.project(project_id).cloned() else {
             return;
         };
+        let is_worktree = workspace.is_project_worktree(project_id);
         let name = project.name;
-        let (title, description, ok_label) = if project.parent_id.is_some() {
+        let (title, description, ok_label) = if is_worktree {
             (
                 "移除 worktree",
                 format!("「{name}」将从侧边栏移除，磁盘上的 worktree 不会被删除。"),
@@ -946,7 +975,17 @@ impl KumuApp {
             self.pending_close_tab = None;
         }
         if selected_removed {
-            let next = self.workspace.read(cx).projects().first().map(|p| p.id);
+            let next = self
+                .workspace
+                .read(cx)
+                .projects()
+                .iter()
+                .find(|p| {
+                    self.tabs_by_project
+                        .get(&p.id)
+                        .is_some_and(|tabs| !tabs.panes().is_empty())
+                })
+                .map(|p| p.id);
             self.selected = next;
             if let Some(next) = next {
                 self.select_project(next, cx);

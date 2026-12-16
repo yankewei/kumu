@@ -594,6 +594,7 @@ impl KumuApp {
             self.plugin_views.insert(spec.id, view);
         }
         self.sync_plugin_project(cx);
+        self.refresh_project_branches(cx);
         self.scan_session_history(false, cx);
         cx.notify();
     }

@@ -53,6 +53,7 @@ pub enum PaletteTarget {
         cwd: String,
     },
     SelectProject(i64),
+    OpenProjectFolder,
     SelectTab(usize),
     NewTab,
     SplitRight,

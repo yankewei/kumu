@@ -138,11 +138,31 @@ pub struct SpawnedTerminal {
     pub wake: UnboundedReceiver<()>,
 }
 
+/// Outcome of reconciling a single-pane project with its live terminal's
+/// working directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectDirSync {
+    /// The project kept its id (its name, path, or worktree parent updated in
+    /// place, or sibling worktrees attached below it).
+    Updated { id: i64, path_changed: bool },
+    /// The terminal should move from the source project into `target_id`
+    /// without interrupting its PTY process.
+    Migrate {
+        target_id: i64,
+        /// Whether the empty temporary source project row was removed from the
+        /// store.
+        removed_source: bool,
+    },
+}
+
 /// One native TUI process and where it is drawn.
 pub struct LiveTerm {
     pub term: Term,
     /// Project this process was started in.
     pub project: i64,
+    /// Working directory the PTY was originally spawned in, used to tell an
+    /// explicit OSC 7 update from the static launch fallback.
+    pub launch_cwd: String,
     /// The pane showing it, or `None` while parked: its project was hidden,
     /// and the process keeps running so switching back reattaches the same
     /// shell instead of restarting it.
@@ -170,6 +190,9 @@ pub struct WorkspaceCore {
     /// gets its first-run project, because nothing else persists.
     pub(crate) persistent: bool,
     pub(crate) projects: Vec<Project>,
+    /// Project ids whose directory is a linked git worktree (cached on refresh
+    /// so UI snapshots never hit the filesystem on render).
+    pub(crate) worktree_projects: HashSet<i64>,
     /// Native TUI processes keyed by a stable terminal id.
     pub terms: HashMap<u64, LiveTerm>,
     /// Which terminal each pane shows right now.
@@ -210,6 +233,7 @@ impl WorkspaceCore {
             store,
             persistent,
             projects: Vec::new(),
+            worktree_projects: HashSet::new(),
             terms: HashMap::new(),
             pane_term: HashMap::new(),
             term_lru: Vec::new(),
@@ -228,6 +252,7 @@ impl WorkspaceCore {
             store: Store::in_memory().expect("test store"),
             persistent: false,
             projects: Vec::new(),
+            worktree_projects: HashSet::new(),
             terms: HashMap::new(),
             pane_term: HashMap::new(),
             term_lru: Vec::new(),
@@ -305,13 +330,31 @@ impl WorkspaceCore {
 
     fn refresh(&mut self) {
         match self.store.projects() {
-            Ok(projects) => self.projects = projects,
+            Ok(projects) => {
+                self.worktree_projects = projects
+                    .iter()
+                    .filter(|project| {
+                        project.parent_id.is_some()
+                            || worktree_parent_root(Path::new(&project.path)).is_some()
+                    })
+                    .map(|project| project.id)
+                    .collect();
+                self.projects = projects;
+            }
             Err(error) => eprintln!("[app] 读取项目列表失败：{error}"),
         }
     }
 
     pub fn projects(&self) -> &[Project] {
         &self.projects
+    }
+
+    pub fn worktree_projects(&self) -> &HashSet<i64> {
+        &self.worktree_projects
+    }
+
+    pub fn is_project_worktree(&self, id: i64) -> bool {
+        self.worktree_projects.contains(&id)
     }
 
     pub fn project(&self, id: i64) -> Option<&Project> {
@@ -665,11 +708,7 @@ impl WorkspaceCore {
     pub fn pane_cwd(&self, pane: u64) -> Option<String> {
         let live = self.live_for_pane(pane)?;
         let snap_cwd = live.term.snapshot().cwd;
-        let project_root = self
-            .project(live.project)
-            .map(|p| p.path.as_str())
-            .unwrap_or("");
-        if !snap_cwd.is_empty() && snap_cwd != project_root {
+        if !snap_cwd.is_empty() && snap_cwd != live.launch_cwd {
             return Some(snap_cwd);
         }
         if let Some(pid) = live.term.child_pid()
@@ -679,6 +718,22 @@ impl WorkspaceCore {
             return Some(os_cwd);
         }
         (!snap_cwd.is_empty()).then_some(snap_cwd)
+    }
+
+    /// Reassign a live (visible or parked) pane's terminal to `project_id`
+    /// without restarting its PTY process.
+    pub fn reattach_pane_project(&mut self, pane: u64, project_id: i64) {
+        if let Some(term_id) = self.pane_term.get(&pane).copied()
+            && let Some(live) = self.terms.get_mut(&term_id)
+        {
+            live.project = project_id;
+            return;
+        }
+        for live in self.terms.values_mut() {
+            if live.parked_for == Some(pane) {
+                live.project = project_id;
+            }
+        }
     }
 
     pub fn upsert_agent_session(
@@ -906,6 +961,7 @@ impl WorkspaceCore {
             LiveTerm {
                 term: term.clone(),
                 project: project_id,
+                launch_cwd: path.to_string(),
                 pane: Some(pane),
                 parked_for: None,
                 launch,
@@ -1214,21 +1270,66 @@ impl WorkspaceCore {
         }
     }
 
+    /// Create a fresh standalone project row rooted at the default terminal
+    /// directory (`$HOME`), even if another project already uses that folder,
+    /// so clicking `+` always opens an independent terminal right away.
+    pub fn create_terminal_project(&mut self, events: &mut Vec<WorkspaceEvent>) -> Option<i64> {
+        let dir = default_terminal_dir();
+        let path = dir.to_string_lossy().into_owned();
+        let name = directory_name(&dir);
+        let id = match self.store.insert_project(&name, &path) {
+            Ok(id) => id,
+            Err(error) => {
+                self.emit_failed(events, "新建终端失败", error);
+                return None;
+            }
+        };
+        self.refresh();
+        self.emit(events, WorkspaceEvent::Changed);
+        Some(id)
+    }
+
     /// Add the folder at `path` as a project, named after the folder itself —
     /// or, when it already is one, return that project instead of inserting a
-    /// duplicate row.
+    /// duplicate row. Automatically attaches linked worktrees under their main
+    /// repository in both orders (main first or worktree first).
     pub fn add_project(&mut self, path: &str, events: &mut Vec<WorkspaceEvent>) -> Option<i64> {
-        let name = match resolve_project_pick(&self.projects, path) {
-            ProjectPick::Existing(id) => return Some(id),
-            ProjectPick::New { name } => name,
+        let canonical = normalize_path(Path::new(path));
+        if let Some(id) = project_for_path(&self.projects, &canonical) {
+            let parent = worktree_parent_root(&canonical)
+                .and_then(|main| project_for_path(&self.projects, &main))
+                .filter(|&pid| pid != id);
+            let mut changed = false;
+            if self.project(id).and_then(|p| p.parent_id) != parent
+                && self.store.set_project_parent(id, parent).is_ok()
+            {
+                changed = true;
+            }
+            if self.reparent_worktrees_under(id, &canonical, None) {
+                changed = true;
+            }
+            if changed {
+                self.refresh();
+                self.emit(events, WorkspaceEvent::Changed);
+            }
+            return Some(id);
+        }
+        let name = directory_name(&canonical);
+        let path_str = canonical.to_string_lossy().into_owned();
+        let parent = worktree_parent_root(&canonical)
+            .and_then(|main| project_for_path(&self.projects, &main));
+        let inserted = match parent {
+            Some(parent_id) => self.store.insert_worktree(parent_id, &name, &path_str),
+            None => self.store.insert_project(&name, &path_str),
         };
-        let id = match self.store.insert_project(&name, path) {
+        let id = match inserted {
             Ok(id) => id,
             Err(error) => {
                 self.emit_failed(events, "添加项目失败", error);
                 return None;
             }
         };
+        let _ = self.reparent_worktrees_under(id, &canonical, None);
         self.refresh();
         self.emit(events, WorkspaceEvent::Changed);
         Some(id)
@@ -1264,64 +1365,192 @@ impl WorkspaceCore {
         project_for_path(&self.projects, path)
     }
 
-    /// Register the git worktree a terminal moved into as a project.
+    /// Reconcile a single-pane project with its terminal's current working
+    /// directory.
     ///
-    /// A shell that `cd`s into a repository should not need the folder picker:
-    /// the repository root becomes a project (or a worktree below its known
-    /// main checkout) the moment a terminal works there. Non-git directories
-    /// are ignored so ordinary navigation does not fill the sidebar.
-    pub fn note_terminal_directory(
+    /// - A directory inside a git checkout resolves to that checkout's root so
+    ///   entering subdirectories does not rename the project.
+    /// - A non-git directory uses itself and its folder name directly.
+    /// - A linked worktree attaches under its main repository project when one
+    ///   exists, and opening a main repository retroactively attaches any
+    ///   standalone worktrees belonging to it.
+    /// - When the target directory already has a project row (or when the
+    ///   source project owns durable session history / child worktrees), the
+    ///   caller migrates the live terminal without interrupting its PTY.
+    pub fn sync_project_directory(
         &mut self,
+        project_id: i64,
         cwd: &str,
         events: &mut Vec<WorkspaceEvent>,
-    ) -> Option<i64> {
+    ) -> Option<ProjectDirSync> {
         let cwd = Path::new(cwd.trim());
         if !cwd.is_absolute() || !cwd.is_dir() {
             return None;
         }
-        let cwd = cwd.canonicalize().ok()?;
-        if let Some(id) = project_for_path(&self.projects, &cwd) {
-            return Some(id);
-        }
-        let root = match git_worktree_root(&cwd) {
-            Some(root) => root,
-            // No checkout here: a terminal below an existing project is still
-            // that project's terminal, and a plain folder creates nothing.
-            None => return project_containing_path(&self.projects, &cwd),
-        };
-        if let Some(id) = project_for_path(&self.projects, &root) {
-            return Some(id);
-        }
-        if let Some(container_id) = project_containing_path(&self.projects, &cwd) {
-            let container = self.project(container_id)?;
-            let container_path = Path::new(&container.path);
-            // A checkout above the project means the project was deliberately
-            // opened as a subdirectory. A nested checkout inside a project that
-            // is already a repository is a submodule, not a new project. Only a
-            // plain folder (a home directory, say) lets a nested checkout become
-            // its own row.
-            if !path_is_within(&root, container_path) || container_path.join(".git").exists() {
-                return Some(container_id);
+        let canonical_cwd = cwd.canonicalize().ok()?;
+        let source = self.project(project_id)?.clone();
+        let source_path = normalize_path(Path::new(&source.path));
+        let target_path = match git_worktree_root(&canonical_cwd) {
+            // A project intentionally opened at a subdirectory of a git repo
+            // (e.g. a monorepo package) stays rooted there while the shell
+            // remains inside that subdirectory.
+            Some(root)
+                if source_path != root
+                    && source_path.starts_with(&root)
+                    && canonical_cwd.starts_with(&source_path) =>
+            {
+                source_path.clone()
             }
-        }
-        let path = root.to_string_lossy().into_owned();
-        let name = directory_name(&root);
-        let parent =
-            worktree_parent_root(&root).and_then(|main| project_for_path(&self.projects, &main));
-        let inserted = match parent {
-            Some(parent_id) => self.store.insert_worktree(parent_id, &name, &path),
-            None => self.store.insert_project(&name, &path),
+            Some(root) => root,
+            None => canonical_cwd,
         };
-        let id = match inserted {
+
+        if source_path == target_path {
+            let desired_parent = worktree_parent_root(&target_path)
+                .and_then(|main| project_for_path(&self.projects, &main))
+                .filter(|&pid| pid != project_id);
+            let mut changed = false;
+            if source.parent_id != desired_parent
+                && self
+                    .store
+                    .set_project_parent(project_id, desired_parent)
+                    .is_ok()
+            {
+                changed = true;
+            }
+            if self.reparent_worktrees_under(project_id, &target_path, None) {
+                changed = true;
+            }
+            if changed {
+                self.refresh();
+                self.emit(events, WorkspaceEvent::Changed);
+                return Some(ProjectDirSync::Updated {
+                    id: project_id,
+                    path_changed: false,
+                });
+            }
+            return None;
+        }
+
+        let target_name = directory_name(&target_path);
+        let target_path_str = target_path.to_string_lossy().into_owned();
+        let existing_target = self
+            .projects
+            .iter()
+            .find(|p| p.id != project_id && normalize_path(Path::new(&p.path)) == target_path)
+            .map(|p| p.id);
+
+        let has_children = self
+            .projects
+            .iter()
+            .any(|p| p.parent_id == Some(project_id));
+        let has_sessions = self
+            .store
+            .project_has_agent_sessions(project_id)
+            .unwrap_or(true);
+        let can_discard_source = !has_children && !has_sessions;
+
+        if let Some(target_id) = existing_target {
+            let desired_parent = worktree_parent_root(&target_path)
+                .and_then(|main| project_for_path(&self.projects, &main))
+                .filter(|&pid| pid != target_id && (!can_discard_source || pid != project_id));
+            if self.project(target_id).and_then(|p| p.parent_id) != desired_parent {
+                let _ = self.store.set_project_parent(target_id, desired_parent);
+            }
+            let _ = self.reparent_worktrees_under(
+                target_id,
+                &target_path,
+                can_discard_source.then_some(project_id),
+            );
+            let removed_source =
+                can_discard_source && self.store.delete_project_row(project_id).is_ok();
+            self.refresh();
+            self.emit(events, WorkspaceEvent::Changed);
+            return Some(ProjectDirSync::Migrate {
+                target_id,
+                removed_source,
+            });
+        }
+
+        if can_discard_source {
+            let desired_parent = worktree_parent_root(&target_path)
+                .and_then(|main| project_for_path(&self.projects, &main))
+                .filter(|&pid| pid != project_id);
+            if let Err(error) = self.store.update_project(
+                project_id,
+                &target_name,
+                &target_path_str,
+                desired_parent,
+            ) {
+                self.emit_failed(events, "更新项目目录失败", error);
+                return None;
+            }
+            let _ = self.reparent_worktrees_under(project_id, &target_path, None);
+            self.refresh();
+            self.emit(events, WorkspaceEvent::Changed);
+            return Some(ProjectDirSync::Updated {
+                id: project_id,
+                path_changed: true,
+            });
+        }
+
+        let desired_parent = worktree_parent_root(&target_path)
+            .and_then(|main| project_for_path(&self.projects, &main));
+        let inserted = match desired_parent {
+            Some(parent_id) => {
+                self.store
+                    .insert_worktree(parent_id, &target_name, &target_path_str)
+            }
+            None => self.store.insert_project(&target_name, &target_path_str),
+        };
+        let target_id = match inserted {
             Ok(id) => id,
             Err(error) => {
                 self.emit_failed(events, "添加项目失败", error);
                 return None;
             }
         };
+        let _ = self.reparent_worktrees_under(target_id, &target_path, None);
         self.refresh();
         self.emit(events, WorkspaceEvent::Changed);
-        Some(id)
+        Some(ProjectDirSync::Migrate {
+            target_id,
+            removed_source: false,
+        })
+    }
+
+    /// Attach any existing top-level linked worktrees whose main checkout is
+    /// `main_root` below `main_id`.
+    fn reparent_worktrees_under(
+        &self,
+        main_id: i64,
+        main_root: &Path,
+        skip_id: Option<i64>,
+    ) -> bool {
+        let mut changed = false;
+        for project in &self.projects {
+            if project.id == main_id || skip_id == Some(project.id) {
+                continue;
+            }
+            let already_attached = project
+                .parent_id
+                .is_some_and(|pid| pid == main_id || self.projects.iter().any(|p| p.id == pid));
+            if already_attached {
+                continue;
+            }
+            let Some(parent_root) = worktree_parent_root(Path::new(&project.path)) else {
+                continue;
+            };
+            if parent_root == main_root
+                && self
+                    .store
+                    .set_project_parent(project.id, Some(main_id))
+                    .is_ok()
+            {
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Attach a worktree that already exists on disk. Returns the project
@@ -1394,55 +1623,19 @@ impl WorkspaceCore {
     }
 }
 
-/// What picking a folder for a new project resolves to.
-#[derive(Debug, PartialEq)]
-enum ProjectPick {
-    /// The folder is already a project; select it instead of inserting a
-    /// duplicate row.
-    Existing(i64),
-    /// A folder not seen before; its own name becomes the project's.
-    New { name: String },
-}
-
-/// Resolve a picked folder against the known projects — see [`ProjectPick`].
-fn resolve_project_pick(projects: &[Project], path: &str) -> ProjectPick {
-    if let Some(id) = project_for_path(projects, Path::new(path)) {
-        return ProjectPick::Existing(id);
-    }
-    ProjectPick::New {
-        name: directory_name(Path::new(path)),
-    }
+fn normalize_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The project that already points at `path`, comparing canonical paths so a
 /// worktree opened through a symlink or a relative path does not become a
 /// duplicate row.
 fn project_for_path(projects: &[Project], path: &Path) -> Option<i64> {
-    let normalize = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let wanted = normalize(path);
+    let wanted = normalize_path(path);
     projects
         .iter()
-        .find(|project| normalize(Path::new(&project.path)) == wanted)
+        .find(|project| normalize_path(Path::new(&project.path)) == wanted)
         .map(|project| project.id)
-}
-
-/// The deepest project whose directory contains `path`, if any.
-fn project_containing_path(projects: &[Project], path: &Path) -> Option<i64> {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    projects
-        .iter()
-        .filter(|project| path_is_within(&path, Path::new(&project.path)))
-        .max_by_key(|project| project.path.len())
-        .map(|project| project.id)
-}
-
-/// Whether `path` is `root` or sits below it, comparing canonical paths so a
-/// symlinked checkout is not mistaken for an unrelated directory.
-pub fn path_is_within(path: &Path, root: &Path) -> bool {
-    let normalize = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let path = normalize(path);
-    let root = normalize(root);
-    path == root || path.starts_with(&root)
 }
 
 /// The nearest ancestor of `path` that holds a `.git` entry: the checkout a
@@ -1493,6 +1686,16 @@ fn directory_name(dir: &Path) -> String {
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| dir.to_string_lossy().into_owned())
+}
+
+/// Default working directory for a newly created terminal project: prefers
+/// `$HOME`, falling back to [`first_run_dir`].
+fn default_terminal_dir() -> PathBuf {
+    let dir = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(first_run_dir);
+    normalize_path(&dir)
 }
 
 /// The directory a first-run project opens in.
@@ -1728,10 +1931,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    use super::{
-        LiveTerm, ProjectPick, WorkspaceCore, first_run_dir_from, resolve_project_pick,
-        terminal_evictions,
-    };
+    use super::{LiveTerm, ProjectDirSync, WorkspaceCore, first_run_dir_from, terminal_evictions};
     use crate::agent::launch::PaneLaunch;
     use crate::db::Project;
 
@@ -1767,102 +1967,155 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_in_a_git_checkout_registers_its_root_once() {
-        let dir = test_dir("git-root");
+    fn sync_project_directory_resolves_git_root_and_plain_folders() {
+        let dir = test_dir("sync-git-and-plain");
+        let home = dir.join("home");
         let repo = dir.join("repo");
         let sub = repo.join("src/deep");
+        let notes = dir.join("notes");
+        std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&notes).unwrap();
+
         let mut core = WorkspaceCore::in_memory();
         let mut events = Vec::new();
-
         let id = core
-            .note_terminal_directory(sub.to_str().unwrap(), &mut events)
-            .expect("register git root");
-        assert_eq!(core.projects().len(), 1);
-        assert_eq!(core.projects()[0].id, id);
-        assert_eq!(core.projects()[0].name, "repo");
-        assert_eq!(
-            Path::new(&core.projects()[0].path),
-            repo.canonicalize().unwrap()
-        );
-
-        let again = core
-            .note_terminal_directory(sub.to_str().unwrap(), &mut events)
-            .expect("same project");
-        assert_eq!(again, id);
-        assert_eq!(core.projects().len(), 1, "no duplicate row");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_git_checkout_below_a_plain_project_becomes_its_own_project() {
-        let dir = test_dir("plain-container");
-        let home = dir.join("home");
-        let repo = home.join("code/repo");
-        let sub = repo.join("src");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(&sub).unwrap();
-        let mut core = WorkspaceCore::in_memory();
-        let mut events = Vec::new();
-        let home_project = core
             .add_project(home.to_str().unwrap(), &mut events)
-            .expect("add home-like project");
+            .expect("initial project");
 
-        let id = core
-            .note_terminal_directory(sub.to_str().unwrap(), &mut events)
-            .expect("register nested checkout");
-        assert_ne!(id, home_project);
-        assert_eq!(core.projects().len(), 2);
+        // Moving into a subdirectory inside a git repo resolves to the repo root.
         assert_eq!(
-            Path::new(&core.project(id).unwrap().path),
-            repo.canonicalize().unwrap()
+            core.sync_project_directory(id, sub.to_str().unwrap(), &mut events),
+            Some(ProjectDirSync::Updated {
+                id,
+                path_changed: true,
+            })
         );
+        let updated = core.project(id).expect("updated project");
+        assert_eq!(updated.name, "repo");
+        assert_eq!(Path::new(&updated.path), repo.canonicalize().unwrap());
+        assert_eq!(updated.parent_id, None);
+
+        // Moving to another subdir in the same git repo is a no-op.
+        assert_eq!(
+            core.sync_project_directory(id, repo.to_str().unwrap(), &mut events),
+            None
+        );
+
+        // Moving to a plain non-git folder uses that folder's own name and path.
+        assert_eq!(
+            core.sync_project_directory(id, notes.to_str().unwrap(), &mut events),
+            Some(ProjectDirSync::Updated {
+                id,
+                path_changed: true,
+            })
+        );
+        let updated = core.project(id).expect("plain project");
+        assert_eq!(updated.name, "notes");
+        assert_eq!(Path::new(&updated.path), notes.canonicalize().unwrap());
+        assert_eq!(updated.parent_id, None);
+
+        // Explicitly opening a subdirectory of a git repo keeps that subdirectory
+        // while the terminal stays inside it, instead of rewriting it to repo root.
+        let pkg = repo.join("packages/app");
+        let pkg_src = pkg.join("src");
+        std::fs::create_dir_all(&pkg_src).unwrap();
+        let pkg_id = core
+            .add_project(pkg.to_str().unwrap(), &mut events)
+            .expect("monorepo subdirectory project");
+        assert_eq!(
+            core.sync_project_directory(pkg_id, pkg.to_str().unwrap(), &mut events),
+            None
+        );
+        assert_eq!(
+            core.sync_project_directory(pkg_id, pkg_src.to_str().unwrap(), &mut events),
+            None
+        );
+        assert_eq!(core.project(pkg_id).unwrap().name, "app");
+
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn a_linked_worktree_is_registered_below_its_main_checkout() {
-        let dir = test_dir("linked-worktree");
-        let main = dir.join("main");
-        let gitdir = main.join(".git/worktrees/feature");
-        let worktree = dir.join("feature");
+    fn sync_project_directory_groups_worktrees_in_both_orders_and_merges_duplicates() {
+        let dir = test_dir("sync-worktree-orders");
+        let main = dir.join("kumu");
+        let gitdir = main.join(".git/worktrees/feat");
+        let worktree = dir.join("kumu-feat");
+        let scratch1 = dir.join("scratch1");
+        let scratch2 = dir.join("scratch2");
         std::fs::create_dir_all(&gitdir).unwrap();
         std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::create_dir_all(&scratch1).unwrap();
+        std::fs::create_dir_all(&scratch2).unwrap();
         std::fs::write(
             worktree.join(".git"),
             format!("gitdir: {}\n", gitdir.display()),
         )
         .unwrap();
-        let mut core = WorkspaceCore::in_memory();
-        let mut events = Vec::new();
-        let parent = core
-            .add_project(main.to_str().unwrap(), &mut events)
-            .expect("add main checkout");
 
-        let id = core
-            .note_terminal_directory(worktree.join("src").to_str().unwrap(), &mut events)
-            .expect("register worktree");
-        let row = core.project(id).expect("worktree row");
-        assert_eq!(row.parent_id, Some(parent));
-        assert_eq!(row.name, "feature");
-        assert_eq!(Path::new(&row.path), worktree.canonicalize().unwrap());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_non_git_directory_is_not_a_project() {
-        let dir = test_dir("plain");
-        let plain = dir.join("notes");
-        std::fs::create_dir_all(&plain).unwrap();
         let mut core = WorkspaceCore::in_memory();
         let mut events = Vec::new();
 
-        assert!(
-            core.note_terminal_directory(plain.to_str().unwrap(), &mut events)
-                .is_none()
+        // 1. Open worktree first: standalone until its main repo appears, but still recognized as a worktree.
+        let wt_id = core
+            .add_project(scratch1.to_str().unwrap(), &mut events)
+            .expect("first terminal project");
+        assert_eq!(
+            core.sync_project_directory(wt_id, worktree.join("src").to_str().unwrap(), &mut events),
+            Some(ProjectDirSync::Updated {
+                id: wt_id,
+                path_changed: true,
+            })
         );
-        assert!(core.projects().is_empty());
+        assert_eq!(core.project(wt_id).unwrap().name, "kumu-feat");
+        assert_eq!(core.project(wt_id).unwrap().parent_id, None);
+        assert!(core.is_project_worktree(wt_id));
+
+        // 2. Open main repo second: retroactively attaches the worktree below it.
+        let main_id = core
+            .add_project(scratch2.to_str().unwrap(), &mut events)
+            .expect("second terminal project");
+        assert_eq!(
+            core.sync_project_directory(main_id, main.to_str().unwrap(), &mut events),
+            Some(ProjectDirSync::Updated {
+                id: main_id,
+                path_changed: true,
+            })
+        );
+        assert_eq!(core.project(wt_id).unwrap().parent_id, Some(main_id));
+        assert!(!core.is_project_worktree(main_id));
+
+        // 3. Another fresh terminal cd'ing into the existing main repo migrates and removes the temp row.
+        let temp_id = core
+            .create_terminal_project(&mut events)
+            .expect("temp project");
+        assert_eq!(
+            core.sync_project_directory(temp_id, main.to_str().unwrap(), &mut events),
+            Some(ProjectDirSync::Migrate {
+                target_id: main_id,
+                removed_source: true,
+            })
+        );
+        assert!(core.project(temp_id).is_none());
+
+        // 4. Leaving a main repo that has child worktrees migrates instead of mutating the parent row.
+        assert_eq!(
+            core.sync_project_directory(main_id, scratch1.to_str().unwrap(), &mut events),
+            Some(ProjectDirSync::Migrate {
+                target_id: core
+                    .project_by_path(&scratch1)
+                    .expect("new standalone project"),
+                removed_source: false,
+            })
+        );
+        assert_eq!(
+            Path::new(&core.project(main_id).unwrap().path),
+            main.canonicalize().unwrap()
+        );
+        assert_eq!(core.project(wt_id).unwrap().parent_id, Some(main_id));
+
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1888,6 +2141,7 @@ mod tests {
                 LiveTerm {
                     term,
                     project,
+                    launch_cwd: std::env::temp_dir().to_string_lossy().into_owned(),
                     pane,
                     parked_for,
                     launch: PaneLaunch::Shell,
@@ -1984,21 +2238,6 @@ mod tests {
         assert_eq!(
             first_run_dir_from(Some(PathBuf::from("/")), None),
             PathBuf::from("/")
-        );
-    }
-
-    #[test]
-    fn resolve_project_pick_reuses_existing_and_names_new_folder() {
-        let projects = vec![project(1, "/repo/a"), project(2, "/repo/b")];
-        assert_eq!(
-            resolve_project_pick(&projects, "/repo/b"),
-            ProjectPick::Existing(2)
-        );
-        assert_eq!(
-            resolve_project_pick(&projects, "/repo/kumu"),
-            ProjectPick::New {
-                name: "kumu".to_string()
-            }
         );
     }
 
@@ -2108,6 +2347,7 @@ mod tests {
                 LiveTerm {
                     term,
                     project: 1,
+                    launch_cwd: std::env::temp_dir().to_string_lossy().into_owned(),
                     pane: Some(id),
                     parked_for: None,
                     launch,
