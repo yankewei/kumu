@@ -224,6 +224,34 @@ diff --git a/src/b.rs b/src/b.rs
     );
 }
 
+#[test]
+fn quoted_patch_paths_are_unquoted_like_the_diff_view() {
+    let raw = r#"diff --git "a/\344\270\255\346\226\207.txt" "b/\344\270\255\346\226\207.txt"
+index 1111111..2222222 100644
+--- "a/\344\270\255\346\226\207.txt"
++++ "b/\344\270\255\346\226\207.txt"
+@@ -1,1 +1,1 @@
+-old
++new
+"#;
+    let (_normalized, index) = normalize_and_index_patch(raw, false);
+    assert_eq!(index.files.len(), 1);
+    assert_eq!(index.files[0].path, "中文.txt");
+    assert_eq!(index.old_lines, vec![("中文.txt".to_string(), 1)]);
+    assert_eq!(index.new_lines, vec![("中文.txt".to_string(), 1)]);
+
+    let mut range = nsh_base::DiffLineRange::default();
+    range.side = nsh_base::DiffSide::New;
+    range.start = 0;
+    range.end = 0;
+    let resolved = index
+        .resolve_range(range)
+        .expect("quoted path maps with its real name");
+    assert_eq!(resolved.path(), "中文.txt");
+    assert_eq!(resolved.start(), 1);
+    assert_eq!(resolved.end(), 1);
+}
+
 #[gpui::test]
 fn a_review_comment_reaches_the_chosen_pane_with_its_location(cx: &mut TestAppContext) {
     let sent = Rc::new(RefCell::new(None::<(i64, Option<u64>, String)>));

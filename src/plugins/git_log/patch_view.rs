@@ -83,9 +83,11 @@ mod nsh_view {
     use futures::StreamExt;
     use futures::channel::mpsc::UnboundedSender;
     use nsh_base::{
-        DiffAnnotation, DiffFile, DiffFileStatus, DiffIndicators, DiffLayout, DiffLineRange,
-        DiffSeparator, DiffStats, DiffView, DiffViewApi, PopoverEvent, diff_view, input, popover,
-        sheet, theme as active_theme,
+        DiffAnnotation, DiffDecoration, DiffFile, DiffFileStatus, DiffIndicators, DiffLayout,
+        DiffLineRange, DiffSeparator, DiffSide, DiffStats, DiffView, DiffViewApi, PopoverEvent,
+        diff_view,
+        editor::{EditorPosition, EditorRange},
+        input, popover, sheet, theme as active_theme,
     };
     use nsh_core::element::{AccessibilityRole, SignalEquals, scroll, signal_with};
     use nsh_core::prelude::*;
@@ -102,7 +104,8 @@ mod nsh_view {
     };
     use crate::plugins::PaneTarget;
     use crate::plugins::git_log::review::{
-        PatchFileSummary, PatchIndex, ReviewComment, SendNotice, SentReview, comment_location,
+        PatchFileSummary, PatchIndex, ReviewComment, ReviewRange, SendNotice, SentReview,
+        comment_location,
     };
     use crate::plugins::git_log::view::status_color;
     use crate::plugins::git_log::{file_name, parent_dir};
@@ -130,6 +133,17 @@ mod nsh_view {
         if sig.get_untracked() != *next {
             sig.set(next.clone());
         }
+    }
+
+    /// Convert a 1-based inclusive review range into the 0-based half-open
+    /// editor range NSH's diff decorations use.
+    pub(super) fn comment_decoration_range(range: &ReviewRange) -> EditorRange {
+        let start_line = range.start().saturating_sub(1).min(u32::MAX as usize) as u32;
+        let end_line = range.end().max(range.start()).min(u32::MAX as usize) as u32;
+        EditorRange::new(
+            EditorPosition::new(start_line, 0),
+            EditorPosition::new(end_line.max(start_line.saturating_add(1)), 0),
+        )
     }
 
     fn segment_button(label: &'static str, active: bool, on_press: impl Fn() + 'static) -> View {
@@ -415,6 +429,23 @@ mod nsh_view {
                     Some(ann)
                 })
                 .collect::<Vec<DiffAnnotation>>()
+        });
+        // Tint the lines each draft review comment targets, on the side it
+        // targets, using NSH's app decorations over the diff's own change tint.
+        // Keep only entries that also have an annotation card in this patch.
+        let decorations_memo = computed(move || {
+            let index = index_sig.get();
+            comments_sig
+                .get()
+                .into_iter()
+                .filter(|comment| index.anchor_for(&comment.range).is_some())
+                .map(|comment| {
+                    let side: DiffSide = comment.range.side().into();
+                    DiffDecoration::new(side, comment_decoration_range(&comment.range))
+                        .path(comment.range.path().to_string())
+                        .line_class("bg-primary/10")
+                })
+                .collect::<Vec<DiffDecoration>>()
         });
 
         // --- Header & Top Reading Toolbar ---
@@ -739,11 +770,15 @@ mod nsh_view {
                 .bg(move || active_theme().card);
             if !message.is_empty() {
                 col = col.child(
-                    scroll().w_full().max_h(px(120.0)).child(
-                        text(message)
-                            .text_size(text_sm_size)
-                            .text_color(move || active_theme().muted_foreground),
-                    ),
+                    scroll()
+                        .w_full()
+                        .max_h(px(120.0))
+                        .fading_edge_length(|| nsh_core::FadingEdge::both(px(10.0)))
+                        .child(
+                            text(message)
+                                .text_size(text_sm_size)
+                                .text_color(move || active_theme().muted_foreground),
+                        ),
                 );
             }
             if truncated {
@@ -950,7 +985,14 @@ mod nsh_view {
                                 .child(meta_text("展开")),
                         ),
                 )
-                .child(scroll().smooth_wheel(true).flex_1().w_full().child(list))
+                .child(
+                    scroll()
+                        .smooth_wheel(true)
+                        .fading_edge_length(|| nsh_core::FadingEdge::both(px(10.0)))
+                        .flex_1()
+                        .w_full()
+                        .child(list),
+                )
                 .into_element()
         });
 
@@ -996,6 +1038,7 @@ mod nsh_view {
                     .indicators(DiffIndicators::Classic)
                     .patch(move || patch_text_sig.get().map(SharedString::from))
                     .annotations(move || annotations_memo.get())
+                    .decorations(move || decorations_memo.get())
                     .on_stats_change(move |stats: &DiffStats| {
                         total_hunks.set(stats.hunks);
                         if let Some(target_file) = pending_focus_file.get_untracked()
@@ -1492,6 +1535,7 @@ mod nsh_view {
                         .child(
                             scroll()
                                 .smooth_wheel(true)
+                                .fading_edge_length(|| nsh_core::FadingEdge::both(px(10.0)))
                                 .w_full()
                                 .max_h(px(268.0))
                                 .child(list),
@@ -2104,8 +2148,39 @@ impl Render for PatchView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::git_log::review::ReviewSide;
     use nsh_engine::EngineConfig;
     use std::time::Duration;
+
+    #[test]
+    fn review_comment_decorations_cover_the_1_based_lines() {
+        let one_line = nsh_view::comment_decoration_range(&ReviewRange::new(
+            "src/lib.rs",
+            ReviewSide::Modified,
+            5,
+            5,
+        ));
+        assert_eq!((one_line.start.line, one_line.start.column), (4, 0));
+        assert_eq!((one_line.end.line, one_line.end.column), (5, 0));
+
+        let multi_line = nsh_view::comment_decoration_range(&ReviewRange::new(
+            "src/lib.rs",
+            ReviewSide::Original,
+            5,
+            7,
+        ));
+        assert_eq!((multi_line.start.line, multi_line.start.column), (4, 0));
+        assert_eq!((multi_line.end.line, multi_line.end.column), (7, 0));
+
+        let huge = nsh_view::comment_decoration_range(&ReviewRange::new(
+            "src/lib.rs",
+            ReviewSide::Modified,
+            usize::MAX,
+            usize::MAX,
+        ));
+        assert_eq!(huge.start.line, u32::MAX);
+        assert_eq!(huge.end.line, u32::MAX);
+    }
 
     #[test]
     fn patch_sheet_nsh_renders_combined_diff_and_agent_target() {

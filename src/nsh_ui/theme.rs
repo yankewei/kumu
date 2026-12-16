@@ -21,7 +21,6 @@ const TOKEN_WARNING: &str = "kumu-warning";
 const TOKEN_SUCCESS: &str = "kumu-success";
 const TOKEN_ACCENT_PILL_BG: &str = "kumu-accent-pill-bg";
 const TOKEN_QR_SURFACE: &str = "kumu-qr-surface";
-const TOKEN_UI_SCALE: &str = "kumu-ui-scale";
 
 /// Quick desktop color transition used for hover and selection feedback.
 pub const MOTION_QUICK_MS: f32 = 120.0;
@@ -35,16 +34,21 @@ fn convert_color(c: Hsla) -> nsh_platform_gpui::Hsla {
     }
 }
 
-/// Reactive body text size (`14px` scaled by the user's UI font-size setting).
+/// Base body text size (`14px` at the default UI scale; the embedding
+/// `AppView` zooms the whole NSH interface with `set_ui_scale`).
 pub fn text_sm_size() -> Points {
-    let scale = active_nsh_theme().number(TOKEN_UI_SCALE).unwrap_or(1.0);
-    Points(TEXT_SM.0 * scale)
+    TEXT_SM
 }
 
-/// Reactive secondary/meta text size (`12px` scaled by the user's UI font-size setting).
+/// Base secondary/meta text size (`12px` at the default UI scale).
 pub fn text_xs_size() -> Points {
-    let scale = active_nsh_theme().number(TOKEN_UI_SCALE).unwrap_or(1.0);
-    Points(TEXT_XS.0 * scale)
+    TEXT_XS
+}
+
+/// Interface zoom for Kumu's NSH views, derived from the UI font-size setting
+/// (`16px` is 1.0). Applied to every embedded `AppView` with `set_ui_scale`.
+pub fn ui_scale(theme: &KumuTheme) -> f32 {
+    (theme.font_size / DEFAULT_FONT_SIZE).clamp(0.625, 2.0)
 }
 
 /// Reactive lookup of a Kumu custom color token with a fallback semantic token.
@@ -176,8 +180,6 @@ pub fn nsh_theme(theme: &KumuTheme) -> nsh_platform_gpui::Theme {
     }
     nsh.set_color(TOKEN_QR_SURFACE, AdaptiveColor::rgb(0xffffff, 0xffffff));
     nsh.set_number("radius", theme.radius);
-    let scale = (theme.font_size / DEFAULT_FONT_SIZE).clamp(0.625, 2.0);
-    nsh.set_number(TOKEN_UI_SCALE, scale);
     nsh.set_font(nsh_core::element::FONT_SANS, theme.font_family.to_string());
     nsh.set_font(
         nsh_core::element::FONT_MONO,

@@ -402,6 +402,7 @@ pub fn SettingsRoot(props: SettingsRootProps) -> impl IntoElement {
         .child(
             scroll()
                 .smooth_wheel(true)
+                .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
                 .element_ref(&content_scroll)
                 .flex_1()
                 .child(

@@ -20,6 +20,12 @@ pub struct AgentPickerAnchor {
     pub y: f32,
 }
 
+/// Overlay top in its own app points: the anchor is below the GPUI title bar,
+/// whose platform-point height is divided by the overlay's UI zoom.
+fn picker_top(anchor_y: f32, title_bar_height: f32, scale: f32) -> f32 {
+    anchor_y + title_bar_height / scale + 12.0
+}
+
 /// One selectable agent; computed on the host thread so the engine never
 /// touches the filesystem.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +64,9 @@ pub(crate) struct AgentPickerMount {
     items: Vec<AgentPickerItem>,
     recent_sessions: Vec<RecentSessionItem>,
     outcome_tx: UnboundedSender<AgentPickerOutcome>,
+    /// The overlay's NSH interface zoom, so the GPUI title-bar offset converts
+    /// from physical points into the overlay's app points.
+    ui_scale: f32,
 }
 
 static MOUNTS: MountRegistry<AgentPickerMount> = MountRegistry::new();
@@ -69,6 +78,7 @@ mod view {
 
     use super::{
         AgentPickerAnchor, AgentPickerItem, AgentPickerOutcome, MOUNTS, RecentSessionItem,
+        picker_top,
     };
     use crate::nsh_ui::assets::icon_svg;
     use crate::nsh_ui::components::{kumu_agent_logo, meta_text};
@@ -143,9 +153,21 @@ mod view {
     #[component]
     pub(super) fn AgentPickerRoot(props: AgentPickerRootProps) -> impl IntoElement {
         let mount = MOUNTS.take(props.mount_id.get_untracked());
-        let (anchor, items, recent, tx) = match mount {
-            Some(m) => (m.anchor, m.items, m.recent_sessions, Some(m.outcome_tx)),
-            None => (AgentPickerAnchor::default(), Vec::new(), Vec::new(), None),
+        let (anchor, items, recent, tx, scale) = match mount {
+            Some(m) => (
+                m.anchor,
+                m.items,
+                m.recent_sessions,
+                Some(m.outcome_tx),
+                m.ui_scale,
+            ),
+            None => (
+                AgentPickerAnchor::default(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                1.0,
+            ),
         };
 
         let card_width = if recent.is_empty() {
@@ -157,7 +179,7 @@ mod view {
         // at the right edge of a pane. The shell's root starts below the GPUI
         // title bar; the overlay spans the whole window, so add that bar back.
         let left = (anchor.x - card_width + 20.0).max(CARD_MARGIN);
-        let top = anchor.y + TITLE_BAR_HEIGHT + 12.0;
+        let top = picker_top(anchor.y, TITLE_BAR_HEIGHT, scale);
 
         // The overlay sits above a live terminal for the pointer; the
         // command's auto-focused search field gives the keys to the list.
@@ -314,6 +336,7 @@ impl ActiveAgentPicker {
             items,
             recent_sessions,
             outcome_tx,
+            ui_scale: crate::nsh_ui::theme::ui_scale(theme),
         });
         NshOverlay::open(
             "Kumu Agent Picker",
@@ -338,6 +361,12 @@ mod tests {
     use nsh_engine::EngineConfig;
 
     #[test]
+    fn picker_offset_scales_the_title_bar_into_overlay_points() {
+        // At 2x zoom the 34pt title bar occupies 17 overlay app points.
+        assert!((picker_top(100.0, 34.0, 2.0) - 129.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
     fn picker_reports_selection_via_keyboard_and_click() {
         let (tx, mut rx) = unbounded::<AgentPickerOutcome>();
         let mount_id = MOUNTS.register(AgentPickerMount {
@@ -356,6 +385,7 @@ mod tests {
             ],
             recent_sessions: Vec::new(),
             outcome_tx: tx,
+            ui_scale: 1.0,
         });
         let root = nsh_core::element::Root::new::<view::AgentPickerRoot>(move || {
             view::AgentPickerRootProps {

@@ -826,6 +826,7 @@ mod nsh_view {
             let mermaid = snapshot.mermaid;
             scroll()
                 .smooth_wheel(true)
+                .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
                 .flex_1()
                 .min_h_0()
                 .w_full()

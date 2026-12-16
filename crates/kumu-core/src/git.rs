@@ -406,6 +406,8 @@ pub fn working_tree_diff(dir: &Path, scope: WorkingTreeDiffScope) -> Result<Patc
 
     let mut args: Vec<std::ffi::OsString> = vec![
         "--no-optional-locks".into(),
+        "-c".into(),
+        "core.quotePath=false".into(),
         "diff".into(),
         "--no-color".into(),
         "--no-ext-diff".into(),
@@ -953,6 +955,8 @@ pub fn branch_diff(dir: &Path, base: &str) -> Result<Patch, String> {
     let range = format!("{base}...HEAD");
     let args: Vec<std::ffi::OsString> = [
         "--no-optional-locks",
+        "-c",
+        "core.quotePath=false",
         "diff",
         "--no-color",
         "--no-ext-diff",
@@ -1266,6 +1270,30 @@ mod tests {
         assert!(worktree.patch.contains("+worktree\n"));
         let new_file = change_diff(&repo, untracked).unwrap();
         assert!(new_file.patch.contains("+c\n"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Chinese and other non-ASCII paths stay raw so they match the diff
+    /// parser's unquoted file names.
+    #[test]
+    fn working_tree_diff_keeps_non_ascii_paths_unquoted() {
+        let (dir, repo) = fixture();
+        let name = "中文.txt";
+        std::fs::write(repo.join(name), "old\n").unwrap();
+        git(&repo, &["add", name]).unwrap();
+        git(&repo, &["commit", "-qm", "add chinese name"]).unwrap();
+        std::fs::write(repo.join(name), "new\n").unwrap();
+        git(&repo, &["add", name]).unwrap();
+
+        let patch = working_tree_diff(&repo, WorkingTreeDiffScope::Staged).unwrap();
+        assert!(
+            patch
+                .patch
+                .contains(&format!("diff --git a/{name} b/{name}")),
+            "{}",
+            patch.patch
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

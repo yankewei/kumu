@@ -30,7 +30,7 @@ use super::terminal::PaneChromeSnapshot;
 use super::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH};
 use crate::app::layout::{PaneId, SplitAxis};
 use crate::nsh_ui::mount::{MountRegistry, sync_nsh_view_theme};
-use crate::nsh_ui::theme::{appearance, nsh_theme};
+use crate::nsh_ui::theme::{appearance, nsh_theme, ui_scale};
 use crate::theme::KumuTheme;
 
 /// Soft-settle deceleration curve (`cubic-bezier(0.22, 1, 0.36, 1)`) for left
@@ -821,6 +821,7 @@ impl NshHomeShell {
 
         let mapped = nsh_theme(theme);
         let mode = appearance(theme.mode);
+        let scale = ui_scale(theme);
         let registry = registry.clone();
         let app_view = cx.new(|cx| {
             let options = AppOptions {
@@ -831,6 +832,7 @@ impl NshHomeShell {
             registry.install_on(&view);
             view.set_theme(Some(mapped), cx);
             view.set_appearance(mode, cx);
+            view.set_ui_scale(scale, cx);
             view.load(nsh_platform_gpui::App::Rust(
                 Root::new::<view::HomeShellRoot>(move || view::HomeShellRootProps {
                     mount_id: mount_id.into(),

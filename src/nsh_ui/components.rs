@@ -1,7 +1,7 @@
 //! Kumu's styled Pure-Rust NSH component wrappers over `nsh-base`.
 //!
 //! Enforces Kumu's UI invariants in code:
-//! - Strict two-step type scale (`text_sm_size` = 14px, `text_xs_size` = 12px, scaled by UI font size);
+//! - Strict two-step type scale (`text_sm_size` = 14px, `text_xs_size` = 12px, zoomed with the rest of the NSH interface by `set_ui_scale`);
 //! - Semantic theme tokens only (`nsh_base::theme()`);
 //! - Primary button reserved for decision commits; internal nav uses Ghost/Default/Outline.
 

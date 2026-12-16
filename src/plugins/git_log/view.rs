@@ -425,6 +425,7 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
                 }
             })
             .estimated_item_size(px(CHANGE_ROW_HEIGHT))
+            .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
             .flex_1()
             .into_element();
             let working_tree_banner = {
@@ -566,6 +567,7 @@ pub(super) fn GitLogRoot(props: GitLogRootProps) -> impl IntoElement {
             row_el.into_element()
         })
         .estimated_item_size(px(ROW_HEIGHT))
+        .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
         .flex_1()
         .into_element()
     });

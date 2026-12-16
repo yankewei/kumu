@@ -25,7 +25,7 @@ use nsh_platform_gpui::{AppView, Root};
 
 use super::assets::icon_svg;
 use super::mount::{MountRegistry, mount_nsh_view, sync_nsh_view_theme};
-use super::theme::{link_color, sans_font, success_color, text_xs_size};
+use super::theme::{link_color, sans_font, success_color, text_xs_size, ui_scale};
 use crate::theme::KumuTheme;
 
 const TOAST_STACK_WIDTH: f32 = 336.0;
@@ -379,6 +379,7 @@ pub struct ToastOverlay {
     cmd_tx: UnboundedSender<ToastCommand>,
     visible: Rc<Cell<bool>>,
     overlay_height: Rc<Cell<f32>>,
+    overlay_scale: Rc<Cell<f32>>,
     _observe: Subscription,
     _task: Task<()>,
 }
@@ -413,14 +414,17 @@ impl ToastOverlay {
 
         let visible = Rc::new(Cell::new(false));
         let overlay_height = Rc::new(Cell::new(0.0_f32));
+        let overlay_scale = Rc::new(Cell::new(ui_scale(theme)));
         let visible_obs = visible.clone();
         let overlay_height_obs = overlay_height.clone();
+        let overlay_scale_obs = overlay_scale.clone();
         let observe = cx.observe(&app_view, move |_this, view, cx| {
             let Some(next_height) = view.read(cx).content_height().map(|p| p.0) else {
                 return;
             };
+            let min_height = TOAST_OVERLAY_PAD * 2.0 * overlay_scale_obs.get();
             if visible_obs.get()
-                && next_height > TOAST_OVERLAY_PAD * 2.0
+                && next_height > min_height
                 && (overlay_height_obs.get() - next_height).abs() > 0.5
             {
                 overlay_height_obs.set(next_height);
@@ -430,6 +434,7 @@ impl ToastOverlay {
 
         let visible_task = visible.clone();
         let overlay_height_task = overlay_height.clone();
+        let overlay_scale_task = overlay_scale.clone();
         let app_view_task = app_view.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             while let Some(ev) = event_rx.next().await {
@@ -443,12 +448,15 @@ impl ToastOverlay {
                         visible_task.set(is_visible);
                         let _ = this.update_in(cx, |_host, _window, cx| {
                             if is_visible {
+                                let scale = overlay_scale_task.get();
                                 let measured = app_view_task
                                     .read(cx)
                                     .content_height()
                                     .map(|p| p.0)
-                                    .filter(|&h| h > TOAST_OVERLAY_PAD * 2.0)
-                                    .unwrap_or(TOAST_INITIAL_HEIGHT + TOAST_OVERLAY_PAD * 2.0);
+                                    .filter(|&h| h > TOAST_OVERLAY_PAD * 2.0 * scale)
+                                    .unwrap_or(
+                                        (TOAST_INITIAL_HEIGHT + TOAST_OVERLAY_PAD * 2.0) * scale,
+                                    );
                                 overlay_height_task.set(measured);
                             } else {
                                 overlay_height_task.set(0.0);
@@ -466,6 +474,7 @@ impl ToastOverlay {
             cmd_tx,
             visible,
             overlay_height,
+            overlay_scale,
             _observe: observe,
             _task: task,
         }
@@ -480,21 +489,28 @@ impl ToastOverlay {
     }
 
     pub fn sync_theme(&self, theme: &KumuTheme, cx: &mut gpui::App) {
+        self.overlay_scale.set(ui_scale(theme));
         sync_nsh_view_theme(&self.app_view, theme, cx);
     }
 
-    /// Overlay `(width, height)` in pixels while at least one toast is active.
+    /// Overlay `(width, height)` in window pixels while at least one toast is
+    /// active. `content_height` is already reported in platform points; the
+    /// stack width is in NSH app points and scaled by the UI zoom.
     pub fn overlay_size(&self) -> Option<(f32, f32)> {
-        compute_overlay_size(self.visible.get(), self.overlay_height.get())
+        compute_overlay_size(
+            self.visible.get(),
+            self.overlay_height.get(),
+            self.overlay_scale.get(),
+        )
     }
 }
 
-fn compute_overlay_size(visible: bool, content_height: f32) -> Option<(f32, f32)> {
+fn compute_overlay_size(visible: bool, content_height: f32, scale: f32) -> Option<(f32, f32)> {
     if !visible {
         return None;
     }
     Some((
-        TOAST_STACK_WIDTH + TOAST_OVERLAY_PAD * 2.0,
+        (TOAST_STACK_WIDTH + TOAST_OVERLAY_PAD * 2.0) * scale,
         content_height.max(1.0),
     ))
 }
@@ -537,5 +553,16 @@ mod tests {
         }
         assert!(saw_visible, "pushing a toast must emit Visibility(true)");
         assert!(clicked, "clicking toast must emit Clicked(pane-7)");
+    }
+
+    #[test]
+    fn overlay_size_scales_only_its_width() {
+        assert_eq!(compute_overlay_size(false, 240.0, 2.0), None);
+        let (width, height) = compute_overlay_size(true, 240.0, 1.5).expect("visible overlay");
+        assert_eq!(width, (TOAST_STACK_WIDTH + TOAST_OVERLAY_PAD * 2.0) * 1.5);
+        assert_eq!(
+            height, 240.0,
+            "content_height is already in platform points"
+        );
     }
 }

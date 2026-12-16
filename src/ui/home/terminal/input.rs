@@ -634,10 +634,13 @@ impl TerminalView {
             ScrollDelta::Pixels(p) => {
                 // Whole lines go to the terminal; the sub-line remainder stays
                 // in the accumulator so a slow trackpad still scrolls.
-                self.scrolled += f32::from(p.y) / ch;
-                let lines = self.scrolled.trunc() as i32;
-                self.scrolled -= lines as f32;
-                lines
+                accumulate_scroll_lines(&mut self.scrolled, f32::from(p.y) / ch)
+            }
+            ScrollDelta::Pages(p) => {
+                // A page is one visible viewport height; use the painted row
+                // count directly (no cell_h * rows / cell_h rounding loss) and
+                // the same sub-line accumulator as pixel scrolling.
+                page_scroll_lines(&mut self.scrolled, p.y, grid.rows)
             }
         };
         if lines == 0 {
@@ -722,6 +725,22 @@ fn map_mouse_button(button: gpui::MouseButton) -> Option<TermMouseButton> {
         gpui::MouseButton::Middle => Some(TermMouseButton::Middle),
         _ => None,
     }
+}
+
+/// Add a fractional line delta to the scroll accumulator and return the whole
+/// lines to scroll, keeping the sub-line remainder for the next event.
+fn accumulate_scroll_lines(scrolled: &mut f32, delta_lines: f32) -> i32 {
+    *scrolled += delta_lines;
+    let lines = scrolled.trunc() as i32;
+    *scrolled -= lines as f32;
+    lines
+}
+
+/// Convert page detents into rows directly, avoiding the float round trip
+/// through the cell height (e.g. `(ch * rows) / ch` can fall just short of
+/// `rows` for a non-binary-exact cell height).
+fn page_scroll_lines(scrolled: &mut f32, pages: f32, rows: u16) -> i32 {
+    accumulate_scroll_lines(scrolled, pages * f32::from(rows))
 }
 
 fn macos_wheel_steps(ticks: f32) -> i32 {
@@ -825,5 +844,30 @@ impl EntityInputHandler for TerminalView {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{accumulate_scroll_lines, page_scroll_lines};
+
+    #[test]
+    fn page_and_pixel_deltas_accumulate_remaining_lines() {
+        // A whole page moves exactly the visible row count, even for odd sizes.
+        let mut scrolled = 0.0;
+        assert_eq!(page_scroll_lines(&mut scrolled, 1.0, 29), 29);
+        assert_eq!(scrolled, 0.0);
+        // Fractional page detents keep their remainder and cancel on reversal.
+        assert_eq!(page_scroll_lines(&mut scrolled, 0.5, 5), 2);
+        assert!((scrolled - 0.5).abs() < f32::EPSILON);
+        assert_eq!(page_scroll_lines(&mut scrolled, -0.75, 2), -1);
+        assert!(scrolled.abs() < f32::EPSILON);
+
+        // Pixel deltas convert with the cell height before the same accumulator.
+        let mut scrolled = 0.0;
+        assert_eq!(accumulate_scroll_lines(&mut scrolled, 12.0 / 16.0), 0);
+        assert!((scrolled - 0.75).abs() < f32::EPSILON);
+        assert_eq!(accumulate_scroll_lines(&mut scrolled, 12.0 / 16.0), 1);
+        assert!((scrolled - 0.5).abs() < f32::EPSILON);
     }
 }

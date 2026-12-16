@@ -86,6 +86,8 @@ struct GridAt {
     cell: (Pixels, Pixels),
     /// Visible grid height in pixels (cell_h * rows), for selection geometry.
     height: f32,
+    /// Visible grid rows, for whole-page wheel scrolling without float loss.
+    rows: u16,
     scale: f32,
     /// The canvas the grid was painted into: a pointer outside it (over the
     /// header or the find bar) is not over any cell.
@@ -214,6 +216,7 @@ impl TerminalView {
                 origin: point(px(0.), px(0.)),
                 cell: (px(0.), px(0.)),
                 height: 0.,
+                rows: 0,
                 scale: 1.,
                 bounds: Bounds::new(point(px(0.), px(0.)), size(px(0.), px(0.))),
             })),
@@ -740,6 +743,7 @@ impl Render for TerminalView {
                             origin,
                             cell,
                             height: f32::from(cell.1) * snapshot.rows as f32,
+                            rows: snapshot.rows,
                             scale: window.scale_factor(),
                             bounds,
                         });

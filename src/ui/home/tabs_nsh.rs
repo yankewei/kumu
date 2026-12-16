@@ -130,6 +130,7 @@ pub(super) mod view {
                     let close_label = format!("关闭「{}」页签 ⌘W", tab.name);
                     let tx_sel = tx_root.clone();
                     let tx_close = tx_root.clone();
+                    let tx_middle = tx_root.clone();
 
                     let mut tab_button = kumu_tab_button(select_label, active)
                         .on_press(move || {
@@ -189,6 +190,14 @@ pub(super) mod view {
                             .flex_shrink_0()
                             .items_center()
                             .gap_0p5()
+                            .on_aux_click(move |ev: &AuxClickEvent| {
+                                if ev.button == AuxClickButton::Middle {
+                                    send(
+                                        &tx_middle,
+                                        TabBarAction::RequestClose { project_id, tab_id },
+                                    );
+                                }
+                            })
                             .child(tab_button)
                             .child(kumu_icon_button(
                                 close_label,
@@ -219,7 +228,14 @@ pub(super) mod view {
                     .bg(move || active_theme().secondary.opacity(0.45))
                     .border_b_1()
                     .border_b_color(move || active_theme().border)
-                    .child(scroll().horizontal().flex_1().min_w_0().child(strip))
+                    .child(
+                        scroll()
+                            .horizontal()
+                            .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+                            .flex_1()
+                            .min_w_0()
+                            .child(strip),
+                    )
                     .child(kumu_icon_button(
                         "新建页签 ⌘T",
                         icon_svg("icons/plus.svg", 14.0)
@@ -322,16 +338,28 @@ mod tests {
             events_rx,
             actions_tx,
         });
-        let root = nsh_core::element::Root::new::<TabBarRoot>(move || TabBarRootProps {
+        let root = nsh_testing::windowed_root_with::<TabBarRoot>(move || TabBarRootProps {
             mount_id: mount_id.into(),
         });
-        let mut app =
-            nsh_testing::Headless::start(EngineConfig::new(root)).expect("start tabs NSH");
+        let mut config = EngineConfig::new(root);
+        config.environment.os = nsh_core::platform::Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = nsh_testing::Headless::start(config).expect("start tabs NSH");
         app.wait_for("工作区 2").expect("tab 2 renders");
         app.press("工作区 2").expect("click tab 2");
         assert_eq!(
             actions_rx.try_recv().ok(),
             Some(TabBarAction::Select {
+                project_id: 1,
+                tab_id: TabId(2),
+            })
+        );
+
+        app.press_button("选择页签 工作区 2", None, nsh_core::MouseButton::Middle)
+            .expect("middle-click tab");
+        assert_eq!(
+            actions_rx.try_recv().ok(),
+            Some(TabBarAction::RequestClose {
                 project_id: 1,
                 tab_id: TabId(2),
             })

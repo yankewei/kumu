@@ -453,6 +453,7 @@ pub(super) mod view {
                         .child(row_button);
                     agent_el.into_element()
                 })
+                .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
                 .estimated_item_size(px(AGENT_ROW_HEIGHT))
                 .w_full()
                 .flex_1()
@@ -706,6 +707,7 @@ pub(super) mod view {
 
             let project_list = scroll()
                 .smooth_wheel(true)
+                .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
                 .flex_1()
                 .min_h_0()
                 .child(proj_col);

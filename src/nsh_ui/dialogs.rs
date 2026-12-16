@@ -337,6 +337,7 @@ mod view {
                     .child(
                         scroll()
                             .smooth_wheel(true)
+                            .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
                             .w_full()
                             .max_h(px(320.0))
                             .child(rows),
@@ -797,16 +798,21 @@ mod view {
                             )),
                     )
                     .child(
-                        scroll().smooth_wheel(true).w_full().max_h(px(460.0)).child(
-                            view()
-                                .flex_col()
-                                .w_full()
-                                .px_5()
-                                .pb_4()
-                                .gap_4()
-                                .child(qr_block)
-                                .child(relay_section),
-                        ),
+                        scroll()
+                            .smooth_wheel(true)
+                            .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+                            .w_full()
+                            .max_h(px(460.0))
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .w_full()
+                                    .px_5()
+                                    .pb_4()
+                                    .gap_4()
+                                    .child(qr_block)
+                                    .child(relay_section),
+                            ),
                     )
                     .child(
                         view()

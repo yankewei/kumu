@@ -163,18 +163,106 @@ fn parse_hunk_coords(header: &str) -> Option<(usize, usize, usize, usize, String
     ))
 }
 
+/// Decode a git C-style quoted name (`"a/\346\226\207.txt"`), returning
+/// the unquoted name and the text after its closing quote.
+fn unquote_git_name(text: &str) -> Option<(String, &str)> {
+    let body = text.strip_prefix('"')?;
+    let bytes = body.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((String::from_utf8_lossy(&out).into_owned(), &body[i + 1..])),
+            b'\\' => {
+                let escape = *bytes.get(i + 1)?;
+                i += 2;
+                out.push(match escape {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b'f' => 0x0C,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'v' => 0x0B,
+                    b'0'..=b'7' => {
+                        let mut value = u32::from(escape - b'0');
+                        for _ in 0..2 {
+                            match bytes.get(i) {
+                                Some(&digit @ b'0'..=b'7') => {
+                                    value = value * 8 + u32::from(digit - b'0');
+                                    i += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        u8::try_from(value).ok()?
+                    }
+                    other => other,
+                });
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn unquote_name(name: &str) -> String {
+    match unquote_git_name(name) {
+        Some((unquoted, "")) => unquoted,
+        _ => name.to_string(),
+    }
+}
+
+/// The names of `diff --git a/x b/x`, without their `a/` and `b/` prefixes.
+/// Mirrors NSH's parser so review paths match `DiffView`'s `DiffFile.path`.
+fn git_names(names: &str) -> Option<(String, String)> {
+    let strip = |name: String, prefix: &str| {
+        name.strip_prefix(prefix)
+            .map(str::to_string)
+            .unwrap_or(name)
+    };
+    if names.starts_with('"') {
+        let (old, rest) = unquote_git_name(names)?;
+        let rest = rest.strip_prefix(' ')?;
+        let new = if rest.starts_with('"') {
+            unquote_git_name(rest)?.0
+        } else {
+            rest.to_string()
+        };
+        return Some((strip(old, "a/"), strip(new, "b/")));
+    }
+    if let Some(at) = names.find(" \"b/") {
+        let new = unquote_git_name(&names[at + 1..])?.0;
+        return Some((strip(names[..at].to_string(), "a/"), strip(new, "b/")));
+    }
+    // Unless renamed (which `rename` lines then say), the two names are
+    // equal but for their prefixes, which finds the space between them even
+    // when the names hold spaces.
+    let half = names.len() / 2;
+    if names.len() % 2 == 1
+        && names.as_bytes()[half] == b' '
+        && let (Some(old), Some(new)) = (names.get(..half), names.get(half + 1..))
+        && old.strip_prefix("a/").unwrap_or(old) == new.strip_prefix("b/").unwrap_or(new)
+    {
+        return Some((strip(old.to_string(), "a/"), strip(new.to_string(), "b/")));
+    }
+    let at = names.find(" b/")?;
+    Some((
+        strip(names[..at].to_string(), "a/"),
+        names[at + 3..].to_string(),
+    ))
+}
+
 fn strip_git_prefix(raw: &str, prefix: &str) -> Option<String> {
-    let s = raw.split('\t').next().unwrap_or(raw).trim();
+    let s = raw.split('\t').next().unwrap_or(raw).trim_end();
     if s == "/dev/null" {
         return None;
     }
-    let unquoted = s.trim_matches('"');
-    Some(
-        unquoted
-            .strip_prefix(prefix)
-            .unwrap_or(unquoted)
-            .to_string(),
-    )
+    let name = unquote_name(s);
+    Some(name.strip_prefix(prefix).unwrap_or(&name).to_string())
 }
 
 /// Normalize a raw unified diff (fixing any truncated final hunk header counts
@@ -199,9 +287,9 @@ pub(super) fn normalize_and_index_patch(raw: &str, truncated: bool) -> (String, 
             in_git = true;
             current_old_path = None;
             current_new_path = None;
-            if let Some((a, b)) = names.split_once(" b/") {
-                current_old_path = Some(a.strip_prefix("a/").unwrap_or(a).trim_matches('"').into());
-                current_new_path = Some(b.trim_matches('"').into());
+            if let Some((old, new)) = git_names(names) {
+                current_old_path = Some(old);
+                current_new_path = Some(new);
             }
             let path = current_new_path
                 .clone()
@@ -226,12 +314,12 @@ pub(super) fn normalize_and_index_patch(raw: &str, truncated: bool) -> (String, 
                 file.status = 'R';
             } else if let Some(to) = line.strip_prefix("rename to ") {
                 file.status = 'R';
-                file.path = to.trim().to_string();
+                file.path = unquote_name(to);
             } else if line.starts_with("copy from ") {
                 file.status = 'C';
             } else if let Some(to) = line.strip_prefix("copy to ") {
                 file.status = 'C';
-                file.path = to.trim().to_string();
+                file.path = unquote_name(to);
             }
         }
         if line.starts_with("--- ")

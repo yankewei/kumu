@@ -13,7 +13,7 @@ use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{AppContext, Context, Entity, Task, Window};
 use nsh_platform_gpui::{AppOptions, AppView, Root};
 
-use super::theme::{appearance, nsh_theme};
+use super::theme::{appearance, nsh_theme, ui_scale};
 use crate::theme::KumuTheme;
 
 pub struct MountRegistry<T> {
@@ -57,6 +57,7 @@ pub fn mount_nsh_view(
 ) -> Entity<AppView> {
     let mapped = nsh_theme(theme);
     let mode = appearance(theme.mode);
+    let scale = ui_scale(theme);
     let title = title.into();
     cx.new(|cx| {
         let options = AppOptions {
@@ -67,6 +68,7 @@ pub fn mount_nsh_view(
         let view = AppView::new(options, window, cx);
         view.set_theme(Some(mapped), cx);
         view.set_appearance(mode, cx);
+        view.set_ui_scale(scale, cx);
         view.load(nsh_platform_gpui::App::Rust(root));
         view
     })
@@ -75,9 +77,11 @@ pub fn mount_nsh_view(
 /// Apply the latest [`KumuTheme`] to an already mounted NSH [`AppView`].
 pub fn sync_nsh_view_theme(app_view: &Entity<AppView>, theme: &KumuTheme, cx: &mut gpui::App) {
     let (mapped, mode) = (nsh_theme(theme), appearance(theme.mode));
+    let scale = ui_scale(theme);
     app_view.update(cx, |view, cx| {
         view.set_theme(Some(mapped), cx);
         view.set_appearance(mode, cx);
+        view.set_ui_scale(scale, cx);
     });
 }
 

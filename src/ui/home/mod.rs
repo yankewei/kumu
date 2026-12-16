@@ -46,6 +46,14 @@ use shell_nsh::{
 };
 pub(crate) use terminal::TerminalView;
 
+/// Convert a GPUI window position over the terminal grid into the NSH home
+/// shell's app points, accounting for the GPUI title bar and the shell's zoom.
+fn shell_context_menu_position(position: Point<Pixels>, scale: f32) -> (f32, f32) {
+    let x = (f32::from(position.x) / scale).max(0.0);
+    let y = ((f32::from(position.y) - crate::ui::titlebar::TITLE_BAR_HEIGHT) / scale).max(0.0);
+    (x, y)
+}
+
 /// Whether panes come back with the conversation they were running.
 fn auto_resume_enabled() -> bool {
     crate::db::get_setting(crate::db::SETTING_AUTO_RESUME).as_deref() != Some("0")
@@ -915,8 +923,10 @@ impl KumuApp {
         if self.pane_project(pane, cx).or(self.selected).is_none() {
             return;
         }
-        let x = f32::from(position.x).max(0.0);
-        let y = (f32::from(position.y) - crate::ui::titlebar::TITLE_BAR_HEIGHT).max(0.0);
+        // GPUI reports window points; the NSH shell lays out in app points
+        // scaled by its interface zoom.
+        let scale = crate::nsh_ui::theme::ui_scale(KumuTheme::global(cx));
+        let (x, y) = shell_context_menu_position(position, scale);
         self.shell_nsh
             .open_terminal_context_menu(TerminalContextMenuRequest { pane, x, y });
     }
@@ -1066,7 +1076,18 @@ impl Render for KumuApp {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_prompt;
+    use gpui::{point, px};
+
+    use super::{shell_context_menu_position, shell_prompt};
+
+    #[test]
+    fn terminal_context_menu_position_follows_the_nsh_ui_scale() {
+        let (x, y) = shell_context_menu_position(point(px(400.0), px(234.0)), 2.0);
+        assert!((x - 200.0).abs() < f32::EPSILON);
+        assert!((y - 100.0).abs() < f32::EPSILON);
+        let (x, y) = shell_context_menu_position(point(px(-4.0), px(10.0)), 2.0);
+        assert_eq!((x, y), (0.0, 0.0));
+    }
 
     /// Without bracketed paste a shell would run every line, so its copy of
     /// the message is one line.

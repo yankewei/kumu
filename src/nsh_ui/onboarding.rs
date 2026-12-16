@@ -873,13 +873,18 @@ mod view {
                 move || send(&tx_close, OnboardingAction::DismissOnce),
             ));
 
-        let main_body = scroll().flex_1().min_h(px(0.0)).w_full().child(
-            view()
-                .w_full()
-                .px_5()
-                .py_4()
-                .child(dynamic(move || render_step(state.get(), tx_body.clone()))),
-        );
+        let main_body = scroll()
+            .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(
+                view()
+                    .w_full()
+                    .px_5()
+                    .py_4()
+                    .child(dynamic(move || render_step(state.get(), tx_body.clone()))),
+            );
 
         let main_footer = view()
             .flex_row()
