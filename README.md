@@ -14,8 +14,8 @@
     <img alt="下载 macOS（Apple Silicon）" src="https://img.shields.io/badge/macOS_%E4%B8%8B%E8%BD%BD-Apple_Silicon-111827?style=for-the-badge&logo=apple&logoColor=white">
   </a>
   &nbsp;
-  <a href="https://testflight.apple.com/join/QyRYzKCn">
-    <img alt="iOS TestFlight 公测" src="https://img.shields.io/badge/iOS_TestFlight-%E5%8A%A0%E5%85%A5%E5%85%AC%E6%B5%8B-4F6BED?style=for-the-badge&logo=apple&logoColor=white">
+  <a href="mailto:yankewei1993@gmail.com?subject=Kumu%20Mobile%20TestFlight%20%E5%86%85%E6%B5%8B">
+    <img alt="iOS TestFlight 内测" src="https://img.shields.io/badge/iOS_TestFlight-%E7%94%B3%E8%AF%B7%E5%86%85%E6%B5%8B-4F6BED?style=for-the-badge&logo=apple&logoColor=white">
   </a>
 </p>
 
@@ -23,7 +23,7 @@
   <a href="https://github.com/yankewei/kumu/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/yankewei/kumu?label=version&color=52525B&labelColor=27272A"></a>
   <a href="https://github.com/yankewei/kumu/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/yankewei/kumu/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="macOS 11+" src="https://img.shields.io/badge/macOS-11%2B_(arm64)-52525B?labelColor=27272A">
-  <a href="https://testflight.apple.com/join/QyRYzKCn"><img alt="iOS 17+" src="https://img.shields.io/badge/iOS-17%2B_(TestFlight)-4F6BED?labelColor=27272A"></a>
+  <a href="mailto:yankewei1993@gmail.com?subject=Kumu%20Mobile%20TestFlight%20%E5%86%85%E6%B5%8B"><img alt="iOS 17+ TestFlight 内测" src="https://img.shields.io/badge/iOS-17%2B_(TestFlight_%E5%86%85%E6%B5%8B)-4F6BED?labelColor=27272A"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-52525B?labelColor=27272A"></a>
 </p>
 
@@ -151,9 +151,12 @@ Rust + GPUI + <code>libghostty</code> 构建，零 Electron 内存开销；全�
 </table>
 
 <p align="center">
-  <a href="https://testflight.apple.com/join/QyRYzKCn">
-    <img alt="通过 TestFlight 加入 Kumu Mobile 公测" src="https://img.shields.io/badge/%E9%80%9A%E8%BF%87_TestFlight_%E5%8A%A0%E5%85%A5_iOS_%E5%85%AC%E6%B5%8B-iOS_17%2B_%C2%B7_iPhone_%26_iPad-4F6BED?style=for-the-badge&logo=apple&logoColor=white">
+  <a href="mailto:yankewei1993@gmail.com?subject=Kumu%20Mobile%20TestFlight%20%E5%86%85%E6%B5%8B">
+    <img alt="发邮件申请 Kumu Mobile TestFlight 内测" src="https://img.shields.io/badge/%E7%94%B3%E8%AF%B7_TestFlight_%E5%86%85%E6%B5%8B-yankewei1993%40gmail.com-4F6BED?style=for-the-badge&logo=apple&logoColor=white">
   </a>
+</p>
+<p align="center">
+  <sub>Kumu Mobile 目前仅开放 TestFlight 内部测试。如需测试，请发邮件至 <a href="mailto:yankewei1993@gmail.com?subject=Kumu%20Mobile%20TestFlight%20%E5%86%85%E6%B5%8B">yankewei1993@gmail.com</a> 申请邀请。</sub>
 </p>
 
 <p align="center">
@@ -169,7 +172,7 @@ Rust + GPUI + <code>libghostty</code> 构建，零 Electron 内存开销；全�
 
 **1. 下载安装**
 - **macOS**：前往 [Releases](https://github.com/yankewei/kumu/releases/latest) 下载 `Kumu-<版本>-arm64.dmg`，将 **Kumu.app** 拖入 **Applications**。
-- **iOS（可选）**：通过 [TestFlight](https://testflight.apple.com/join/QyRYzKCn) 安装 **Kumu Mobile**，点击桌面端左下角手机图标扫码配对。
+- **iOS（可选）**：TestFlight 仅开放内部测试；如需测试请发邮件至 [yankewei1993@gmail.com](mailto:yankewei1993@gmail.com?subject=Kumu%20Mobile%20TestFlight%20%E5%86%85%E6%B5%8B) 申请邀请，通过后安装 **Kumu Mobile**，点击桌面端左下角手机图标扫码配对。
 
 **2. 一键接入本机 Agent**
 

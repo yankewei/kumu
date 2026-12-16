@@ -36,6 +36,8 @@ xcodegen generate
 open KumuMobile.xcodeproj
 ```
 
+TestFlight 目前仅开放**内部测试**。如需测试，请发邮件至 [yankewei1993@gmail.com](mailto:yankewei1993@gmail.com?subject=Kumu%20Mobile%20TestFlight%20%E5%86%85%E6%B5%8B) 申请邀请。
+
 ## 测试
 
 ```sh
