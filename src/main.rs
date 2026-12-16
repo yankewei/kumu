@@ -19,7 +19,7 @@
 //!   - `theme.rs` standalone `themes/*.json` loader driving both NSH and Ghostty `TermColors`;
 //!   - `app/`     framework-agnostic `WorkspaceCore` + `layout` tree and thin GPUI adapter;
 //!   - `plugins/` Pure Rust NSH right-hand plugin panels (Git Log, Artifacts & Sessions);
-//!   - `remote/`  WebSocket remote bridge & Kumu Relay uplink for the iOS client;
+//!   - `remote/`  WebSocket remote bridge & Kumu Relay uplink for mobile clients;
 //!   - `logging.rs` stderr redirection to `~/Library/Logs/Kumu` for `.app` runs;
 //!   - `window_state.rs` the main window's saved geometry.
 //!

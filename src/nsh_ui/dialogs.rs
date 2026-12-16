@@ -794,7 +794,7 @@ mod view {
                                     ),
                             )
                             .child(meta_text(
-                                "使用 Kumu iOS 扫码连接，自动在局域网与外网中继之间切换。",
+                                "使用 Kumu Mobile 扫码连接，自动在局域网与外网中继之间切换。",
                             )),
                     )
                     .child(
