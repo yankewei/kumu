@@ -22,36 +22,6 @@ access, and light/dark appearances.
 | Refresh action | No continuous spinner; the existing scan remains background work and the list updates when results arrive. |
 | Reduced motion | Omit hover/selection transitions; disclosure and progressive loading remain immediate. |
 
-## Mobile connect screen
-
-**Scope:** iOS app pairing screen and the manual pairing sheet. The screen has two mutually exclusive states: first-run pairing (mascot, three-step guide, one scan CTA) and a saved-host state (host card, connect CTA, replace-pairing actions). Keep the existing Kumu tokens, light/dark appearances, and Dynamic Type support.
-
-### Motion inventory
-
-| Change | Motion |
-|---|---|
-| Screen mount | No entrance animation; every control is immediately interactive. |
-| Primary and secondary buttons | Opacity-only press feedback (0.86); no scale, lift, or layout shift. |
-| Manual-sheet channel picker | Accent capsule crossfades in 160 ms ease-out; switches instantly with Reduce Motion. |
-| Errors and connection state | Appear in place above the actions; no slide or bounce. |
-| Dot-grid backdrop | Static; painted once per size/appearance, never animated. |
-| Reduced motion | Omit the channel-picker transition; all state changes remain immediate. |
-
-## Mobile inbox, settings & terminal chrome
-
-**Scope:** iOS inbox list, connection/settings sheet, and the terminal screen's mode bar, contextual reply chips, developer key bar, and compose bar. Keyboard panel structure, bar heights, and PTY resize behavior are unchanged; this pass is visual only. Keep the shared card material (`KumuCardModifier`) and light/dark appearances.
-
-### Motion inventory
-
-| Change | Motion |
-|---|---|
-| Inbox filter chips | Fill color crossfades in 150 ms ease-in-out; instant with Reduce Motion. |
-| Project group collapse | Rows appear/disappear with a 160 ms ease-in-out layout transition; instant with Reduce Motion. |
-| Pane navigation and swipe actions | System navigation/swipe behavior, unchanged. |
-| Terminal mode switch | Existing 140 ms ease-in-out segment crossfade, unchanged. |
-| Waiting reply chips / key bar / compose bar | No new animation; existing panel-mode opacity transitions only. |
-| Reduced motion | Omit chip and collapse transitions; disclosure state still updates immediately. |
-
 ## Mobile connect dialog
 
 **Scope:** Desktop/macOS modal dialog opened from the sidebar smartphone trigger to pair Kumu Mobile via QR code or deep link and configure relay/residency options. Keep the existing Kumu theme tokens, strict two-step type scale (`14px` / `12px`), keyboard navigation, and light/dark appearances.

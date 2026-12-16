@@ -46,7 +46,7 @@ const LAN_PING_INTERVAL: Duration = Duration::from_secs(20);
 /// (including Pong) arrives within this window.
 const LAN_DEAD_TIMEOUT: Duration = Duration::from_secs(45);
 /// Proxied (Relay) connection with attached panes is dropped if no inbound
-/// client message arrives within this window (the iOS client polls every 5–8s
+/// client message arrives within this window (the mobile client polls every 5–8s
 /// while in the foreground; WS Ping is answered locally by the relay bridge).
 /// Closing the socket ensures the mobile client detects the disconnect and
 /// re-attaches cleanly when returning to the foreground.

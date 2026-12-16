@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>把多个终端 AI 编码助手，放进同一个原生 macOS 工作区。</strong><br>
-  <sub>Rust · GPUI · libghostty · 本地优先 · 延伸至 iPhone / iPad</sub>
+  <sub>Rust · GPUI · libghostty · 本地优先</sub>
 </p>
 
 <p align="center">
@@ -14,22 +14,17 @@
     <img alt="下载 macOS（Apple Silicon）" src="https://img.shields.io/badge/macOS_%E4%B8%8B%E8%BD%BD-Apple_Silicon-111827?style=for-the-badge&logo=apple&logoColor=white">
   </a>
   &nbsp;
-  <a href="mailto:yankewei1993@gmail.com?subject=Kumu%20Mobile%20TestFlight%20%E5%86%85%E6%B5%8B">
-    <img alt="iOS TestFlight 内测" src="https://img.shields.io/badge/iOS_TestFlight-%E7%94%B3%E8%AF%B7%E5%86%85%E6%B5%8B-4F6BED?style=for-the-badge&logo=apple&logoColor=white">
-  </a>
 </p>
 
 <p align="center">
   <a href="https://github.com/yankewei/kumu/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/yankewei/kumu?label=version&color=52525B&labelColor=27272A"></a>
   <a href="https://github.com/yankewei/kumu/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/yankewei/kumu/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="macOS 11+" src="https://img.shields.io/badge/macOS-11%2B_(arm64)-52525B?labelColor=27272A">
-  <a href="mailto:yankewei1993@gmail.com?subject=Kumu%20Mobile%20TestFlight%20%E5%86%85%E6%B5%8B"><img alt="iOS 17+ TestFlight 内测" src="https://img.shields.io/badge/iOS-17%2B_(TestFlight_%E5%86%85%E6%B5%8B)-4F6BED?labelColor=27272A"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-52525B?labelColor=27272A"></a>
 </p>
 
 <p align="center">
   <a href="#核心体验">核心体验</a> &nbsp;·&nbsp;
-  <a href="#kumu-mobile">Kumu Mobile</a> &nbsp;·&nbsp;
   <a href="#30-秒快速上手">快速上手</a> &nbsp;·&nbsp;
   <a href="#支持的编码-agent">支持 Agent</a> &nbsp;·&nbsp;
   <a href="#快捷键速查">快捷键</a> &nbsp;·&nbsp;
@@ -122,57 +117,19 @@ Rust + GPUI + <code>libghostty</code> 构建，零 Electron 内存开销；全�
 
 ---
 
-## Kumu Mobile
+## 移动端连接 API
 
-<p align="center">
-  <strong>离开电脑，进度依然在手边。</strong><br>
-  <sub>扫码配对桌面端 Kumu，在 iPhone / iPad 上实时审批权限、操控终端、查看 Git Diff 与 Artifacts。</sub>
-</p>
-
-<p align="center">
-  <img src="docs/assets/mobile-overview.png" alt="Kumu Mobile：扫码配对、会话收件箱一键审批、实时原生终端控制与产物/Git 查看" width="900">
-</p>
-
-<table>
-<tr>
-<td width="33%" valign="top">
-<strong>扫码即连 · 内外网自动切换</strong><br><br>
-点击桌面端左侧栏底部手机图标生成二维码，支持局域网直连与内置 <strong>Kumu Relay</strong> 外网中转，外出用蜂窝网络也能直连家里的 Mac。
-</td>
-<td width="33%" valign="top">
-<strong>一键审批 · 实时原生终端</strong><br><br>
-待处理 Agent 自动置顶，在收件箱卡片直接点「允许 / 拒绝」；基于 SwiftUI + <code>SwiftTerm</code> 的原生终端，支持完整 PTY 交互与窗格管理。
-</td>
-<td width="33%" valign="top">
-<strong>随身看 Diff · 支持自建中继</strong><br><br>
-手机端直接浏览工作区 Diff 与 Markdown / HTML 产物；开启连接时可自动阻止 Mac 空闲休眠（允许熄屏），也可免费自建私有 <a href="relay/README.md">Cloudflare Relay</a>。
-</td>
-</tr>
-</table>
-
-<p align="center">
-  <a href="mailto:yankewei1993@gmail.com?subject=Kumu%20Mobile%20TestFlight%20%E5%86%85%E6%B5%8B">
-    <img alt="发邮件申请 Kumu Mobile TestFlight 内测" src="https://img.shields.io/badge/%E7%94%B3%E8%AF%B7_TestFlight_%E5%86%85%E6%B5%8B-yankewei1993%40gmail.com-4F6BED?style=for-the-badge&logo=apple&logoColor=white">
-  </a>
-</p>
-<p align="center">
-  <sub>Kumu Mobile 目前仅开放 TestFlight 内部测试。如需测试，请发邮件至 <a href="mailto:yankewei1993@gmail.com?subject=Kumu%20Mobile%20TestFlight%20%E5%86%85%E6%B5%8B">yankewei1993@gmail.com</a> 申请邀请。</sub>
-</p>
-
-<p align="center">
-  <sub>更多连接方式与协议细节见 <a href="mobile/README.md">mobile/README.md</a> · 私有中继部署见 <a href="relay/README.md">relay/README.md</a></sub>
-</p>
+桌面端保留完整的远程连接 API：侧边栏底部手机图标可启动本地 WebSocket 桥并生成配对二维码与链接，同时支持可选的外网中继（Kumu Relay）。协议细节见 [mobile/README.md](mobile/README.md)，私有中继部署见 [relay/README.md](relay/README.md)。
 
 ---
 
 ## 30 秒快速上手
 
 > [!NOTE]
-> **系统要求**：macOS 11+（Apple Silicon），无需安装 Rust、Zig 或 Node；编码 Agent CLI 需自行安装并登录。移动端需 iOS 17+。
+> **系统要求**：macOS 11+（Apple Silicon），无需安装 Rust、Zig 或 Node；编码 Agent CLI 需自行安装并登录。
 
 **1. 下载安装**
 - **macOS**：前往 [Releases](https://github.com/yankewei/kumu/releases/latest) 下载 `Kumu-<版本>-arm64.dmg`，将 **Kumu.app** 拖入 **Applications**。
-- **iOS（可选）**：TestFlight 仅开放内部测试；如需测试请发邮件至 [yankewei1993@gmail.com](mailto:yankewei1993@gmail.com?subject=Kumu%20Mobile%20TestFlight%20%E5%86%85%E6%B5%8B) 申请邀请，通过后安装 **Kumu Mobile**，点击桌面端左下角手机图标扫码配对。
 
 **2. 一键接入本机 Agent**
 
@@ -260,7 +217,7 @@ kumu artifact list
 </details>
 
 <details>
-<summary><strong>从源码构建（macOS · iOS · Relay）</strong></summary>
+<summary><strong>从源码构建（macOS · Relay）</strong></summary>
 
 #### macOS 桌面端（需要 Xcode、Rust 与 Zig 0.17）
 
@@ -277,14 +234,6 @@ packaging/make-app.sh release --open
 ```
 
 签名、公证与发布 DMG 见 [`.agents/skills/release-macos/SKILL.md`](.agents/skills/release-macos/SKILL.md)。
-
-#### iOS 客户端（需要 Xcode 16+ 与 `xcodegen`）
-
-```bash
-cd mobile/ios
-xcodegen generate
-open KumuMobile.xcodeproj
-```
 
 #### 自建 Kumu Relay
 
@@ -331,7 +280,7 @@ macOS 系统通知要求从打包后的 `Kumu.app` 启动（`cargo run` 裸二�
 ---
 
 <p align="center">
-  <a href="mobile/README.md">Kumu Mobile 协议文档</a> &nbsp;·&nbsp;
+  <a href="mobile/README.md">远程连接协议文档</a> &nbsp;·&nbsp;
   <a href="relay/README.md">Kumu Relay 自建指南</a> &nbsp;·&nbsp;
   <a href="docs/agent-notifications.md">Agent 通知接入原理</a> &nbsp;·&nbsp;
   <a href="skills/kumu-panes/SKILL.md"><code>kumu-panes</code></a> &nbsp;·&nbsp;

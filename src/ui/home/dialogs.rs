@@ -65,7 +65,7 @@ impl KumuApp {
     }
 
     /// Start (if needed) the remote WebSocket bridge and relay uplink, then show
-    /// the QR pairing dialog so iOS KumuMobile can scan or paste a deep link.
+    /// the QR pairing dialog so Kumu Mobile can scan or paste a deep link.
     pub(super) fn open_mobile_connect_dialog(
         &mut self,
         window: &mut Window,
