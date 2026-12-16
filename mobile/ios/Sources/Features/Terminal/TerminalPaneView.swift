@@ -61,6 +61,9 @@ struct TerminalPaneView: View {
         _activePaneId = State(initialValue: initialPane.id)
     }
 
+    private static let terminalHorizontalPadding: CGFloat = 10
+    private static let terminalVerticalPadding: CGFloat = 4
+
     private var livePane: PaneSummary {
         appState.panes.first(where: { $0.id == activePaneId }) ?? initialPane
     }
@@ -88,26 +91,37 @@ struct TerminalPaneView: View {
             ZStack(alignment: .top) {
                 VStack(spacing: 0) {
                     ZStack {
-                        SwiftTermView(
-                            controller: controller,
-                            fontSize: CGFloat(appState.terminalFontSize),
-                            colorScheme: colorScheme,
-                            isInteractive: paneMode == .terminal && !livePane.exited && appState.isConnected,
-                            keyboardState: keyboardState,
-                            onResize: { cols, rows in
-                                scheduleResize(cols: cols, rows: rows)
-                            },
-                            onSendBytes: { data in
-                                sendRawBytes(data)
-                            },
-                            onTerminalFocusChanged: { isFocused in
-                                keyboardState.setTerminalFocused(isFocused)
-                            },
-                            onDismissCompose: {
-                                dismissAllKeyboards()
-                            }
-                        )
-                        .background(terminalBgColor)
+                        ZStack {
+                            terminalBgColor
+                                .ignoresSafeArea(.container, edges: .horizontal)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    guard !livePane.exited else { return }
+                                    controller.handlePaddingTap()
+                                }
+
+                            SwiftTermView(
+                                controller: controller,
+                                fontSize: CGFloat(appState.terminalFontSize),
+                                colorScheme: colorScheme,
+                                isInteractive: paneMode == .terminal && !livePane.exited && appState.isConnected,
+                                keyboardState: keyboardState,
+                                onResize: { cols, rows in
+                                    scheduleResize(cols: cols, rows: rows)
+                                },
+                                onSendBytes: { data in
+                                    sendRawBytes(data)
+                                },
+                                onTerminalFocusChanged: { isFocused in
+                                    keyboardState.setTerminalFocused(isFocused)
+                                },
+                                onDismissCompose: {
+                                    dismissAllKeyboards()
+                                }
+                            )
+                            .padding(.horizontal, Self.terminalHorizontalPadding)
+                            .padding(.vertical, Self.terminalVerticalPadding)
+                        }
                         .gesture(pinchToZoomGesture)
 
                         if isAttaching {
@@ -115,6 +129,7 @@ struct TerminalPaneView: View {
                             // reset, initial scrollback ingestion, and first
                             // Metal frame setup until the snapshot is committed.
                             terminalBgColor
+                                .ignoresSafeArea(.container, edges: .horizontal)
                                 .overlay {
                                     if showAttachingSpinner {
                                         VStack(spacing: 8) {

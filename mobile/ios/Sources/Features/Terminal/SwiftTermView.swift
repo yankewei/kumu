@@ -559,6 +559,23 @@ final class TerminalController {
         return view.focusProgrammatically()
     }
 
+    /// Mirrors a single tap inside `KumuTerminalView` when the user taps the
+    /// outer canvas padding: dismisses the compose keyboard if focused, or
+    /// focuses the terminal for plain shells while leaving mouse-tracking TUIs
+    /// unfocused (consistent with `TerminalView.singleTap`).
+    @discardableResult
+    func handlePaddingTap() -> Bool {
+        guard let view, !view.isFirstResponder else { return false }
+        if let modes = view.terminalInputStateSnapshot(),
+           view.allowMouseReporting,
+           modes.mouseMode != .off
+        {
+            _ = view.onWillBecomeFirstResponder?(false)
+            return false
+        }
+        return view.becomeFirstResponder()
+    }
+
     func dismissKeyboard() {
         _ = view?.resignFirstResponder()
     }
