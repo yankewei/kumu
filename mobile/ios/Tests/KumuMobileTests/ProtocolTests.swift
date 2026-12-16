@@ -1064,6 +1064,60 @@ final class ProtocolTests: XCTestCase {
         let recovered = await waitUntil { connectCalls == 1 && state.isConnected && state.reconnectGeneration == 1 }
         XCTAssertTrue(recovered, "Interrupted probe during .inactive must recover on returning to .active")
     }
+
+    @MainActor
+    func testTerminalControllerPaddingTapRespectsComposeGateAndMouseTracking() async {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        let vc = UIViewController()
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+
+        let controller = TerminalController()
+        let tv = KumuTerminalView(frame: CGRect(x: 10, y: 4, width: 373, height: 500))
+        vc.view.addSubview(tv)
+        window.layoutIfNeeded()
+        controller.attach(view: tv)
+
+        var keyboardState = TerminalKeyboardState()
+        var dismissCount = 0
+        tv.onWillBecomeFirstResponder = { isProgrammatic in
+            switch keyboardState.decideTerminalFocusRequest(isProgrammatic: isProgrammatic) {
+            case .allow:
+                return true
+            case .dismissCompose:
+                dismissCount += 1
+                keyboardState.clearFocus()
+                return false
+            }
+        }
+
+        // Compose focused -> tapping padding dismisses compose without focusing terminal.
+        keyboardState.setComposeFocused(true)
+        XCTAssertFalse(controller.handlePaddingTap())
+        XCTAssertEqual(dismissCount, 1)
+        XCTAssertFalse(tv.isFirstResponder)
+
+        // Plain shell idle -> tapping padding focuses terminal.
+        XCTAssertTrue(controller.handlePaddingTap())
+        XCTAssertTrue(tv.isFirstResponder)
+        controller.dismissKeyboard()
+        XCTAssertFalse(tv.isFirstResponder)
+
+        // Mouse-tracking TUI -> idle tap does not pop keyboard, but compose tap still dismisses compose.
+        controller.receive(Data("\u{1B}[?1002h".utf8))
+        let trackingEnabled = await waitUntil {
+            tv.terminalInputStateSnapshot()?.mouseMode == Terminal.MouseMode.buttonEventTracking
+        }
+        XCTAssertTrue(trackingEnabled)
+
+        XCTAssertFalse(controller.handlePaddingTap())
+        XCTAssertFalse(tv.isFirstResponder)
+
+        keyboardState.setComposeFocused(true)
+        XCTAssertFalse(controller.handlePaddingTap())
+        XCTAssertEqual(dismissCount, 2)
+        XCTAssertFalse(tv.isFirstResponder)
+    }
 }
 
 /// Captures everything the terminal view forwards to its delegate — exactly the
