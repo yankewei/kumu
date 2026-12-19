@@ -20,6 +20,7 @@ pub(super) enum WindowShortcut {
     ToggleSidebar,
     ToggleSessionsPanel,
     OpenSettings,
+    OpenProjectFolder,
     NewTab,
     CloseTab,
     ClosePane,
@@ -67,7 +68,7 @@ pub(super) fn classify_window_shortcut(
 
     // Mutating or toggling shortcuts ignore key repeat while held so a held ⌘W
     // cannot accidentally confirm its own close prompt.
-    if is_held && matches!(key, "k" | "b" | "s" | "," | "t" | "w" | "d" | "enter") {
+    if is_held && matches!(key, "k" | "b" | "s" | "," | "o" | "t" | "w" | "d" | "enter") {
         return None;
     }
 
@@ -76,6 +77,7 @@ pub(super) fn classify_window_shortcut(
         "b" if !mods.shift => Some(WindowShortcut::ToggleSidebar),
         "s" if mods.shift => Some(WindowShortcut::ToggleSessionsPanel),
         "," if !mods.shift => Some(WindowShortcut::OpenSettings),
+        "o" if !mods.shift => Some(WindowShortcut::OpenProjectFolder),
         "t" if !mods.shift => Some(WindowShortcut::NewTab),
         "w" if !mods.shift => Some(WindowShortcut::CloseTab),
         "w" if mods.shift => Some(WindowShortcut::ClosePane),
@@ -228,6 +230,7 @@ impl KumuApp {
                 }
             }
             WindowShortcut::OpenSettings => self.open_settings(false, cx),
+            WindowShortcut::OpenProjectFolder => self.add_project(cx),
             WindowShortcut::NewTab => {
                 self.new_tab(cx);
                 self.focus_terminal(window, cx);
@@ -569,7 +572,9 @@ impl KumuApp {
             } else {
                 "icons/folder.svg"
             };
-            let badge = if project.unread {
+            let badge = if project.missing {
+                Some("目录不存在".to_string())
+            } else if project.unread {
                 Some("未读".to_string())
             } else if project.active {
                 Some("当前".to_string())
@@ -658,7 +663,7 @@ impl KumuApp {
             icon: PaletteIcon::Svg("icons/folder-open.svg"),
             agent_state: None,
             badge: None,
-            shortcut: None,
+            shortcut: Some("⌘O"),
             target: PaletteTarget::OpenProjectFolder,
         });
 
@@ -864,8 +869,7 @@ impl KumuApp {
                 );
             }
             PaletteTarget::SelectProject(project_id) => {
-                self.select_project(project_id, cx);
-                self.focus_terminal(window, cx);
+                self.open_project(project_id, window, cx);
             }
             PaletteTarget::OpenProjectFolder => {
                 self.add_project(cx);
@@ -961,6 +965,10 @@ mod tests {
         assert_eq!(
             classify_window_shortcut(&key("cmd-,"), false),
             Some(WindowShortcut::OpenSettings)
+        );
+        assert_eq!(
+            classify_window_shortcut(&key("cmd-o"), false),
+            Some(WindowShortcut::OpenProjectFolder)
         );
         assert_eq!(
             classify_window_shortcut(&key("cmd-w"), false),

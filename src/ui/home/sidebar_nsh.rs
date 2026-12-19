@@ -23,9 +23,28 @@ pub(super) struct ProjectRowSnapshot {
     pub(super) is_worktree: bool,
     /// Owning repository name for nested worktree rows (used by command palette search).
     pub(super) repo_name: Option<String>,
+    /// Row whose group this row can be reordered within: `None` for top-level
+    /// projects, the repository id for nested worktrees.
+    pub(super) parent_id: Option<i64>,
     pub(super) active: bool,
     /// True on a parent `Project` row when one of its nested worktrees is selected.
     pub(super) has_active_child: bool,
+    /// True on a repository row that has nested worktree rows.
+    pub(super) has_children: bool,
+    /// True when this repository row's worktree rows are folded away.
+    pub(super) collapsed: bool,
+    /// True on a worktree row hidden because its repository group is collapsed.
+    pub(super) hidden: bool,
+    /// True when the project has no live terminal pane and wakes on selection.
+    pub(super) dormant: bool,
+    /// Muted git metadata shown after the name — only what is unusual (a
+    /// non-main branch, or a worktree whose branch differs from its name).
+    pub(super) git_tail: Option<String>,
+    /// Live agents waiting on the user / failed in this project.
+    pub(super) waiting_agents: usize,
+    pub(super) failed_agents: usize,
+    /// The project directory no longer exists on disk.
+    pub(super) missing: bool,
     pub(super) unread: bool,
 }
 
@@ -60,8 +79,16 @@ pub(super) struct SidebarSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SidebarAction {
+    OpenProjectFolder,
+    OpenFolderPath(String),
     NewProjectTerminal,
     SelectProject(i64),
+    ToggleGroupCollapse(i64),
+    MoveProject {
+        id: i64,
+        target_id: i64,
+        after: bool,
+    },
     NewTerminal(i64),
     PromptCreateWorktree(i64),
     PromptOpenWorktree(i64),
@@ -77,16 +104,23 @@ pub(super) enum SidebarAction {
 }
 
 pub(super) mod view {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
     use std::sync::Arc;
 
     use futures::channel::mpsc::UnboundedSender;
     use nsh_base::theme as active_theme;
     use nsh_core::ContextMenuEvent;
-    use nsh_core::element::desktop::{MenuItem, popup_menu_at};
+    use nsh_core::element::desktop::{MenuItem, popup_menu, popup_menu_at};
     use nsh_core::element::{list, scroll};
     use nsh_core::prelude::*;
 
     const AGENT_ROW_HEIGHT: f32 = 40.0;
+    /// Height cap for the expanded agent list; the project tree keeps the
+    /// rest of the sidebar instead of a fixed 60/40 split.
+    const AGENT_SECTION_MAX_HEIGHT: f32 = 240.0;
+    const AGENT_SECTION_EMPTY_HEIGHT: f32 = 40.0;
 
     use super::{
         AgentRowSnapshot, ProjectRowKind, ProjectRowSnapshot, SidebarAction, SidebarSnapshot,
@@ -94,7 +128,8 @@ pub(super) mod view {
     use crate::agent::AgentState;
     use crate::nsh_ui::assets::icon_svg;
     use crate::nsh_ui::components::{
-        ControlTone, agent_state_color, kumu_icon_button, kumu_list_button, kumu_tooltip, meta_text,
+        ButtonVariant, ControlTone, agent_state_color, kumu_button, kumu_icon_button,
+        kumu_list_button, kumu_tooltip, meta_text,
     };
     use crate::nsh_ui::theme::{link_color, success_color, text_xs_size, warning_color};
 
@@ -112,6 +147,35 @@ pub(super) mod view {
             .items_center()
             .justify_center()
             .child(crate::nsh_ui::components::agent_status_glyph(state, 12.0))
+            .into_element()
+    }
+
+    fn project_status_badge(
+        color: impl Fn() -> AdaptiveColor + 'static,
+        count: usize,
+    ) -> AnyElement {
+        let color = std::rc::Rc::new(color);
+        let bg_color = color.clone();
+        view()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .gap_0p5()
+            .child(
+                view()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .flex_shrink_0()
+                    .rounded(px(3.0))
+                    .bg(move || bg_color()),
+            )
+            .child(
+                text(count.to_string())
+                    .tabular_nums()
+                    .text_size(text_xs_size)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || color()),
+            )
             .into_element()
     }
 
@@ -197,6 +261,21 @@ pub(super) mod view {
         let name = project.name.clone();
         let is_worktree = project.is_worktree;
 
+        // A missing directory can only be revealed or removed.
+        if project.missing {
+            let tx_reveal = tx.clone();
+            let tx_remove = tx;
+            return vec![
+                MenuItem::new("在 Finder 中显示").on_select(move || {
+                    send(&tx_reveal, SidebarAction::RevealInFinder(path.clone()));
+                }),
+                MenuItem::separator(),
+                MenuItem::new("从侧栏移除").on_select(move || {
+                    send(&tx_remove, SidebarAction::ConfirmDeleteProject(project_id));
+                }),
+            ];
+        }
+
         let mut items = Vec::new();
         {
             let tx = tx.clone();
@@ -247,27 +326,32 @@ pub(super) mod view {
         if is_worktree {
             {
                 let tx = tx.clone();
-                items.push(MenuItem::new("从列表移除").on_select(move || {
+                items.push(MenuItem::new("从侧栏移除").on_select(move || {
                     send(&tx, SidebarAction::ConfirmDeleteProject(project_id));
                 }));
             }
             {
                 let tx = tx.clone();
-                items.push(
-                    MenuItem::new("删除 worktree（清理目录）")
-                        .destructive(true)
-                        .on_select(move || {
-                            send(&tx, SidebarAction::ConfirmRemoveWorktree(project_id));
-                        }),
-                );
+                items.push(MenuItem::new("删除 worktree…").destructive(true).on_select(
+                    move || {
+                        send(&tx, SidebarAction::ConfirmRemoveWorktree(project_id));
+                    },
+                ));
             }
         } else {
             let tx = tx.clone();
-            items.push(MenuItem::new("删除").destructive(true).on_select(move || {
+            items.push(MenuItem::new("从侧栏移除").on_select(move || {
                 send(&tx, SidebarAction::ConfirmDeleteProject(project_id));
             }));
         }
         items
+    }
+
+    /// A sidebar row being reordered; only rows with the same parent accept it.
+    #[derive(Clone, Copy)]
+    struct ProjectDrag {
+        id: i64,
+        parent_id: Option<i64>,
     }
 
     pub(in crate::ui::home) fn render_sidebar(
@@ -275,14 +359,30 @@ pub(super) mod view {
         actions_tx: Option<UnboundedSender<SidebarAction>>,
     ) -> impl IntoElement {
         let hovered_row = signal(Option::<(i64, ProjectRowKind)>::None);
+        let focused_row = signal(Option::<i64>::None);
+        let drop_hint = signal(Option::<(i64, bool)>::None);
+        let sidebar_height = signal(0.0_f32);
+        let root_ref = element_ref();
+        let row_refs: Rc<RefCell<HashMap<i64, ElementRef>>> = Rc::new(RefCell::new(HashMap::new()));
+        let row_refs_rows = row_refs.clone();
 
         let tx_body = actions_tx.clone();
         let middle = dynamic(move || {
             let snap = state.get();
+            row_refs_rows.borrow_mut().clear();
+            // The agent list follows its content up to ~40% of the sidebar's
+            // measured height (minus its 32px header); until the first layout
+            // pass falls back to the previous fixed cap.
+            let height = sidebar_height.get();
+            let agent_body_cap = if height > 0.0 {
+                (height * 0.4 - 32.0).max(0.0)
+            } else {
+                AGENT_SECTION_MAX_HEIGHT
+            };
 
-            // Global Agent status section: the bottom 40% of the sidebar body,
-            // always the same height whether its rows are shown or folded.
-            // It sits below the projects; its body virtual-scrolls.
+            // Global Agent status section: a fixed header with a body that
+            // follows its content up to a cap. The project tree keeps the
+            // remaining height; no fixed 60/40 split.
             let collapsed = snap.agents_collapsed;
             let tx_toggle = tx_body.clone();
             let mut hdr = kumu_list_button("切换 Agent 状态列表", false, ControlTone::Sidebar)
@@ -323,8 +423,8 @@ pub(super) mod view {
                 .text_color(move || active_theme().muted_foreground),
             );
 
-            // Folding swaps the list for a centered summary; the body keeps
-            // the section's height so neither action reflows the projects.
+            // Folded and empty states are a single quiet row instead of a
+            // fixed-height block, so projects get the space back.
             let agent_body: AnyElement = if collapsed {
                 let summary: AnyElement = if snap.agents.is_empty() {
                     meta_text("暂无运行中的 Agent").into_element()
@@ -334,8 +434,8 @@ pub(super) mod view {
                 view()
                     .flex_col()
                     .w_full()
-                    .flex_1()
-                    .min_h_0()
+                    .h(px(AGENT_SECTION_EMPTY_HEIGHT))
+                    .flex_shrink_0()
                     .px_3()
                     .items_center()
                     .justify_center()
@@ -345,8 +445,8 @@ pub(super) mod view {
                 view()
                     .flex_col()
                     .w_full()
-                    .flex_1()
-                    .min_h_0()
+                    .h(px(AGENT_SECTION_EMPTY_HEIGHT))
+                    .flex_shrink_0()
                     .items_center()
                     .justify_center()
                     .px_3()
@@ -445,26 +545,26 @@ pub(super) mod view {
                 .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
                 .estimated_item_size(px(AGENT_ROW_HEIGHT))
                 .w_full()
-                .flex_1()
-                .min_h_0()
+                .h(px((row_count as f32 * AGENT_ROW_HEIGHT).min(agent_body_cap)))
+                .flex_shrink_0()
                 .into_element()
             };
 
             let agent_section = view()
                 .flex_col()
                 .w_full()
-                .flex_1()
-                .flex_grow(2.0)
-                .min_h_0()
+                .flex_shrink_0()
                 .border_t_1()
                 .border_t_color(move || active_theme().sidebar_border)
                 .child(hdr)
                 .child(agent_body);
 
-            // Project section: the top 60%, a fixed header with the add
-            // button, then the scrolling project tree.
+            // Project section: a fixed header with the add menu, then the
+            // scrolling project tree or its empty state.
             let tx_add = tx_body.clone();
             let project_header = view()
+                .role(AccessibilityRole::Button)
+                .label("项目列表")
                 .flex_row()
                 .flex_shrink_0()
                 .px_3()
@@ -473,6 +573,12 @@ pub(super) mod view {
                 .justify_between()
                 .border_b_1()
                 .border_b_color(move || active_theme().sidebar_border)
+                .on_press(move || {
+                    // Start keyboard navigation from the selected project,
+                    // even if an old row stayed focused after a palette switch.
+                    focused_row.set(None);
+                    root_ref.focus();
+                })
                 .child(
                     text("项目")
                         .text_size(text_xs_size)
@@ -480,32 +586,58 @@ pub(super) mod view {
                         .text_color(move || active_theme().muted_foreground),
                 )
                 .child(kumu_icon_button(
-                    "新建终端",
+                    "添加项目或终端",
                     icon_svg("icons/plus.svg", 14.0)
                         .text_color(move || active_theme().muted_foreground),
                     ControlTone::Sidebar,
-                    move || send(&tx_add, SidebarAction::NewProjectTerminal),
+                    move || {
+                        let tx_open = tx_add.clone();
+                        let tx_new = tx_add.clone();
+                        drop(popup_menu(vec![
+                            MenuItem::new("打开文件夹…").on_select(move || {
+                                send(&tx_open, SidebarAction::OpenProjectFolder);
+                            }),
+                            MenuItem::new("新建终端").on_select(move || {
+                                send(&tx_new, SidebarAction::NewProjectTerminal);
+                            }),
+                        ]));
+                    },
                 ));
 
             // Project tree
             let mut proj_col = view().flex_col().w_full().px_1p5().py_1p5().gap_0p5();
             for (idx, project) in snap.projects.iter().enumerate() {
+                if project.hidden {
+                    continue;
+                }
                 let id = project.id;
                 let kind = project.kind;
                 let row_key = (id, kind);
                 let active = project.active;
                 let has_active_child = project.has_active_child;
+                let has_children = project.has_children;
+                let collapsed = project.collapsed;
+                let dormant = project.dormant;
                 let is_nested = kind == ProjectRowKind::Worktree;
                 let is_worktree = project.is_worktree;
+                let missing = project.missing;
+                let row_parent = project.parent_id;
+                let row_ref = *row_refs_rows
+                    .borrow_mut()
+                    .entry(id)
+                    .or_insert_with(element_ref);
                 let tx_sel = tx_body.clone();
                 let tx_del = tx_body.clone();
                 let tx_term = tx_body.clone();
                 let tx_ctx = tx_body.clone();
+                let tx_toggle = tx_body.clone();
                 let ctx_proj = project.clone();
 
                 let text_fg = move || {
                     if active {
                         active_theme().sidebar_accent_foreground
+                    } else if dormant {
+                        active_theme().muted_foreground
                     } else {
                         active_theme().sidebar_foreground
                     }
@@ -539,6 +671,8 @@ pub(super) mod view {
                     .bg(move || {
                         if active {
                             active_theme().sidebar_accent
+                        } else if focused_row.get() == Some(id) {
+                            active_theme().sidebar_accent.opacity(0.7)
                         } else if hovered_row.get() == Some(row_key) {
                             active_theme().sidebar_accent.opacity(0.5)
                         } else {
@@ -567,10 +701,14 @@ pub(super) mod view {
                         s.outline(px(2.0))
                             .outline_color(move || active_theme().ring)
                     })
-                    .pl(px(if is_nested { 22.0 } else { 6.0 }))
+                    .pl(px(if is_nested { 22.0 } else { 0.0 }))
                     .pr_1()
                     .gap_1p5()
                     .on_press(move || {
+                        // Selecting a row moves focus to its terminal in the
+                        // host; don't also request NSH focus here or the two
+                        // focus changes race and the terminal can lose input.
+                        focused_row.set(Some(id));
                         send(&tx_sel, SidebarAction::SelectProject(id));
                     })
                     .on_context_menu(move |ev: &ContextMenuEvent| {
@@ -589,7 +727,39 @@ pub(super) mod view {
                             .text_color(text_fg),
                     );
 
-                if project.unread {
+                if let Some(tail) = project.git_tail.clone() {
+                    project_button = project_button.child(
+                        text(tail)
+                            .min_w_0()
+                            .max_w(px(88.0))
+                            .flex_shrink(1.0)
+                            .app_class("truncate")
+                            .text_size(text_xs_size)
+                            .text_color(move || active_theme().muted_foreground),
+                    );
+                }
+                if missing {
+                    project_button = project_button.child(
+                        view()
+                            .flex_shrink_0()
+                            .tooltip(kumu_tooltip("目录不存在"))
+                            .child(
+                                icon_svg("icons/triangle-alert.svg", 12.0)
+                                    .text_color(warning_color),
+                            ),
+                    );
+                }
+                if project.waiting_agents > 0 {
+                    project_button = project_button
+                        .child(project_status_badge(warning_color, project.waiting_agents));
+                }
+                if project.failed_agents > 0 {
+                    project_button = project_button.child(project_status_badge(
+                        || active_theme().destructive,
+                        project.failed_agents,
+                    ));
+                }
+                if project.unread && project.waiting_agents == 0 && project.failed_agents == 0 {
                     project_button = project_button.child(
                         view()
                             .w(px(6.0))
@@ -607,11 +777,11 @@ pub(super) mod view {
                     let tx_del = tx_del.clone();
                     let tx_term = tx_term.clone();
                     let remove_label = if is_worktree {
-                        "移除 worktree"
+                        "从侧栏移除 worktree"
                     } else {
-                        "移除项目"
+                        "从侧栏移除项目"
                     };
-                    view()
+                    let mut actions = view()
                         .flex_row()
                         .flex_shrink_0()
                         .items_center()
@@ -624,8 +794,9 @@ pub(super) mod view {
                             move || {
                                 send(&tx_del, SidebarAction::ConfirmDeleteProject(id));
                             },
-                        ))
-                        .child(kumu_icon_button(
+                        ));
+                    if !missing {
+                        actions = actions.child(kumu_icon_button(
                             "新建终端",
                             icon_svg("icons/square-terminal.svg", 13.0)
                                 .text_color(move || active_theme().muted_foreground),
@@ -633,25 +804,159 @@ pub(super) mod view {
                             move || {
                                 send(&tx_term, SidebarAction::NewTerminal(id));
                             },
-                        ))
-                        .into_element()
+                        ));
+                    }
+                    actions.into_element()
                 });
+                let disclosure = if is_nested {
+                    None
+                } else if has_children {
+                    let label = if collapsed {
+                        "展开 worktree 组"
+                    } else {
+                        "折叠 worktree 组"
+                    };
+                    Some(
+                        nsh_base::button()
+                            .accessibility_label(label)
+                            .tooltip(kumu_tooltip(label))
+                            .flex_shrink_0()
+                            .w(px(16.0))
+                            .h_full()
+                            .items_center()
+                            .justify_center()
+                            .rounded(move || active_theme().radius)
+                            .hover(|s| s.bg(move || active_theme().sidebar_accent.opacity(0.5)))
+                            .on_press(move || {
+                                root_ref.focus();
+                                send(&tx_toggle, SidebarAction::ToggleGroupCollapse(id))
+                            })
+                            .child(
+                                icon_svg(
+                                    if collapsed {
+                                        "icons/chevron-right.svg"
+                                    } else {
+                                        "icons/chevron-down.svg"
+                                    },
+                                    12.0,
+                                )
+                                .text_color(move || active_theme().muted_foreground),
+                            )
+                            .into_element(),
+                    )
+                } else {
+                    Some(view().w(px(16.0)).h_full().flex_shrink_0().into_element())
+                };
+                let tx_move = tx_body.clone();
+                let drop_target = id;
+                row = row
+                    .element_ref(&row_ref)
+                    .drag_value(DragValue::new(ProjectDrag {
+                        id,
+                        parent_id: row_parent,
+                    }))
+                    .can_drop(move |value: &DragValue| {
+                        value.downcast_ref::<ProjectDrag>().is_some_and(|drag| {
+                            drag.id != drop_target && drag.parent_id == row_parent
+                        })
+                    })
+                    .on_drag_over(move |ev: &DragEvent| {
+                        if let Some(drag) = ev.value.downcast_ref::<ProjectDrag>()
+                            && drag.id != drop_target
+                            && drag.parent_id == row_parent
+                        {
+                            let after = f32::from(ev.position.y) >= f32::from(ev.size.height) / 2.0;
+                            drop_hint.set(Some((drop_target, after)));
+                        }
+                    })
+                    .on_drag_leave(move |_: &DragEvent| {
+                        if drop_hint
+                            .get_untracked()
+                            .is_some_and(|(target, _)| target == drop_target)
+                        {
+                            drop_hint.set(None);
+                        }
+                    })
+                    .on_drop(move |ev: &DragEvent| {
+                        if let Some(drag) = ev.value.downcast_ref::<ProjectDrag>()
+                            && drag.id != drop_target
+                            && drag.parent_id == row_parent
+                        {
+                            let after = f32::from(ev.position.y) >= f32::from(ev.size.height) / 2.0;
+                            drop_hint.set(None);
+                            send(
+                                &tx_move,
+                                SidebarAction::MoveProject {
+                                    id: drag.id,
+                                    target_id: drop_target,
+                                    after,
+                                },
+                            );
+                        }
+                    })
+                    .style_when(
+                        move || drop_hint.get() == Some((id, false)),
+                        |s| s.border_t(px(2.0)).border_t_color(link_color),
+                    )
+                    .style_when(
+                        move || drop_hint.get() == Some((id, true)),
+                        |s| s.border_b(px(2.0)).border_b_color(link_color),
+                    );
+                if let Some(disclosure) = disclosure {
+                    row = row.child(disclosure);
+                }
                 row = row.child(project_button).child(row_actions);
                 proj_col = proj_col.child(row);
             }
 
-            let project_list = scroll()
-                .smooth_wheel(true)
-                .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
-                .flex_1()
-                .min_h_0()
-                .child(proj_col);
+            let project_list: AnyElement =
+                if snap.projects.is_empty() {
+                    let tx_open = tx_body.clone();
+                    let tx_new = tx_body.clone();
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px_3()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            text("还没有项目")
+                                .text_size(text_xs_size)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || active_theme().sidebar_foreground),
+                        )
+                        .child(meta_text("打开一个本地文件夹开始工作"))
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap_2()
+                                .child(kumu_button("打开文件夹…", ButtonVariant::Primary).on_press(
+                                    move || send(&tx_open, SidebarAction::OpenProjectFolder),
+                                ))
+                                .child(kumu_button("新建终端", ButtonVariant::Ghost).on_press(
+                                    move || {
+                                        send(&tx_new, SidebarAction::NewProjectTerminal);
+                                    },
+                                )),
+                        )
+                        .into_element()
+                } else {
+                    scroll()
+                        .smooth_wheel(true)
+                        .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+                        .flex_1()
+                        .min_h_0()
+                        .child(proj_col)
+                        .into_element()
+                };
 
             let project_section = view()
                 .flex_col()
                 .w_full()
                 .flex_1()
-                .flex_grow(3.0)
                 .min_h_0()
                 .child(project_header)
                 .child(project_list);
@@ -735,12 +1040,86 @@ pub(super) mod view {
             )
         });
 
+        let tx_drop = actions_tx.clone();
+        let tx_keys = actions_tx.clone();
+        let key_row_refs = row_refs.clone();
         view()
+            .element_ref(&root_ref)
+            .focusable(true)
+            .on_layout(
+                move |bounds: &nsh_core::geometry::Bounds<nsh_core::geometry::Points>| {
+                    let height = f32::from(bounds.size.height);
+                    if (sidebar_height.get_untracked() - height).abs() > 0.5 {
+                        sidebar_height.set(height);
+                    }
+                },
+            )
+            .on_key_down(move |ev: &nsh_core::KeyEvent| {
+                let snap = state.get_untracked();
+                let rows: Vec<&ProjectRowSnapshot> =
+                    snap.projects.iter().filter(|row| !row.hidden).collect();
+                if rows.is_empty() {
+                    return;
+                }
+                let current = focused_row.get_untracked();
+                let current_index = current.and_then(|id| rows.iter().position(|row| row.id == id));
+                match ev.key.as_str() {
+                    "ArrowDown" | "ArrowUp" => {
+                        let down = ev.key == "ArrowDown";
+                        let next_index = match (current_index, down) {
+                            (Some(index), true) => (index + 1).min(rows.len() - 1),
+                            (Some(index), false) => index.saturating_sub(1),
+                            (None, true) => rows.iter().position(|row| row.active).unwrap_or(0),
+                            (None, false) => rows
+                                .iter()
+                                .position(|row| row.active)
+                                .unwrap_or(rows.len() - 1),
+                        };
+                        let id = rows[next_index].id;
+                        focused_row.set(Some(id));
+                        if let Some(row_ref) = key_row_refs.borrow().get(&id) {
+                            row_ref.reveal(
+                                RevealOptions::default().vertical(ScrollAlignment::Nearest),
+                            );
+                        }
+                    }
+                    "ArrowRight" | "ArrowLeft" => {
+                        let Some(row) = current_index.and_then(|index| rows.get(index)) else {
+                            return;
+                        };
+                        let expand = ev.key == "ArrowRight";
+                        if row.has_children && row.collapsed == expand {
+                            send(&tx_keys, SidebarAction::ToggleGroupCollapse(row.id));
+                        }
+                    }
+                    "Enter" => {
+                        let target = current_index
+                            .and_then(|index| rows.get(index))
+                            .or_else(|| rows.iter().find(|row| row.active));
+                        if let Some(row) = target {
+                            send(&tx_keys, SidebarAction::SelectProject(row.id));
+                        }
+                    }
+                    _ => {}
+                }
+            })
             .flex_col()
             .flex_1()
             .w_full()
             .h_full()
             .bg(move || active_theme().sidebar)
+            .on_file_drop(move |ev: &FileDropEvent| {
+                for uri in &ev.uris {
+                    if let Some(path) = nsh_core::access::file_url_path(uri)
+                        && path.is_dir()
+                    {
+                        send(
+                            &tx_drop,
+                            SidebarAction::OpenFolderPath(path.to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+            })
             .child(middle)
             .child(footer)
     }
@@ -800,8 +1179,17 @@ mod tests {
                     kind: ProjectRowKind::Project,
                     is_worktree: false,
                     repo_name: None,
+                    parent_id: None,
                     active: false,
                     has_active_child: true,
+                    has_children: true,
+                    collapsed: false,
+                    hidden: false,
+                    dormant: false,
+                    git_tail: None,
+                    waiting_agents: 0,
+                    failed_agents: 0,
+                    missing: false,
                     unread: false,
                 },
                 ProjectRowSnapshot {
@@ -811,8 +1199,17 @@ mod tests {
                     kind: ProjectRowKind::Worktree,
                     is_worktree: true,
                     repo_name: Some("kumu".into()),
+                    parent_id: Some(7),
                     active: true,
                     has_active_child: false,
+                    has_children: false,
+                    collapsed: false,
+                    hidden: false,
+                    dormant: false,
+                    git_tail: None,
+                    waiting_agents: 0,
+                    failed_agents: 0,
+                    missing: false,
                     unread: false,
                 },
             ],
@@ -826,11 +1223,14 @@ mod tests {
             events_rx,
             actions_tx,
         });
-        let root = nsh_core::element::Root::new::<SidebarRoot>(move || SidebarRootProps {
+        let root = nsh_testing::windowed_root_with::<SidebarRoot>(move || SidebarRootProps {
             mount_id: mount_id.into(),
         });
-        let mut app =
-            nsh_testing::Headless::start(EngineConfig::new(root)).expect("start sidebar NSH");
+        // Raw key delivery to focused views is simulated on the Linux backend.
+        let mut config = EngineConfig::new(root);
+        config.environment.os = nsh_core::platform::Os::Linux;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = nsh_testing::Headless::start(config).expect("start sidebar NSH");
 
         // Fixed-height Agent section stays visible with a calm empty state when 0 agents exist.
         app.wait_for("kumu").expect("parent project renders");
@@ -839,6 +1239,20 @@ mod tests {
         assert_eq!(
             actions_rx.try_recv().ok(),
             Some(SidebarAction::SelectProject(8))
+        );
+        app.press("label:折叠 worktree 组")
+            .expect("toggle worktree group");
+        assert_eq!(
+            actions_rx.try_recv().ok(),
+            Some(SidebarAction::ToggleGroupCollapse(7))
+        );
+        // Keyboard navigation: Up moves focus from the worktree row to its
+        // repository, Left collapses that expanded group.
+        app.press_key("up").expect("move focus up");
+        app.press_key("left").expect("collapse focused group");
+        assert_eq!(
+            actions_rx.try_recv().ok(),
+            Some(SidebarAction::ToggleGroupCollapse(7))
         );
         app.wait_for("Agent 状态").expect("persistent agent header");
         app.wait_for("暂无运行中的 Agent")
@@ -855,8 +1269,17 @@ mod tests {
                         kind: ProjectRowKind::Project,
                         is_worktree: false,
                         repo_name: None,
+                        parent_id: None,
                         active: false,
                         has_active_child: true,
+                        has_children: true,
+                        collapsed: false,
+                        hidden: false,
+                        dormant: false,
+                        git_tail: None,
+                        waiting_agents: 0,
+                        failed_agents: 0,
+                        missing: false,
                         unread: false,
                     },
                     ProjectRowSnapshot {
@@ -866,8 +1289,17 @@ mod tests {
                         kind: ProjectRowKind::Worktree,
                         is_worktree: true,
                         repo_name: Some("kumu".into()),
+                        parent_id: Some(7),
                         active: true,
                         has_active_child: false,
+                        has_children: false,
+                        collapsed: false,
+                        hidden: false,
+                        dormant: false,
+                        git_tail: None,
+                        waiting_agents: 0,
+                        failed_agents: 0,
+                        missing: false,
                         unread: false,
                     },
                 ],

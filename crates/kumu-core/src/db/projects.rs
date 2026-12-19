@@ -6,7 +6,7 @@ impl Store {
     pub fn projects(&self) -> Result<Vec<Project>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, path, parent_id FROM projects ORDER BY id")?;
+            .prepare("SELECT id, name, path, parent_id FROM projects ORDER BY sort_order, id")?;
         let rows = stmt.query_map([], |row| {
             Ok(Project {
                 id: row.get(0)?,
@@ -20,7 +20,8 @@ impl Store {
 
     pub fn insert_project(&self, name: &str, path: &str) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO projects (name, path) VALUES (?1, ?2)",
+            "INSERT INTO projects (name, path, sort_order)
+             VALUES (?1, ?2, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM projects))",
             params![name, path],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -29,10 +30,25 @@ impl Store {
     /// Add a worktree row under the repository it belongs to.
     pub fn insert_worktree(&self, parent_id: i64, name: &str, path: &str) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO projects (name, path, parent_id) VALUES (?1, ?2, ?3)",
+            "INSERT INTO projects (name, path, parent_id, sort_order)
+             VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM projects))",
             params![name, path, parent_id],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Persist the complete sidebar order. `ordered` lists project ids in the
+    /// tree's preorder (each repository immediately followed by its worktrees);
+    /// sort_order is rewritten contiguously so later reads keep that order.
+    pub fn reorder_projects(&mut self, ordered: &[i64]) -> Result<()> {
+        let transaction = self.conn.transaction()?;
+        for (index, id) in ordered.iter().enumerate() {
+            transaction.execute(
+                "UPDATE projects SET sort_order = ?1 WHERE id = ?2",
+                params![(index + 1) as i64, *id],
+            )?;
+        }
+        transaction.commit()
     }
 
     /// Rename a project without moving it.

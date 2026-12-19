@@ -115,6 +115,13 @@ pub struct KumuApp {
     history_scanned_at: HashMap<i64, Instant>,
     /// Whether the sidebar's agent section is collapsed to its summary line.
     agents_collapsed: bool,
+    /// Repository project ids whose worktree group is collapsed in the sidebar.
+    collapsed_groups: HashSet<i64>,
+    /// Projects created by `+ → 新建终端` that have not bound to a directory
+    /// yet. Only these follow their shell's working directory; the set is
+    /// deliberately in memory so a restart leaves the project anchored at its
+    /// saved path.
+    unbound_projects: HashSet<i64>,
     /// A persistence failure the workspace reported, shown above the panes
     /// until dismissed.
     store_error: Option<String>,
@@ -551,6 +558,12 @@ impl KumuApp {
             .filter(|width| width.is_finite())
             .map(|width| width.clamp(PLUGIN_MIN_WIDTH, PLUGIN_MAX_WIDTH))
             .unwrap_or(PLUGIN_WIDTH);
+        let collapsed_groups: HashSet<i64> =
+            crate::db::get_setting(crate::db::SETTING_SIDEBAR_COLLAPSED_GROUPS)
+                .and_then(|raw| serde_json::from_str::<Vec<i64>>(&raw).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
 
         // Save the window's geometry when it closes. The app-quit path does not
         // hand the callback a window, so it reads the same bounds through the
@@ -655,6 +668,8 @@ impl KumuApp {
             last_session_touch: HashMap::new(),
             project_branches: HashMap::new(),
             agents_collapsed: false,
+            collapsed_groups,
+            unbound_projects: HashSet::new(),
             store_error: startup_error,
             panes: HashMap::new(),
             tabs_by_project: HashMap::new(),
@@ -842,6 +857,9 @@ impl KumuApp {
             }
             HomeShellAction::EmptyAddProject => {
                 self.new_project_terminal(window, cx);
+            }
+            HomeShellAction::EmptyOpenFolder => {
+                self.add_project(cx);
             }
             HomeShellAction::ClosePlugin => {
                 self.close_plugin(cx);

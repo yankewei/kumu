@@ -48,11 +48,14 @@ fn terminate_process_group(child: &mut Box<dyn portable_pty::Child + Send + Sync
         unsafe {
             libc::kill(-pgid, libc::SIGHUP);
         }
-        // Give the process group a brief window to react to SIGHUP before SIGKILL.
+        // Give the process group a brief window to react to SIGHUP before
+        // SIGKILL. The shell may exit quickly while background children (dev
+        // servers, jobs) still hold the group, so the group is always killed
+        // even when the shell itself is already gone.
         let deadline = Instant::now() + Duration::from_millis(40);
         while Instant::now() < deadline {
             if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+                break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1976,6 +1979,55 @@ mod tests {
         drop(term.clone());
         let text = wait_text(&term, "still-alive");
         assert!(text.contains("still-alive"), "grid was:\n{text}");
+    }
+
+    #[test]
+    fn dropping_a_terminal_kills_background_children_in_its_process_group() {
+        let dir = std::env::temp_dir().join(format!(
+            "kumu-term-group-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("child.pid");
+        // The outer shell exits on SIGHUP while its child ignores HUP and
+        // would outlive it unless the whole process group is killed.
+        let (term, _wake) = Term::launch(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                format!(
+                    "'/bin/sh' -c 'trap \"\" HUP; sleep 30' & echo $! > '{}'; echo group-ready; wait",
+                    pid_file.display()
+                ),
+            ],
+            std::env::temp_dir(),
+            TermColors::default(),
+        );
+        let text = wait_text(&term, "group-ready");
+        assert!(text.contains("group-ready"), "grid was:\n{text}");
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        drop(term);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = unsafe { libc::kill(child_pid, 0) == 0 };
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background child {child_pid} survived its terminal"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The address a pane talks to comes from the app that spawned it, not

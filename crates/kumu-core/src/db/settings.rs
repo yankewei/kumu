@@ -74,6 +74,10 @@ pub const SETTING_PLUGIN_WIDTH: &str = "plugin_width";
 /// Setting key holding whether the left sidebar is visible ("0" = collapsed).
 pub const SETTING_SIDEBAR_VISIBLE: &str = "sidebar_visible";
 
+/// Setting key holding a JSON array of repository project ids whose sidebar
+/// worktree group is collapsed.
+pub const SETTING_SIDEBAR_COLLAPSED_GROUPS: &str = "sidebar_collapsed_groups";
+
 /// Setting key prefix holding optional extra CLI flags per coding agent
 /// (keyed as `agent_args:<agent_id>`).
 const SETTING_AGENT_ARGS_PREFIX: &str = "agent_args:";

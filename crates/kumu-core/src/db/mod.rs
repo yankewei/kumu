@@ -23,9 +23,10 @@ pub use settings::{
     SETTING_AUTO_RESUME, SETTING_FONT, SETTING_FONT_SIZE, SETTING_NOTIFICATION_SOUND,
     SETTING_NOTIFICATIONS, SETTING_ONBOARDING_DONE, SETTING_PLUGIN_WIDTH,
     SETTING_REMOTE_AUTO_START, SETTING_REMOTE_PORT, SETTING_REMOTE_PREVENT_SLEEP,
-    SETTING_REMOTE_RELAY_URL, SETTING_SEEDED, SETTING_SIDEBAR_VISIBLE, SETTING_SIDEBAR_WIDTH,
-    SETTING_TERM_FONT, SETTING_TERM_FONT_SIZE, SETTING_TERMINAL_THEME, SETTING_THEME_MODE,
-    SETTING_WINDOW_BOUNDS, db_path, get_agent_args, get_setting, set_agent_args, set_setting,
+    SETTING_REMOTE_RELAY_URL, SETTING_SEEDED, SETTING_SIDEBAR_COLLAPSED_GROUPS,
+    SETTING_SIDEBAR_VISIBLE, SETTING_SIDEBAR_WIDTH, SETTING_TERM_FONT, SETTING_TERM_FONT_SIZE,
+    SETTING_TERMINAL_THEME, SETTING_THEME_MODE, SETTING_WINDOW_BOUNDS, db_path, get_agent_args,
+    get_setting, set_agent_args, set_setting,
 };
 
 /// Set when [`Store::open`] refuses a newer-schema database so standalone
@@ -283,6 +284,54 @@ mod tests {
                 .iter()
                 .all(|project| project.id != worktree)
         );
+    }
+
+    #[test]
+    fn upgrading_from_v11_backfills_sort_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "kumu-db-v11-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kumu.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                parent_id INTEGER REFERENCES projects(id) ON DELETE CASCADE
+            );
+            INSERT INTO projects (id, name, path) VALUES (5, 'first', '/a'), (2, 'second', '/b');
+            PRAGMA user_version = 11;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+        let has_sort_order: i64 = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name = 'sort_order')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_sort_order, 1);
+        let ids: Vec<i64> = store
+            .projects()
+            .unwrap()
+            .iter()
+            .map(|project| project.id)
+            .collect();
+        assert_eq!(ids, vec![2, 5]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The layout is one replaceable row; reading it back is what lets the

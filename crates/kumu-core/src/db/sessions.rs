@@ -272,6 +272,22 @@ impl Store {
             .optional()
     }
 
+    /// Move every recorded session from `from_project` to `to_project`.
+    /// Sessions that already exist under the target are kept once and the
+    /// duplicate source row is dropped, so merging a temporary project never
+    /// loses history.
+    pub fn move_agent_sessions(&self, from_project: i64, to_project: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE OR IGNORE agent_sessions SET project_id = ?1 WHERE project_id = ?2",
+            params![to_project, from_project],
+        )?;
+        self.conn.execute(
+            "DELETE FROM agent_sessions WHERE project_id = ?1",
+            params![from_project],
+        )?;
+        Ok(())
+    }
+
     /// All recorded sessions belonging to `project_id`, pinned first and then
     /// most recently active first.
     pub fn project_agent_sessions(&self, project_id: i64) -> Result<Vec<AgentSessionRecord>> {

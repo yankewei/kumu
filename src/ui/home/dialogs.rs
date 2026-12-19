@@ -37,6 +37,31 @@ pub(super) fn persist_remote_enabled(enabled: bool) {
     );
 }
 
+/// Whether a terminal's process group (or the shell PID itself) is still
+/// alive. Each shell leads its own process group, so this covers background
+/// children and dev servers that outlive the shell.
+#[cfg(unix)]
+fn terminal_group_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only probes existence and permission.
+    let group = unsafe { libc::kill(-pid, 0) };
+    if group == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+        return true;
+    }
+    let own = unsafe { libc::kill(pid, 0) };
+    own == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn terminal_group_alive(_pid: u32) -> bool {
+    false
+}
+
 impl KumuApp {
     /// Open a full-window Pure Rust NSH modal dialog and clear it automatically
     /// when dismissed or submitted.
@@ -522,6 +547,7 @@ impl KumuApp {
             .update(cx, |workspace, cx| workspace.create_terminal_project(cx));
         if let Some(id) = id {
             self.ensure_project_layout(id, cx);
+            self.unbound_projects.insert(id);
             self.select_project(id, cx);
             self.focus_terminal(window, cx);
             self.refresh_project_branches(cx);
@@ -697,11 +723,7 @@ impl KumuApp {
             .into_iter()
             .map(|entry| {
                 let open_project_id = self.workspace.read(cx).project_by_path(&entry.path);
-                let already_open = open_project_id.is_some_and(|id| {
-                    self.tabs_by_project
-                        .get(&id)
-                        .is_some_and(|tabs| !tabs.panes().is_empty())
-                });
+                let already_open = open_project_id.is_some();
                 WorktreeChoice {
                     name: entry.name,
                     path: entry.path,
@@ -745,12 +767,9 @@ impl KumuApp {
             move |app, outcome, window, cx| {
                 if let DialogOutcome::PickedWorktree(choice) = outcome {
                     match choice.open_project_id {
-                        Some(id) => {
-                            app.ensure_project_layout(id, cx);
-                            app.select_project(id, cx);
-                        }
+                        Some(id) => app.open_project(id, window, cx),
                         None => {
-                            app.attach_worktree(project_id, choice.name, choice.path, cx);
+                            app.attach_worktree(project_id, choice.name, choice.path, window, cx);
                         }
                     }
                 }
@@ -766,6 +785,7 @@ impl KumuApp {
         parent_id: i64,
         fallback_name: String,
         path: PathBuf,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let name = path
@@ -780,8 +800,7 @@ impl KumuApp {
         let Some(id) = id else {
             return;
         };
-        self.ensure_project_layout(id, cx);
-        self.select_project(id, cx);
+        self.open_project(id, window, cx);
     }
 
     /// Rename a project via Pure Rust NSH modal dialog.
@@ -824,30 +843,46 @@ impl KumuApp {
         );
     }
 
-    /// Ask before deleting a project and closing its terminals.
+    /// Ask before removing a project (or a worktree row) from the sidebar.
     pub(super) fn confirm_delete_project(
         &mut self,
         project_id: i64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let workspace = self.workspace.read(cx);
-        let Some(project) = workspace.project(project_id).cloned() else {
-            return;
+        let (name, is_worktree, child_count) = {
+            let workspace = self.workspace.read(cx);
+            let Some(project) = workspace.project(project_id) else {
+                return;
+            };
+            (
+                project.name.clone(),
+                workspace.is_project_worktree(project_id),
+                workspace
+                    .project_tree_ids(project_id)
+                    .len()
+                    .saturating_sub(1),
+            )
         };
-        let is_worktree = workspace.is_project_worktree(project_id);
-        let name = project.name;
         let (title, description, ok_label) = if is_worktree {
             (
-                "移除 worktree",
-                format!("「{name}」将从侧边栏移除，磁盘上的 worktree 不会被删除。"),
+                "从侧栏移除 worktree",
+                format!("「{name}」及其终端将从侧栏移除，磁盘上的 worktree 不会被删除。"),
+                "移除",
+            )
+        } else if child_count > 0 {
+            (
+                "从侧栏移除项目",
+                format!(
+                    "「{name}」及其下 {child_count} 个 worktree 行将从侧栏移除，相关终端会被关闭；磁盘文件不会被删除。"
+                ),
                 "移除",
             )
         } else {
             (
-                "删除项目",
-                format!("「{name}」及其 worktree、终端将被关闭，此操作无法撤销。"),
-                "删除",
+                "从侧栏移除项目",
+                format!("「{name}」及其终端将从侧栏移除，磁盘文件不会被删除。"),
+                "移除",
             )
         };
         self.open_nsh_dialog(
@@ -868,8 +903,9 @@ impl KumuApp {
         );
     }
 
-    /// Inspect a linked worktree for uncommitted changes, ask for confirmation,
-    /// then remove its directory via `git worktree remove` and drop it from Kumu.
+    /// Inspect a linked worktree for uncommitted changes, unpushed submodule
+    /// commits, and lock state, then ask for confirmation before closing its
+    /// terminals and deleting its directory via `git worktree remove`.
     pub(super) fn confirm_remove_worktree(
         &mut self,
         project_id: i64,
@@ -881,45 +917,202 @@ impl KumuApp {
         };
         let path = PathBuf::from(&project.path);
         let name = project.name.clone();
+        let project_path = project.path.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let dirty_count = cx
+            let risk = cx
                 .background_executor()
-                .spawn(async move { crate::git::changes(&path).map(|c| c.len()).unwrap_or(0) })
+                .spawn(async move { crate::git::worktree_removal_risk(&path) })
                 .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                let force = dirty_count > 0;
-                let description = if force {
-                    format!(
-                        "worktree「{name}」存在 {dirty_count} 处未提交改动！\n强制删除将永久清除磁盘目录「{}」及其未提交改动，并关闭关联终端。",
-                        project.path
-                    )
-                } else {
-                    format!(
-                        "将通过 git worktree remove 删除磁盘目录「{}」，并关闭「{name}」内的所有终端。",
-                        project.path
-                    )
-                };
-                let ok_label = if force { "强制删除" } else { "删除 worktree" };
-                let remove_path = PathBuf::from(&project.path);
-                app.open_nsh_dialog(
-                    DialogSpec::Confirm {
-                        title: format!("删除 worktree「{name}」"),
-                        description,
-                        ok_label: ok_label.into(),
-                    },
-                    window,
-                    cx,
-                    move |app, outcome, window, cx| {
-                        if outcome == DialogOutcome::Confirmed {
-                            app.execute_remove_worktree(project_id, remove_path, force, cx);
-                        }
-                        app.focus_terminal(window, cx);
-                        cx.notify();
-                    },
-                );
+            let _ = this.update_in(cx, |app, window, cx| match risk {
+                Ok(risk) => {
+                    app.show_remove_worktree_dialog(
+                        project_id,
+                        name,
+                        project_path,
+                        risk,
+                        false,
+                        window,
+                        cx,
+                    );
+                }
+                Err(message) => {
+                    app.store_error = Some(format!("检查 worktree 失败：{message}"));
+                    cx.notify();
+                }
             });
         })
         .detach();
+    }
+
+    /// Show the risk summary for deleting a worktree. `changed` adds the
+    /// notice used when the state changed while the dialog was open.
+    #[allow(clippy::too_many_arguments)]
+    fn show_remove_worktree_dialog(
+        &mut self,
+        project_id: i64,
+        name: String,
+        project_path: String,
+        risk: crate::git::WorktreeRemovalRisk,
+        changed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reason) = risk.locked.clone() {
+            self.open_nsh_dialog(
+                DialogSpec::Message {
+                    title: format!("删除 worktree「{name}」"),
+                    description: format!("该 worktree 已锁定：{reason}。请先解锁后再删除。"),
+                    ok_label: "关闭".into(),
+                },
+                window,
+                cx,
+                |app, _, window, cx| {
+                    app.focus_terminal(window, cx);
+                    cx.notify();
+                },
+            );
+            return;
+        }
+        let force = risk.requires_force();
+        let mut lines = vec![format!(
+            "将关闭「{name}」的终端并删除磁盘目录「{project_path}」。分支会保留。"
+        )];
+        if risk.dirty_count > 0 {
+            lines.push(format!(
+                "存在 {} 处未提交改动，删除后将永久丢失。",
+                risk.dirty_count
+            ));
+        }
+        if !risk.unpushed_submodules.is_empty() {
+            lines.push(format!(
+                "submodule {} 有未推送的提交，删除后将永久丢失。",
+                risk.unpushed_submodules.join("、")
+            ));
+        }
+        if changed {
+            lines.push("worktree 状态在确认期间发生了变化，请再次确认。".to_string());
+        }
+        let description = lines.join("\n");
+        let ok_label = if force {
+            "强制删除"
+        } else {
+            "删除 worktree"
+        };
+        let expected = risk;
+        let name_cb = name.clone();
+        let path_cb = project_path.clone();
+        self.open_nsh_dialog(
+            DialogSpec::Confirm {
+                title: format!("删除 worktree「{name}」？"),
+                description,
+                ok_label: ok_label.into(),
+            },
+            window,
+            cx,
+            move |app, outcome, window, cx| {
+                if outcome == DialogOutcome::Confirmed {
+                    app.recheck_and_remove_worktree(
+                        project_id,
+                        name_cb.clone(),
+                        path_cb.clone(),
+                        expected.clone(),
+                        window,
+                        cx,
+                    );
+                }
+                app.focus_terminal(window, cx);
+                cx.notify();
+            },
+        );
+    }
+
+    /// Re-inspect the worktree right before deleting. When its risk changed
+    /// while the dialog was open, show the updated risk and ask again instead
+    /// of acting on the stale confirmation.
+    fn recheck_and_remove_worktree(
+        &mut self,
+        project_id: i64,
+        name: String,
+        project_path: String,
+        expected: crate::git::WorktreeRemovalRisk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = PathBuf::from(&project_path);
+        cx.spawn_in(window, async move |this, cx| {
+            let check_path = path.clone();
+            let latest = cx
+                .background_executor()
+                .spawn(async move { crate::git::worktree_removal_risk(&check_path) })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| match latest {
+                Ok(latest) => {
+                    if let Some(reason) = latest.locked.clone() {
+                        app.open_nsh_dialog(
+                            DialogSpec::Message {
+                                title: format!("删除 worktree「{name}」"),
+                                description: format!(
+                                    "该 worktree 已锁定：{reason}。请先解锁后再删除。"
+                                ),
+                                ok_label: "关闭".into(),
+                            },
+                            window,
+                            cx,
+                            |app, _, window, cx| {
+                                app.focus_terminal(window, cx);
+                                cx.notify();
+                            },
+                        );
+                    } else if latest != expected {
+                        app.show_remove_worktree_dialog(
+                            project_id,
+                            name,
+                            project_path,
+                            latest,
+                            true,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        let force = latest.requires_force();
+                        app.execute_remove_worktree(project_id, path, force, cx);
+                    }
+                }
+                Err(message) => {
+                    app.store_error = Some(format!("检查 worktree 失败：{message}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Close a project's panes and stop its terminals, leaving the project row
+    /// in place as dormant while a removal is in flight.
+    fn teardown_project_terminals(&mut self, project_id: i64, cx: &mut Context<Self>) {
+        if let Some(tabs) = self.tabs_by_project.remove(&project_id) {
+            for pane in tabs.panes() {
+                self.teardown_pane(pane, cx);
+            }
+        }
+        self.workspace.update(cx, |workspace, _| {
+            workspace.stop_project_terminals(project_id);
+        });
+        self.unbound_projects.remove(&project_id);
+        if self.selected == Some(project_id) {
+            self.zoomed_pane = None;
+            self.pending_focus = None;
+        }
+        if self
+            .pending_close_tab
+            .is_some_and(|(project, _)| project == project_id)
+        {
+            self.pending_close_tab = None;
+        }
+        self.sync_pane_chrome(cx);
+        self.sync_plugin_project(cx);
+        self.persist_workspace(cx);
+        cx.notify();
     }
 
     fn execute_remove_worktree(
@@ -929,17 +1122,50 @@ impl KumuApp {
         force: bool,
         cx: &mut Context<Self>,
     ) {
-        let work = cx
-            .background_executor()
-            .spawn(async move { crate::git::remove_worktree(&path, force) });
+        // Close the workspace's terminals first and wait for their processes
+        // to stop so nothing writes into the directory while git removes it.
+        let pids = self.workspace.read(cx).project_terminal_pids(project_id);
+        self.teardown_project_terminals(project_id, cx);
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let alive = this
+                    .update(cx, |app, cx| {
+                        app.workspace
+                            .read(cx)
+                            .project_has_live_terminals(project_id)
+                            || pids.iter().any(|pid| terminal_group_alive(*pid))
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = this.update(cx, |app, cx| {
+                        app.store_error =
+                            Some("删除 worktree 失败：相关终端进程尚未停止，请重试。".into());
+                        cx.notify();
+                    });
+                    return;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(50))
+                    .await;
+            }
+            let remove = cx
+                .background_executor()
+                .spawn(async move { crate::git::remove_worktree(&path, force) });
+            let result = remove.await;
             let _ = this.update(cx, |app, cx| match result {
                 Ok(()) => {
                     let _ = app.delete_project(project_id, cx);
                 }
                 Err(message) => {
                     app.store_error = Some(format!("删除 worktree 失败：{message}"));
+                    app.sync_pane_chrome(cx);
+                    app.sync_plugin_project(cx);
+                    app.persist_workspace(cx);
+                    app.refresh_project_branches(cx);
                     cx.notify();
                 }
             });
@@ -958,12 +1184,18 @@ impl KumuApp {
         self.workspace
             .update(cx, |workspace, cx| workspace.delete_project(project_id, cx))?;
         let selected_removed = self.selected.is_some_and(|id| removed.contains(&id));
+        let mut collapsed_changed = false;
         for id in &removed {
+            self.unbound_projects.remove(id);
+            collapsed_changed |= self.collapsed_groups.remove(id);
             if let Some(tabs) = self.tabs_by_project.remove(id) {
                 for pane in tabs.panes() {
                     self.teardown_pane(pane, cx);
                 }
             }
+        }
+        if collapsed_changed {
+            self.persist_collapsed_groups();
         }
         if selected_removed {
             self.zoomed_pane = None;
@@ -975,19 +1207,32 @@ impl KumuApp {
             self.pending_close_tab = None;
         }
         if selected_removed {
-            let next = self
-                .workspace
-                .read(cx)
-                .projects()
-                .iter()
-                .find(|p| {
-                    self.tabs_by_project
-                        .get(&p.id)
-                        .is_some_and(|tabs| !tabs.panes().is_empty())
-                })
-                .map(|p| p.id);
+            let next = {
+                let workspace = self.workspace.read(cx);
+                let projects = workspace.projects();
+                projects
+                    .iter()
+                    .find(|p| {
+                        self.tabs_by_project
+                            .get(&p.id)
+                            .is_some_and(|tabs| !tabs.panes().is_empty())
+                    })
+                    .or_else(|| projects.first())
+                    .map(|p| p.id)
+            };
             self.selected = next;
             if let Some(next) = next {
+                if !self
+                    .tabs_by_project
+                    .get(&next)
+                    .is_some_and(|tabs| !tabs.panes().is_empty())
+                {
+                    if let Some(path) = self.missing_project_path(next, cx) {
+                        self.store_error = Some(format!("项目目录不存在：{path}"));
+                    } else {
+                        self.ensure_project_layout(next, cx);
+                    }
+                }
                 self.select_project(next, cx);
                 return Ok(removed);
             }

@@ -309,6 +309,9 @@ impl KumuApp {
         let Some((project_id, tab_index)) = self.pane_tab(pane) else {
             return;
         };
+        if self.block_if_missing_project(project_id, cx) {
+            return;
+        }
         // Splitting from a hidden tab (or a pane with no view yet) is
         // meaningful for the control socket: bring it on screen first.
         let hidden = self.selected != Some(project_id)
@@ -455,6 +458,9 @@ impl KumuApp {
         let Some(project_id) = project_id else {
             return;
         };
+        if self.block_if_missing_project(project_id, cx) {
+            return;
+        }
         let had_panes = self
             .active_tab(project_id)
             .is_some_and(|tab| !tab.layout.panes().is_empty());

@@ -447,6 +447,22 @@ impl Workspace {
         self.lock().drop_terminal(pane);
     }
 
+    /// Stop every live or parked terminal belonging to `project_id`.
+    pub fn stop_project_terminals(&mut self, project_id: i64) {
+        self.lock().stop_project_terminals(project_id);
+    }
+
+    /// Whether any terminal process belonging to `project_id` is still running.
+    pub fn project_has_live_terminals(&self, project_id: i64) -> bool {
+        self.lock().project_has_live_terminals(project_id)
+    }
+
+    /// Child PIDs of terminals belonging to `project_id`, captured before the
+    /// terminals are torn down so callers can wait for the processes to exit.
+    pub fn project_terminal_pids(&self, project_id: i64) -> Vec<u32> {
+        self.lock().project_terminal_pids(project_id)
+    }
+
     /// Park a pane while its project is hidden from the window.
     pub fn hide_terminal(&mut self, pane: u64) {
         self.lock().hide_terminal(pane);
@@ -515,9 +531,9 @@ impl Workspace {
         self.lock().project_by_path(path)
     }
 
-    /// Reconcile a single-pane project with its live terminal's current
-    /// working directory.
-    pub fn sync_project_directory(
+    /// Bind a freshly opened terminal project to the directory its shell
+    /// moved into. Called once per unbound project.
+    pub fn bind_project_directory(
         &mut self,
         project_id: i64,
         cwd: &str,
@@ -526,7 +542,7 @@ impl Workspace {
         let mut events = Vec::new();
         let result = self
             .lock()
-            .sync_project_directory(project_id, cwd, &mut events);
+            .bind_project_directory(project_id, cwd, &mut events);
         self.emit_events(events, cx);
         result
     }
@@ -545,6 +561,20 @@ impl Workspace {
             .open_worktree(parent_id, name, path, &mut events);
         self.emit_events(events, cx);
         id
+    }
+
+    /// Move a project before/after a sibling sharing the same parent.
+    pub fn move_project(
+        &mut self,
+        project_id: i64,
+        target_id: i64,
+        after: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut events = Vec::new();
+        self.lock()
+            .move_project(project_id, target_id, after, &mut events);
+        self.emit_events(events, cx);
     }
 
     /// A project and every worktree below it.

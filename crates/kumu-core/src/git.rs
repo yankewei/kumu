@@ -969,6 +969,104 @@ pub fn branch_diff(dir: &Path, base: &str) -> Result<Patch, String> {
     read_patch(&root, &args, false)
 }
 
+/// Risks found before deleting a linked worktree with `git worktree remove`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorktreeRemovalRisk {
+    /// Uncommitted or untracked changes that would be lost.
+    pub dirty_count: usize,
+    /// Submodules whose commits exist neither on a remote nor in the parent.
+    pub unpushed_submodules: Vec<String>,
+    /// Lock reason (or a generic note when git reports a lock without one).
+    pub locked: Option<String>,
+}
+
+impl WorktreeRemovalRisk {
+    pub fn requires_force(&self) -> bool {
+        self.dirty_count > 0 || !self.unpushed_submodules.is_empty()
+    }
+}
+
+/// Inspect a linked worktree before removal: uncommitted changes, lock state,
+/// and submodules whose commits exist nowhere else.
+pub fn worktree_removal_risk(dir: &Path) -> Result<WorktreeRemovalRisk, String> {
+    let wt_root = repo_root(dir)?;
+    let dirty_count = changes(&wt_root)?.len();
+    let locked = worktree_lock(&wt_root)?;
+    let unpushed_submodules = unpushed_submodule_commits(&wt_root);
+    Ok(WorktreeRemovalRisk {
+        dirty_count,
+        unpushed_submodules,
+        locked,
+    })
+}
+
+/// The lock reason for the worktree at `wt_root`, from `git worktree list`.
+fn worktree_lock(wt_root: &Path) -> Result<Option<String>, String> {
+    let output = git_raw(wt_root, &["worktree", "list", "--porcelain", "-z"])?;
+    let normalize = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let wanted = normalize(wt_root);
+    let mut path: Option<PathBuf> = None;
+    let mut locked = None;
+    let flush = |path: &mut Option<PathBuf>, locked: &mut Option<String>| -> Option<String> {
+        let Some(p) = path.take() else {
+            *locked = None;
+            return None;
+        };
+        let reason = locked.take();
+        (normalize(&p) == wanted).then_some(reason).flatten()
+    };
+    for field in output.split(|&b| b == 0) {
+        if field.is_empty() {
+            if let Some(reason) = flush(&mut path, &mut locked) {
+                return Ok(Some(reason));
+            }
+            continue;
+        }
+        if let Some(value) = field.strip_prefix(b"worktree ") {
+            use std::os::unix::ffi::OsStrExt;
+            path = Some(PathBuf::from(std::ffi::OsStr::from_bytes(value)));
+        } else if field == b"locked" {
+            locked = Some("已被锁定".to_string());
+        } else if let Some(value) = field.strip_prefix(b"locked ") {
+            locked = Some(String::from_utf8_lossy(value).into_owned());
+        }
+    }
+    if let Some(reason) = flush(&mut path, &mut locked) {
+        return Ok(Some(reason));
+    }
+    Ok(None)
+}
+
+/// Paths of submodules with commits not present on any remote.
+fn unpushed_submodule_commits(wt_root: &Path) -> Vec<String> {
+    let Ok(status) = git(wt_root, &["submodule", "status", "--recursive"]) else {
+        return Vec::new();
+    };
+    let mut unpushed = Vec::new();
+    for line in status.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else { continue };
+        if first.len() < 2 {
+            continue;
+        }
+        let Some(path) = parts.next() else { continue };
+        let sub = wt_root.join(path);
+        if !sub.is_dir() {
+            continue;
+        }
+        let Ok(heads) = git(
+            &sub,
+            &["rev-list", "-n", "1", "--all", "--not", "--remotes"],
+        ) else {
+            continue;
+        };
+        if !heads.trim().is_empty() {
+            unpushed.push(path.to_string());
+        }
+    }
+    unpushed
+}
+
 /// Remove a linked git worktree at `dir` (deleting its working directory).
 ///
 /// Refuses to remove the main checkout. When `force` is false, git refuses if
@@ -1333,6 +1431,30 @@ mod tests {
 
         git(&repo, &["tag", "v1"]).unwrap();
         assert_ne!(committed, fingerprint(&repo).unwrap());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn worktree_removal_risk_reports_dirty_and_locked_worktrees() {
+        let (dir, repo) = fixture();
+        let wt = create_worktree(&repo, "feat/risk").unwrap();
+        assert_eq!(
+            worktree_removal_risk(&wt.path).unwrap(),
+            WorktreeRemovalRisk::default()
+        );
+
+        std::fs::write(wt.path.join("dirty.txt"), "x").unwrap();
+        let risk = worktree_removal_risk(&wt.path).unwrap();
+        assert_eq!(risk.dirty_count, 1);
+        assert!(risk.locked.is_none());
+        assert!(risk.requires_force());
+
+        let wt_path = wt.path.to_string_lossy().into_owned();
+        git(&repo, &["worktree", "lock", "--reason", "busy", &wt_path]).unwrap();
+        let risk = worktree_removal_risk(&wt.path).unwrap();
+        assert_eq!(risk.locked.as_deref(), Some("busy"));
+        git(&repo, &["worktree", "unlock", &wt_path]).unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

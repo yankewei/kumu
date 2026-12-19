@@ -323,6 +323,9 @@ impl KumuApp {
             return;
         };
 
+        if self.block_if_missing_project(project_id, cx) {
+            return;
+        }
         let cwd_override = normalize_cwd_override(Some(cwd), &project_root);
         let missing_subdir = cwd_override
             .as_deref()
@@ -396,6 +399,9 @@ impl KumuApp {
                 else {
                     return;
                 };
+                if self.block_if_missing_project(project_id, cx) {
+                    return;
+                }
                 if self.selected != Some(project_id) {
                     self.select_project(project_id, cx);
                 }
@@ -420,6 +426,9 @@ impl KumuApp {
                 }
             }
             SessionOpenRequest::NewAgentSplit { project_id, agent } => {
+                if self.block_if_missing_project(project_id, cx) {
+                    return;
+                }
                 if self.selected != Some(project_id) {
                     self.select_project(project_id, cx);
                 }

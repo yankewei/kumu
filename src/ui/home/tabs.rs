@@ -115,6 +115,9 @@ impl KumuApp {
         launch: crate::agent::launch::PaneLaunch,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        if self.block_if_missing_project(project_id, cx) {
+            return None;
+        }
         let pane = PaneId(self.next_pane);
         self.next_pane += 1;
         if let Some(tabs) = self.tabs_by_project.get_mut(&project_id) {

@@ -8,7 +8,7 @@ use super::{OpenError, Store};
 const STORE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Schema version stored in `PRAGMA user_version`.
-pub(super) const SCHEMA_VERSION: i64 = 11;
+pub(super) const SCHEMA_VERSION: i64 = 12;
 
 impl Store {
     pub(super) fn init(&mut self) -> Result<(), OpenError> {
@@ -27,9 +27,32 @@ impl Store {
         }
         if version < SCHEMA_VERSION {
             Self::create_current_schema(&transaction)?;
+            Self::migrate(&transaction, version)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.commit()?;
+        Ok(())
+    }
+
+    /// Upgrade a pre-existing database in place. Fresh installs already get
+    /// the current columns from [`Self::create_current_schema`].
+    fn migrate(conn: &Connection, from: i64) -> Result<()> {
+        if from < 12 {
+            let has_sort_order: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name = 'sort_order')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_sort_order == 0 {
+                conn.execute_batch(
+                    "ALTER TABLE projects ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+                     UPDATE projects SET sort_order = id WHERE sort_order = 0;",
+                )?;
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS projects_sort ON projects(sort_order, id);",
+            )?;
+        }
         Ok(())
     }
 
@@ -40,7 +63,8 @@ impl Store {
                 name TEXT NOT NULL,
                 path TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                parent_id INTEGER REFERENCES projects(id) ON DELETE CASCADE
+                parent_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+                sort_order INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS projects_parent
                 ON projects(parent_id);

@@ -115,12 +115,15 @@ pub(crate) struct DialogMount {
 static MOUNTS: MountRegistry<DialogMount> = MountRegistry::new();
 
 mod view {
+    use std::sync::Arc;
+
     use futures::channel::mpsc::UnboundedSender;
     use nsh_base::{dialog, theme as active_theme};
     use nsh_core::element::{AccessibilityRole, ImageSrc, scroll, svg};
+    use nsh_core::keymap::When;
     use nsh_core::prelude::*;
 
-    use super::{DialogOutcome, DialogSpec, MOUNTS, RelayStatusTone};
+    use super::{DialogOutcome, DialogSpec, MOUNTS, RelayStatusTone, WorktreeChoice};
     use crate::nsh_ui::assets::icon_svg;
     use crate::nsh_ui::components::{
         ButtonVariant, ControlTone, PillTone, kumu_button, kumu_button_with_icon, kumu_icon_button,
@@ -139,6 +142,39 @@ mod view {
         if let Some(tx) = tx {
             let _ = tx.unbounded_send(outcome);
         }
+    }
+
+    fn worktree_matches(choice: &WorktreeChoice, needle: &str) -> bool {
+        needle.is_empty()
+            || choice.name.to_lowercase().contains(needle)
+            || choice
+                .path
+                .to_string_lossy()
+                .to_lowercase()
+                .contains(needle)
+    }
+
+    fn move_worktree_selection(
+        items: &[WorktreeChoice],
+        query: Signal<String>,
+        selected: Signal<usize>,
+        step: isize,
+    ) {
+        let needle = query.get_untracked().trim().to_lowercase();
+        let count = items
+            .iter()
+            .filter(|choice| worktree_matches(choice, &needle))
+            .count();
+        if count == 0 {
+            return;
+        }
+        let current = selected.get_untracked().min(count - 1);
+        let next = if step >= 0 {
+            (current + 1) % count
+        } else {
+            (current + count - 1) % count
+        };
+        selected.set(next);
     }
 
     fn dialog_card(width: f32) -> View {
@@ -285,68 +321,163 @@ mod view {
                 items,
             } => {
                 let tx_close = tx.clone();
-                let mut rows = view().flex_col().w_full().gap_1();
-                for choice in items {
-                    let shown = choice.path.to_string_lossy().into_owned();
-                    let name = choice.name.clone();
-                    let is_main = choice.is_main;
-                    let already_open = choice.already_open;
-                    let tx_pick = tx.clone();
-                    let picked = choice.clone();
-                    let mut title_group = view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .min_w_0()
-                        .child(row_title(name).min_w_0().app_class("truncate"));
-                    if is_main {
-                        title_group = title_group
-                            .child(pill("主 worktree", PillTone::Neutral).flex_shrink_0());
+                let items = Arc::new(items);
+                let query = signal(String::new());
+                let selected = signal(0usize);
+                let tx_rows = tx.clone();
+                let items_rows = items.clone();
+                let query_rows = query;
+                let selected_rows = selected;
+                let list = dynamic(move || {
+                    let needle = query_rows.get().trim().to_lowercase();
+                    let matches: Vec<&WorktreeChoice> = items_rows
+                        .iter()
+                        .filter(|choice| worktree_matches(choice, &needle))
+                        .collect();
+                    let active = selected_rows.get().min(matches.len().saturating_sub(1));
+                    let mut rows = view().flex_col().w_full().gap_1();
+                    for (idx, choice) in matches.iter().enumerate() {
+                        let shown = choice.path.to_string_lossy().into_owned();
+                        let name = choice.name.clone();
+                        let is_main = choice.is_main;
+                        let already_open = choice.already_open;
+                        let tx_pick = tx_rows.clone();
+                        let picked = (*choice).clone();
+                        let mut title_group = view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(row_title(name).min_w_0().app_class("truncate"));
+                        if is_main {
+                            title_group = title_group
+                                .child(pill("主 worktree", PillTone::Neutral).flex_shrink_0());
+                        }
+                        let mut top = view()
+                            .flex_row()
+                            .gap_2()
+                            .justify_between()
+                            .items_center()
+                            .child(title_group);
+                        if already_open {
+                            top = top.child(meta_text("已打开").flex_shrink_0());
+                        }
+                        rows = rows.child(
+                            view()
+                                .role(AccessibilityRole::Button)
+                                .flex_col()
+                                .w_full()
+                                .px_2()
+                                .py_1p5()
+                                .gap_0p5()
+                                .rounded(move || active_theme().radius)
+                                .when(idx == active, |s| {
+                                    s.bg(move || active_theme().accent.opacity(0.5))
+                                })
+                                .app_class("cursor-pointer")
+                                .hover(|s| s.bg(move || active_theme().accent.opacity(0.5)))
+                                .on_press(move || {
+                                    send(&tx_pick, DialogOutcome::PickedWorktree(picked.clone()));
+                                })
+                                .child(top)
+                                .child(meta_text(shown)),
+                        );
                     }
-                    let mut top = view()
-                        .flex_row()
-                        .gap_2()
-                        .justify_between()
-                        .items_center()
-                        .child(title_group);
-                    if already_open {
-                        top = top.child(meta_text("已打开").flex_shrink_0());
+                    if matches.is_empty() {
+                        rows = rows.child(
+                            view()
+                                .w_full()
+                                .items_center()
+                                .justify_center()
+                                .py_4()
+                                .child(meta_text("没有匹配的 worktree")),
+                        );
                     }
-                    rows = rows.child(
-                        view()
-                            .role(AccessibilityRole::Button)
-                            .flex_col()
-                            .w_full()
-                            .px_2()
-                            .py_1p5()
-                            .gap_0p5()
-                            .rounded(move || active_theme().radius)
-                            .app_class("cursor-pointer")
-                            .hover(|s| s.bg(move || active_theme().accent.opacity(0.5)))
-                            .on_press(move || {
-                                send(&tx_pick, DialogOutcome::PickedWorktree(picked.clone()));
-                            })
-                            .child(top)
-                            .child(meta_text(shown)),
-                    );
-                }
+                    scroll()
+                        .smooth_wheel(true)
+                        .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+                        .w_full()
+                        .max_h(px(320.0))
+                        .child(rows)
+                        .into_element()
+                });
 
-                dialog_card(420.0)
+                let tx_submit = tx.clone();
+                let items_submit = items.clone();
+                let query_submit = query;
+                let selected_submit = selected;
+
+                // The focused search input consumes arrow keys before they
+                // bubble to a plain on_key_down listener; bind them as
+                // focus-aware keybindings so ↑/↓ always move the highlight.
+                let items_effect = items.clone();
+                effect(move || {
+                    let items_up = items_effect.clone();
+                    on_key_with(
+                        "up",
+                        KeyOptions {
+                            when: When::Always,
+                            repeat: true,
+                            for_focus: true,
+                            ..Default::default()
+                        },
+                        move |_| move_worktree_selection(&items_up, query, selected, -1),
+                    );
+                    let items_down = items_effect.clone();
+                    on_key_with(
+                        "down",
+                        KeyOptions {
+                            when: When::Always,
+                            repeat: true,
+                            for_focus: true,
+                            ..Default::default()
+                        },
+                        move |_| move_worktree_selection(&items_down, query, selected, 1),
+                    );
+                });
+
+                dialog_card(460.0)
                     .child(section_title(title))
                     .child(meta_text(description))
                     .child(
-                        scroll()
-                            .smooth_wheel(true)
-                            .fading_edge_length(|| nsh_core::FadingEdge::both(px(12.0)))
+                        kumu_input("筛选 worktree…")
+                            .auto_focus(true)
                             .w_full()
-                            .max_h(px(320.0))
-                            .child(rows),
+                            .value(move || query.get())
+                            .on_change(move |v: &str| {
+                                query.set(v.to_owned());
+                                selected.set(0);
+                            })
+                            .on_submit(move |_: &str| {
+                                let needle = query_submit.get_untracked().trim().to_lowercase();
+                                let matches: Vec<&WorktreeChoice> = items_submit
+                                    .iter()
+                                    .filter(|choice| worktree_matches(choice, &needle))
+                                    .collect();
+                                if !matches.is_empty()
+                                    && let Some(choice) = matches
+                                        .get(selected_submit.get_untracked().min(matches.len() - 1))
+                                {
+                                    send(
+                                        &tx_submit,
+                                        DialogOutcome::PickedWorktree((*choice).clone()),
+                                    );
+                                }
+                            }),
                     )
+                    .child(list)
                     .child(
-                        view().mt_1().flex_row().justify_end().child(
-                            kumu_button("关闭", ButtonVariant::Outline)
-                                .on_press(move || send(&tx_close, DialogOutcome::Dismissed)),
-                        ),
+                        view()
+                            .mt_1()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(meta_text("↑↓ 选择 · ↵ 打开 · Esc 关闭"))
+                            .child(
+                                kumu_button("关闭", ButtonVariant::Outline)
+                                    .on_press(move || send(&tx_close, DialogOutcome::Dismissed)),
+                            ),
                     )
                     .into_element()
             }
@@ -1038,7 +1169,7 @@ mod tests {
         let (mut app, mut rx) = start_windowed(DialogSpec::WorktreePicker {
             title: "打开已有 worktree".into(),
             description: "选择要打开的「repo」worktree，它会在侧栏中显示。".into(),
-            items: vec![main_choice.clone(), linked_choice],
+            items: vec![main_choice.clone(), linked_choice.clone()],
         });
         app.wait_for("主 worktree")
             .expect("main worktree badge renders");
@@ -1048,6 +1179,15 @@ mod tests {
         assert_eq!(
             rx.try_recv().ok(),
             Some(DialogOutcome::PickedWorktree(main_choice))
+        );
+
+        // Arrow keys move the highlight even while the filter input is focused.
+        app.press_key("down")
+            .expect("move selection to linked worktree");
+        app.press_key("enter").expect("open highlighted worktree");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(DialogOutcome::PickedWorktree(linked_choice))
         );
     }
 }

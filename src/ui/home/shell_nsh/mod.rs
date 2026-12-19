@@ -154,6 +154,7 @@ pub(super) enum HomeShellAction {
     DismissStoreError,
     EmptyAddTerminal,
     EmptyAddProject,
+    EmptyOpenFolder,
     ClosePlugin,
     /// Left or right drawer animation finished (or skipped under reduced motion):
     /// flush the deferred single terminal PTY resize.
@@ -508,22 +509,41 @@ mod view {
                         }),
                     )
                     .into_element(),
-                CenterModeSnapshot::EmptyProjects => view()
-                    .flex_col()
-                    .flex_1()
-                    .w_full()
-                    .h_full()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .child(
-                        body_text("还没有终端").text_color(move || active_theme().muted_foreground),
-                    )
-                    .child(
-                        kumu_button("新建终端", ButtonVariant::Ghost)
-                            .on_press(move || send(&tx_c, HomeShellAction::EmptyAddProject)),
-                    )
-                    .into_element(),
+                CenterModeSnapshot::EmptyProjects => {
+                    let tx_open = tx_c.clone();
+                    let tx_new = tx_c.clone();
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .w_full()
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .child(
+                            body_text("还没有项目")
+                                .text_color(move || active_theme().muted_foreground),
+                        )
+                        .child(
+                            text("打开一个本地文件夹开始工作")
+                                .text_size(text_xs_size)
+                                .text_color(move || active_theme().muted_foreground),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap_2()
+                                .child(kumu_button("打开文件夹…", ButtonVariant::Primary).on_press(
+                                    move || send(&tx_open, HomeShellAction::EmptyOpenFolder),
+                                ))
+                                .child(kumu_button("新建终端", ButtonVariant::Ghost).on_press(
+                                    move || {
+                                        send(&tx_new, HomeShellAction::EmptyAddProject);
+                                    },
+                                )),
+                        )
+                        .into_element()
+                }
             }
         });
 
@@ -1036,7 +1056,7 @@ mod tests {
         events_tx
             .unbounded_send(ShellHostEvent::Center(CenterModeSnapshot::EmptyProjects))
             .expect("switch to empty projects");
-        app.wait_for("还没有终端").expect("empty projects renders");
+        app.wait_for("还没有项目").expect("empty projects renders");
     }
 
     #[test]
